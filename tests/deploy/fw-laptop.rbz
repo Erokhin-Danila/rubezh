@@ -1,0 +1,30 @@
+# Правила ноутбука-стенда для приёмки этапа 9 (служба из пакета, Wazuh на этом же узле).
+#   wlo1 — домашняя сеть 192.168.0.0/24 (SSH, панель Wazuh 443, веб «Рубежа» 8443, агенты Wazuh 1514/1515, API 55000)
+#   rz-lan / rz-wan — стенд rubezh-lab; lan выходит в интернет через маскарадинг стенда
+define LAN = "rz-lan"
+
+table inet rubezh {
+	set wazuh { type inet_service; elements = { 443, 1514, 1515, 8443, 55000 } }
+
+	chain input {
+		type filter hook input priority 0; policy drop;
+		tcp dport 22 accept                 # SSH — первым: уже открытые сеансы не попадают в conntrack
+		ct state established,related accept
+		ct state invalid drop
+		ip protocol icmp accept
+		meta l4proto icmpv6 accept
+		udp sport 67 udp dport 68 accept
+		ip saddr 192.168.0.0/24 tcp dport @wazuh accept
+		log prefix "вход-запрещён" drop
+	}
+
+	chain forward {
+		type filter hook forward priority 0; policy drop;
+		ct state established,related accept
+		iif $LAN accept                     # lan → интернет и wan
+	}
+
+	chain output {
+		type filter hook output priority 0; policy accept;
+	}
+}

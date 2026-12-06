@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Рубеж — соединения</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#0E1217}
+a{color:#9CC8FF}a:hover{color:#CFE4FF}
+.rz-mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.rz-card{background:#151B23;border:1px solid #263140;border-radius:14px}
+.rz-th{font-size:12px;font-weight:500;color:#9AA7B6;text-align:left;padding:10px 12px;border-bottom:1px solid #263140;white-space:nowrap}
+.rz-td{font-size:13px;padding:11px 12px;border-bottom:1px solid #1E2731;white-space:nowrap;vertical-align:middle}
+.rz-chip{display:inline-flex;align-items:center;height:24px;padding:0 10px;border-radius:12px;font-size:12px;font-weight:600;white-space:nowrap}
+.rz-filter{border:1px solid #2C3846;cursor:pointer;min-height:40px;padding:0 14px;border-radius:20px;font:inherit;font-size:13px}
+.rz-btn{border:1px solid #33414F;background:#1B232D;color:#E7ECF2;min-height:36px;padding:0 12px;border-radius:9px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
+.rz-input{box-sizing:border-box;min-height:44px;padding:0 14px 0 40px;border-radius:10px;border:1px solid #2C3846;background:#151B23;color:#E7ECF2;font:inherit;font-size:14px;width:100%}
+</style>
+</helmet>
+<div style="display: flex; flex-wrap: wrap; min-height: 100vh; background: #0E1217; font-family: Inter, system-ui, sans-serif; color: #E7ECF2">
+  <div style="flex: 1 1 240px; display: flex">
+    <dc-import name="Nav" active="connections" hint-size="100%,100%"></dc-import>
+  </div>
+
+  <main style="flex: 999 1 560px; min-width: 0; box-sizing: border-box; padding: 28px 32px 40px; display: flex; flex-direction: column; gap: 20px">
+    <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px">
+      <div style="display: flex; flex-direction: column; gap: 6px">
+        <h1 style="margin: 0; font-size: 26px; font-weight: 700">Соединения</h1>
+        <div style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #9AA7B6">
+          <span style="width: 8px; height: 8px; border-radius: 4px; background: #5AA9FF"></span>
+          Обновляется в реальном времени из таблицы соединений ядра · 164 активных
+        </div>
+      </div>
+      <div style="flex: 0 1 360px; position: relative">
+        <label for="rz-search" style="position: absolute; left: -9999px">Поиск по адресу, порту или программе</label>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#9AA7B6" stroke-width="2" stroke-linecap="round" aria-hidden="true" style="position: absolute; left: 13px; top: 13px"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path></svg>
+        <input id="rz-search" class="rz-input" type="search" placeholder="Адрес, порт или программа">
+      </div>
+    </header>
+
+    <div role="group" aria-label="Фильтр по направлению" style="display: flex; flex-wrap: wrap; gap: 8px">
+      <sc-for list="{{filters}}" as="f" hint-placeholder-count="4">
+        <button class="rz-filter" type="button" aria-pressed="{{f.pressed}}" onClick="{{f.pick}}" style="{{f.style}}">{{f.label}} <span class="rz-mono" style="opacity: .75">{{f.count}}</span></button>
+      </sc-for>
+    </div>
+
+    <section class="rz-card" aria-label="Таблица соединений" style="padding: 8px 8px 4px">
+      <div style="overflow-x: auto">
+        <table style="width: 100%; border-collapse: collapse; min-width: 1000px">
+          <thead><tr>
+            <th class="rz-th">Программа</th>
+            <th class="rz-th">Направление</th>
+            <th class="rz-th">Локальный адрес</th>
+            <th class="rz-th">Удалённый адрес</th>
+            <th class="rz-th">Протокол</th>
+            <th class="rz-th">Состояние</th>
+            <th class="rz-th">Трафик</th>
+            <th class="rz-th"><span style="position: absolute; left: -9999px">Действия</span></th>
+          </tr></thead>
+          <tbody>
+            <sc-for list="{{rows}}" as="c" hint-placeholder-count="10">
+              <tr>
+                <td class="rz-td">
+                  <div style="display: flex; flex-direction: column; gap: 2px">
+                    <span style="font-weight: 600">{{c.app}}</span>
+                    <span class="rz-mono" style="font-size: 12px; color: #9AA7B6">PID {{c.pid}} · {{c.user}}</span>
+                  </div>
+                </td>
+                <td class="rz-td">{{c.dirLabel}}</td>
+                <td class="rz-td rz-mono">{{c.local}}</td>
+                <td class="rz-td rz-mono">{{c.remote}}</td>
+                <td class="rz-td rz-mono" style="color: #C9D3DE">{{c.proto}}</td>
+                <td class="rz-td"><span class="rz-chip" style="{{c.stStyle}}">{{c.state}}</span></td>
+                <td class="rz-td rz-mono" style="color: #C9D3DE">{{c.bytes}}</td>
+                <td class="rz-td">
+                  <div style="display: flex; gap: 6px; justify-content: flex-end">
+                    <button class="rz-btn" type="button">Разорвать</button>
+                    <button class="rz-btn" type="button" style="color: #FFB07A; border-color: #6B4A1F">Заблокировать</button>
+                  </div>
+                </td>
+              </tr>
+            </sc-for>
+          </tbody>
+        </table>
+      </div>
+      <div style="padding: 12px; font-size: 12px; color: #9AA7B6">«Разорвать» удаляет запись из таблицы соединений; «Заблокировать» дополнительно добавляет удалённый адрес в чёрный список.</div>
+    </section>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1000}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { dir: 'all' };
+  }
+  renderVals() {
+    const S = {
+      est: 'background: #15283D; color: #8EC5FF',
+      new: 'background: #2A2240; color: #CDB9FF',
+      close: 'background: #1E2731; color: #C9D3DE'
+    };
+    const all = [
+      { app: 'sshd', pid: '812', user: 'root', dir: 'in', local: '192.168.56.20:22', remote: '192.168.56.1:50122', proto: 'TCP', state: 'установлено', st: 'est', bytes: '1,4 МБ' },
+      { app: 'nginx', pid: '1034', user: 'www-data', dir: 'in', local: '192.168.56.20:443', remote: '192.168.56.10:41870', proto: 'TCP', state: 'установлено', st: 'est', bytes: '320 КБ' },
+      { app: 'nginx', pid: '1034', user: 'www-data', dir: 'in', local: '192.168.56.20:443', remote: '192.168.56.10:41872', proto: 'TCP', state: 'новое', st: 'new', bytes: '2 КБ' },
+      { app: 'firefox', pid: '5120', user: 'danila', dir: 'out', local: '10.0.2.15:48812', remote: '140.82.121.4:443', proto: 'TCP', state: 'установлено', st: 'est', bytes: '6,8 МБ' },
+      { app: 'systemd-resolved', pid: '602', user: 'systemd-resolve', dir: 'out', local: '10.0.2.15:38201', remote: '1.1.1.1:53', proto: 'UDP', state: 'ответ получен', st: 'est', bytes: '412 Б' },
+      { app: 'apt', pid: '50211', user: 'root', dir: 'out', local: '10.0.2.15:52004', remote: '91.189.91.83:80', proto: 'TCP', state: 'закрывается', st: 'close', bytes: '24 МБ' },
+      { app: '—', pid: '—', user: 'транзит', dir: 'fwd', local: 'enp0s9 → enp0s3', remote: '10.10.0.15 → 1.1.1.1:53', proto: 'UDP', state: 'ответ получен', st: 'est', bytes: '1 КБ' },
+      { app: '—', pid: '—', user: 'транзит', dir: 'fwd', local: 'enp0s9 → enp0s3', remote: '10.10.0.15 → 93.184.216.34:443', proto: 'TCP', state: 'установлено', st: 'est', bytes: '2,1 МБ' },
+      { app: '—', pid: '—', user: 'транзит', dir: 'fwd', local: 'enp0s9 → enp0s3', remote: '10.10.0.22 → 8.8.8.8', proto: 'ICMP', state: 'эхо', st: 'new', bytes: '84 Б' },
+      { app: 'chronyd', pid: '711', user: '_chrony', dir: 'out', local: '10.0.2.15:123', remote: '185.125.190.57:123', proto: 'UDP', state: 'ответ получен', st: 'est', bytes: '96 Б' }
+    ];
+    const D = { in: 'Входящее', out: 'Исходящее', fwd: 'Транзитное' };
+    const fl = [
+      { id: 'all', label: 'Все' },
+      { id: 'in', label: 'Входящие' },
+      { id: 'out', label: 'Исходящие' },
+      { id: 'fwd', label: 'Транзитные' }
+    ];
+    const filters = fl.map((f) => ({
+      label: f.label,
+      count: String(f.id === 'all' ? all.length : all.filter((r) => r.dir === f.id).length),
+      pressed: f.id === this.state.dir ? 'true' : 'false',
+      pick: () => this.setState({ dir: f.id }),
+      style: f.id === this.state.dir ? 'background: #1F2B3A; color: #FFFFFF; font-weight: 600; border-color: #3B4C60' : 'background: transparent; color: #B4BFCC'
+    }));
+    const rows = all
+      .filter((r) => this.state.dir === 'all' || r.dir === this.state.dir)
+      .map((r) => ({ ...r, dirLabel: D[r.dir], stStyle: S[r.st] }));
+    return { filters, rows };
+  }
+}
+</script>
+</body>
+</html>

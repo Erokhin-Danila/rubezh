@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Рубеж — обзор</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#0E1217}
+a{color:#9CC8FF}a:hover{color:#CFE4FF}
+.rz-mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.rz-card{background:#151B23;border:1px solid #263140;border-radius:14px}
+.rz-th{font-size:12px;font-weight:500;color:#9AA7B6;text-align:left;padding:10px 12px;border-bottom:1px solid #263140;white-space:nowrap}
+.rz-td{font-size:13px;padding:11px 12px;border-bottom:1px solid #1E2731;white-space:nowrap;vertical-align:middle}
+.rz-chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;border-radius:12px;font-size:12px;font-weight:600}
+.rz-seg{border:0;cursor:pointer;min-height:40px;padding:0 16px;border-radius:9px;font:inherit;font-size:13px}
+.rz-btn{border:1px solid #33414F;background:#1B232D;color:#E7ECF2;min-height:44px;padding:0 18px;border-radius:10px;font:inherit;font-size:14px;font-weight:600;cursor:pointer}
+</style>
+</helmet>
+<div style="display: flex; flex-wrap: wrap; min-height: 100vh; background: #0E1217; font-family: Inter, system-ui, sans-serif; color: #E7ECF2">
+  <div style="flex: 1 1 240px; display: flex">
+    <dc-import name="Nav" active="overview" hint-size="100%,100%"></dc-import>
+  </div>
+
+  <main style="flex: 999 1 560px; min-width: 0; box-sizing: border-box; padding: 28px 32px 40px; display: flex; flex-direction: column; gap: 24px">
+
+    <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 16px; justify-content: space-between">
+      <div style="display: flex; flex-direction: column; gap: 6px">
+        <h1 style="margin: 0; font-size: 26px; font-weight: 700">Обзор</h1>
+        <div style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #9AA7B6">
+          <span style="width: 8px; height: 8px; border-radius: 4px; background: #5AA9FF"></span>
+          Защита включена · набор правил <span class="rz-mono" style="color: #E7ECF2">v12</span> применён в 14:05 · подтверждён
+        </div>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px">
+        <div role="group" aria-label="Режим работы" style="display: flex; gap: 4px; padding: 4px; background: #151B23; border: 1px solid #263140; border-radius: 12px">
+          <sc-for list="{{modes}}" as="m" hint-placeholder-count="3">
+            <button class="rz-seg" type="button" onClick="{{m.pick}}" aria-pressed="{{m.pressed}}" style="{{m.style}}">{{m.label}}</button>
+          </sc-for>
+        </div>
+      </div>
+    </header>
+
+    <p style="margin: -8px 0 0; font-size: 13px; color: #9AA7B6">{{modeHint}}</p>
+
+    <section aria-label="Трафик по направлениям" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px">
+      <sc-for list="{{dirs}}" as="d" hint-placeholder-count="4">
+        <article class="rz-card" style="padding: 18px; display: flex; flex-direction: column; gap: 14px">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+            <div style="display: flex; align-items: center; gap: 10px">
+              <div style="width: 34px; height: 34px; border-radius: 9px; background: #1B232D; display: flex; align-items: center; justify-content: center">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#C9D3DE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{d.icon}}"></path></svg>
+              </div>
+              <div style="display: flex; flex-direction: column; gap: 1px">
+                <h2 style="margin: 0; font-size: 15px; font-weight: 600">{{d.title}}</h2>
+                <span class="rz-mono" style="font-size: 11px; color: #9AA7B6">{{d.hook}}</span>
+              </div>
+            </div>
+            <span class="rz-mono" style="font-size: 12px; color: #9AA7B6">{{d.rules}}</span>
+          </div>
+          <div style="display: flex; gap: 20px">
+            <div style="display: flex; flex-direction: column; gap: 2px">
+              <span style="font-size: 12px; color: #9AA7B6">Разрешено</span>
+              <span style="font-size: 22px; font-weight: 700; color: #8EC5FF">{{d.acc}}</span>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 2px">
+              <span style="font-size: 12px; color: #9AA7B6">Отброшено</span>
+              <span style="font-size: 22px; font-weight: 700; color: #FFB07A">{{d.drop}}</span>
+            </div>
+          </div>
+          <div style="font-size: 12px; color: #9AA7B6">{{d.foot}}</div>
+        </article>
+      </sc-for>
+    </section>
+
+    <section class="rz-card" aria-label="Пакеты за 30 минут" style="padding: 20px; display: flex; flex-direction: column; gap: 16px">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px">
+        <h2 style="margin: 0; font-size: 16px; font-weight: 600">Пакеты в секунду, последние 30 минут</h2>
+        <div style="display: flex; gap: 16px; font-size: 12px; color: #B4BFCC">
+          <span style="display: inline-flex; align-items: center; gap: 6px"><span style="width: 10px; height: 10px; border-radius: 2px; background: #5AA9FF"></span>Разрешено</span>
+          <span style="display: inline-flex; align-items: center; gap: 6px"><span style="width: 10px; height: 10px; border-radius: 2px; background: #FF8A3D"></span>Отброшено</span>
+        </div>
+      </div>
+      <div style="display: flex; gap: 12px">
+        <div class="rz-mono" style="display: flex; flex-direction: column; justify-content: space-between; font-size: 11px; color: #7C8898; height: 180px; text-align: right">
+          <span>20 тыс.</span><span>10 тыс.</span><span>0</span>
+        </div>
+        <div role="img" aria-label="Столбчатая диаграмма: всплеск отброшенных пакетов в 14:12–14:16 — SYN-флуд с 198.51.100.7" style="flex: 1; min-width: 0; height: 180px; display: flex; align-items: flex-end; gap: 4px; border-bottom: 1px solid #263140; border-top: 1px dashed #222B36">
+          <sc-for list="{{bars}}" as="b" hint-placeholder-count="30">
+            <div style="flex: 1; min-width: 3px; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; gap: 2px">
+              <div style="{{b.dropStyle}}"></div>
+              <div style="{{b.accStyle}}"></div>
+            </div>
+          </sc-for>
+        </div>
+      </div>
+      <div class="rz-mono" style="display: flex; justify-content: space-between; padding-left: 52px; font-size: 11px; color: #7C8898">
+        <span>14:02</span><span>14:12</span><span>14:22</span><span>14:32</span>
+      </div>
+    </section>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+      <section class="rz-card" aria-label="Последние события" style="flex: 3 1 620px; min-width: 0; padding: 20px 8px 8px; display: flex; flex-direction: column; gap: 10px">
+        <div style="display: flex; align-items: center; justify-content: space-between; padding: 0 12px">
+          <h2 style="margin: 0; font-size: 16px; font-weight: 600">Последние события</h2>
+          <a href="#" style="font-size: 13px">Весь журнал</a>
+        </div>
+        <div style="overflow-x: auto">
+          <table style="width: 100%; border-collapse: collapse">
+            <thead><tr>
+              <th class="rz-th">Время</th><th class="rz-th">Направление</th><th class="rz-th">Вердикт</th><th class="rz-th">Откуда → куда</th><th class="rz-th">Программа</th><th class="rz-th">Правило</th>
+            </tr></thead>
+            <tbody>
+              <sc-for list="{{events}}" as="e" hint-placeholder-count="6">
+                <tr>
+                  <td class="rz-td rz-mono" style="color: #9AA7B6">{{e.t}}</td>
+                  <td class="rz-td">{{e.dir}}</td>
+                  <td class="rz-td"><span class="rz-chip" style="{{e.chip}}">{{e.v}}</span></td>
+                  <td class="rz-td rz-mono">{{e.flow}}</td>
+                  <td class="rz-td rz-mono" style="color: #C9D3DE">{{e.app}}</td>
+                  <td class="rz-td rz-mono" style="color: #9AA7B6">{{e.rule}}</td>
+                </tr>
+              </sc-for>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div style="flex: 1 1 300px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+        <section class="rz-card" aria-label="Ожидают решения" style="padding: 20px; display: flex; flex-direction: column; gap: 12px; border-color: #4A3D73">
+          <div style="display: flex; align-items: center; justify-content: space-between">
+            <h2 style="margin: 0; font-size: 16px; font-weight: 600">Ожидают решения</h2>
+            <span class="rz-chip" style="background: #2A2240; color: #CDB9FF">2</span>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 4px; padding: 12px; background: #1B232D; border-radius: 10px">
+            <div style="font-size: 13px; font-weight: 600">Входящее подключение к SSH</div>
+            <div class="rz-mono" style="font-size: 12px; color: #B4BFCC">192.168.56.10 → :22 · sshd</div>
+            <div style="font-size: 12px; color: #9AA7B6">Клиент повторит попытку через 3 с</div>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 4px; padding: 12px; background: #1B232D; border-radius: 10px">
+            <div style="font-size: 13px; font-weight: 600">Новая программа выходит в сеть</div>
+            <div class="rz-mono" style="font-size: 12px; color: #B4BFCC">/usr/bin/curl → 93.184.216.34:443</div>
+            <div style="font-size: 12px; color: #9AA7B6">Пользователь danila · PID 48211</div>
+          </div>
+          <a href="Prompt.dc.html" class="rz-btn" style="display: flex; align-items: center; justify-content: center; text-decoration: none; background: #2A2240; border-color: #4A3D73; color: #E4DAFF">Рассмотреть запросы</a>
+        </section>
+
+        <section class="rz-card" aria-label="Чаще всего блокируются" style="padding: 20px; display: flex; flex-direction: column; gap: 12px">
+          <h2 style="margin: 0; font-size: 16px; font-weight: 600">Чаще всего блокируются</h2>
+          <sc-for list="{{top}}" as="s" hint-placeholder-count="4">
+            <div style="display: flex; flex-direction: column; gap: 6px">
+              <div style="display: flex; justify-content: space-between; gap: 8px; font-size: 13px">
+                <span class="rz-mono">{{s.ip}}</span>
+                <span class="rz-mono" style="color: #9AA7B6">{{s.n}}</span>
+              </div>
+              <div style="height: 6px; background: #1E2731; border-radius: 3px">
+                <div style="{{s.bar}}"></div>
+              </div>
+              <div style="font-size: 12px; color: #9AA7B6">{{s.why}}</div>
+            </div>
+          </sc-for>
+        </section>
+      </div>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { mode: 'interactive' };
+  }
+  renderVals() {
+    const mode = this.state.mode;
+    const modeList = [
+      { id: 'learn', label: 'Обучение', hint: 'Обучение: всё разрешено, Рубеж наблюдает и предлагает правила по увиденному трафику.' },
+      { id: 'interactive', label: 'Интерактивный', hint: 'Интерактивный: правила с вердиктом «спросить» показывают запрос оператору, пока он не решит.' },
+      { id: 'strict', label: 'Строгий', hint: 'Строгий: «спросить» считается «запретить», запросы не показываются.' }
+    ];
+    const modes = modeList.map((m) => ({
+      label: m.label,
+      pressed: m.id === mode ? 'true' : 'false',
+      pick: () => this.setState({ mode: m.id }),
+      style: m.id === mode
+        ? 'background: #2A2240; color: #E4DAFF; font-weight: 600;'
+        : 'background: transparent; color: #B4BFCC;'
+    }));
+    const dirs = [
+      { title: 'Входящий', hook: 'hook input · TC ingress', rules: '9 правил', acc: '1 284', drop: '312', foot: '14 активных соединений · политика: запретить', icon: 'M12 3v12M7 10l5 5 5-5M4 21h16' },
+      { title: 'Исходящий', hook: 'hook output · TC egress + cgroup', rules: '7 правил', acc: '2 046', drop: '6', foot: '38 соединений · 11 программ', icon: 'M12 21V9M7 14l5-5 5 5M4 3h16' },
+      { title: 'Транзитный', hook: 'hook forward · TC ingress', rules: '5 правил', acc: '5 730', drop: '41', foot: '112 соединений · enp0s9 → enp0s3', icon: 'M3 12h16M14 7l5 5-5 5' },
+      { title: 'Ранний отсев', hook: 'hook ingress · XDP', rules: '2 правила', acc: '—', drop: '18 400', foot: '1 204 адреса в чёрном списке', icon: 'M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z' }
+    ];
+    const acc = [8,9,8,10,9,11,10,9,10,11,12,10,8,9,9,10,11,10,9,8,9,10,11,12,11,10,9,10,11,10];
+    const drp = [1,1,1,1,1,1,1,1,1,1,14,17,18,16,6,1,1,1,1,1,2,1,1,1,1,1,1,2,1,1];
+    const max = 20;
+    const bars = acc.map((a, i) => ({
+      accStyle: 'height: ' + Math.round(a / max * 100) + '%; background: #5AA9FF; border-radius: 2px 2px 0 0; opacity: .85',
+      dropStyle: 'height: ' + Math.round(drp[i] / max * 100) + '%; background: #FF8A3D; border-radius: 2px'
+    }));
+    const chip = {
+      acc: 'background: #15283D; color: #8EC5FF',
+      drop: 'background: #3A2414; color: #FFB07A',
+      ask: 'background: #2A2240; color: #CDB9FF'
+    };
+    const events = [
+      { t: '14:32:07', dir: 'Входящий', v: 'Отброшено', chip: chip.drop, flow: '203.0.113.45:51022 → :22', app: 'sshd', rule: 'input #4 @blacklist' },
+      { t: '14:32:05', dir: 'Исходящий', v: 'Спросить', chip: chip.ask, flow: '→ 93.184.216.34:443', app: '/usr/bin/curl', rule: 'output #3 app unknown' },
+      { t: '14:31:58', dir: 'Транзитный', v: 'Разрешено', chip: chip.acc, flow: '10.10.0.15 → 1.1.1.1:53/udp', app: '—', rule: 'forward #2' },
+      { t: '14:31:52', dir: 'Ранний отсев', v: 'Отброшено', chip: chip.drop, flow: '198.51.100.7 → :443 SYN', app: '—', rule: 'early #2 limit 200/с' },
+      { t: '14:31:40', dir: 'Входящий', v: 'Спросить', chip: chip.ask, flow: '192.168.56.10:53926 → :22', app: 'sshd', rule: 'input #7 ask' },
+      { t: '14:31:12', dir: 'Исходящий', v: 'Отброшено', chip: chip.drop, flow: '→ 10.10.0.5:4444', app: '/usr/bin/nc', rule: 'output #1' }
+    ];
+    const tops = [
+      { ip: '198.51.100.7', n: '1,2 млн', p: 100, why: 'SYN-флуд, ранний отсев XDP' },
+      { ip: '203.0.113.0/24', n: '48 210', p: 42, why: 'чёрный список · перебор паролей SSH' },
+      { ip: '10.10.0.5', n: '3 118', p: 12, why: 'исходящие на порт 4444 запрещены' },
+      { ip: '192.0.2.200', n: '904', p: 6, why: 'сканирование портов' }
+    ];
+    const top = tops.map((s) => ({ ...s, bar: 'height: 6px; border-radius: 3px; background: #FF8A3D; width: ' + s.p + '%' }));
+    return { modes, modeHint: modeList.find((m) => m.id === mode).hint, dirs, bars, events, top };
+  }
+}
+</script>
+</body>
+</html>

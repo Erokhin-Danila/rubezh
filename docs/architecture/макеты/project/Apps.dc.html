@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Рубеж — приложения</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#0E1217}
+a{color:#9CC8FF}a:hover{color:#CFE4FF}
+.rz-mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.rz-card{background:#151B23;border:1px solid #263140;border-radius:14px}
+.rz-seg{border:0;cursor:pointer;min-height:36px;padding:0 12px;border-radius:8px;font:inherit;font-size:13px}
+</style>
+</helmet>
+<div style="display: flex; flex-wrap: wrap; min-height: 100vh; background: #0E1217; font-family: Inter, system-ui, sans-serif; color: #E7ECF2">
+  <div style="flex: 1 1 240px; display: flex">
+    <dc-import name="Nav" active="apps" hint-size="100%,100%"></dc-import>
+  </div>
+
+  <main style="flex: 999 1 560px; min-width: 0; box-sizing: border-box; padding: 28px 32px 40px; display: flex; flex-direction: column; gap: 20px">
+    <header style="display: flex; flex-direction: column; gap: 6px">
+      <h1 style="margin: 0; font-size: 26px; font-weight: 700">Приложения</h1>
+      <p style="margin: 0; font-size: 13px; color: #9AA7B6; max-width: 760px">Программы, которые обращались к сети. Правило привязано к пути и контрольной сумме файла: если программу подменят, Рубеж снова спросит разрешение.</p>
+    </header>
+
+    <section aria-label="Список программ" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px">
+      <sc-for list="{{apps}}" as="a" hint-placeholder-count="8">
+        <article class="rz-card" style="{{a.cardStyle}}">
+          <div style="display: flex; gap: 12px; align-items: flex-start">
+            <div style="width: 40px; height: 40px; flex: none; border-radius: 10px; background: #1E2731; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 14px; font-weight: 500; color: #C9D3DE">{{a.letter}}</div>
+            <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px">
+              <h2 style="margin: 0; font-size: 15px; font-weight: 600">{{a.name}}</h2>
+              <span class="rz-mono" style="font-size: 12px; color: #9AA7B6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{a.path}}</span>
+            </div>
+            <sc-if value="{{a.isNew}}" hint-placeholder-val="{{ false }}">
+              <span style="height: 22px; padding: 0 8px; border-radius: 11px; background: #2A2240; color: #CDB9FF; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center">новая</span>
+            </sc-if>
+          </div>
+          <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; font-size: 12px">
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="color: #9AA7B6">Пользователь</span><span class="rz-mono">{{a.user}}</span></div>
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="color: #9AA7B6">Соединений</span><span class="rz-mono">{{a.conns}}</span></div>
+            <div style="display: flex; flex-direction: column; gap: 2px"><span style="color: #9AA7B6">Куда чаще</span><span class="rz-mono" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{a.dest}}</span></div>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px">
+            <span style="font-size: 12px; color: #9AA7B6">Доступ в сеть</span>
+            <div role="group" aria-label="{{a.groupLabel}}" style="display: flex; gap: 2px; padding: 3px; background: #0E1217; border: 1px solid #263140; border-radius: 10px">
+              <sc-for list="{{a.opts}}" as="o" hint-placeholder-count="3">
+                <button class="rz-seg" type="button" aria-pressed="{{o.pressed}}" onClick="{{o.pick}}" style="{{o.style}}">{{o.label}}</button>
+              </sc-for>
+            </div>
+          </div>
+        </article>
+      </sc-for>
+    </section>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1000}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { v: { firefox: 'acc', curl: 'ask', nc: 'drop', apt: 'acc', resolved: 'acc', python: 'ask', ssh: 'acc', telegram: 'drop' } };
+  }
+  renderVals() {
+    const list = [
+      { id: 'curl', name: 'curl', path: '/usr/bin/curl', user: 'danila', conns: '1', dest: '93.184.216.34:443', isNew: true },
+      { id: 'python', name: 'python3.12', path: '/usr/bin/python3.12', user: 'danila', conns: '3', dest: '10.10.0.5:8000', isNew: true },
+      { id: 'firefox', name: 'Firefox', path: '/snap/firefox/current/usr/lib/firefox/firefox', user: 'danila', conns: '27', dest: '*:443' },
+      { id: 'apt', name: 'apt', path: '/usr/lib/apt/methods/http', user: 'root', conns: '4', dest: '91.189.91.83:80' },
+      { id: 'resolved', name: 'systemd-resolved', path: '/usr/lib/systemd/systemd-resolved', user: 'systemd-resolve', conns: '2', dest: '1.1.1.1:53' },
+      { id: 'ssh', name: 'ssh', path: '/usr/bin/ssh', user: 'danila', conns: '1', dest: '10.10.0.22:22' },
+      { id: 'nc', name: 'netcat', path: '/usr/bin/nc', user: 'danila', conns: '0', dest: '10.10.0.5:4444' },
+      { id: 'telegram', name: 'Telegram', path: '/opt/telegram/Telegram', user: 'guest', conns: '0', dest: '149.154.167.51:443' }
+    ];
+    const optDefs = [
+      { id: 'acc', label: 'Разрешить', on: 'background: #15283D; color: #8EC5FF; font-weight: 600' },
+      { id: 'ask', label: 'Спросить', on: 'background: #2A2240; color: #CDB9FF; font-weight: 600' },
+      { id: 'drop', label: 'Запретить', on: 'background: #3A2414; color: #FFB07A; font-weight: 600' }
+    ];
+    const apps = list.map((a) => {
+      const cur = this.state.v[a.id];
+      return {
+        ...a,
+        isNew: !!a.isNew,
+        letter: a.name.slice(0, 2).toUpperCase(),
+        groupLabel: 'Доступ в сеть для ' + a.name,
+        cardStyle: 'padding: 18px; display: flex; flex-direction: column; gap: 16px;' + (a.isNew ? ' border-color: #4A3D73' : ''),
+        opts: optDefs.map((o) => ({
+          label: o.label,
+          pressed: o.id === cur ? 'true' : 'false',
+          style: o.id === cur ? o.on : 'background: transparent; color: #9AA7B6',
+          pick: () => this.setState({ v: { ...this.state.v, [a.id]: o.id } })
+        }))
+      };
+    });
+    return { apps };
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+# /etc/rubezh/rubezhd.toml — настройки службы «Рубеж» (rubezhd).
+# После изменения: systemctl restart rubezhd  (правила в ядре при перезапуске продолжают действовать).
+
+[interfaces]
+# Интерфейсы, на которых работает фильтр (TC: входящий/исходящий/транзитный трафик).
+# Интерфейс, которого пока нет, подключится автоматически, когда появится.
+tc = []                 # например ["enp0s3", "enp0s8"]
+# Ранний отсев в драйвере (XDP): чёрный список, SYN-лимит, битые пакеты.
+xdp = []
+# Правила по программам (app …): фильтр исходящих соединений через cgroup.
+cgroup = false
+
+[service]
+db = "/var/lib/rubezh/rubezh.db"
+sock = "/run/rubezh.sock"
+# Начальный набор правил — применяется при первом запуске (пустая БД).
+rules = "/etc/rubezh/rules.rbz"
+# Режим при запуске: "" — не менять; interactive / learning / strict.
+mode = ""
+
+[web]
+# Веб-интерфейс HTTPS; "" — выключен. Первый администратор: rubezhd useradd admin --role admin
+listen = "127.0.0.1:8443"
+tls_dir = "/var/lib/rubezh/tls"
+
+[export]
+# Файл JSON-строк — для Wazuh (localfile, log_format json) и других сборщиков. "" — выключен.
+file = "/var/log/rubezh/events.json"
+# syslog RFC 5424: "udp://узел:514", "tcp://узел:514", "tls://узел:6514"; "" — выключен.
+syslog = ""
+# Заголовок syslog: "rfc5424" (стандарт) или "bsd" — для Wazuh (его предекодер не разбирает заголовок RFC 5424).
+syslog_format = "rfc5424"
+format = "json"         # формат сообщения syslog: json или cef
+facility = 16           # local0
+events = true           # события фильтра (log, ask, обучение)
+audit = true            # журнал аудита (входы, изменения правил, режим, чёрный список)
+tls_ca = ""             # сертификат ЦС для tls:// (пусто — системные)
+tls_verify = true
+queue = 10000           # предел очереди: при переполнении записи отбрасываются (и считаются)

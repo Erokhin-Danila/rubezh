@@ -1,0 +1,28 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+	install -d -m 0700 /var/lib/rubezh
+	install -d -m 0750 -g adm /var/log/rubezh
+	# пустой файл экспорта заранее — сборщик журналов SIEM (Wazuh) сразу начинает за ним следить
+	[ -e /var/log/rubezh/events.json ] || install -m 0640 -g adm /dev/null /var/log/rubezh/events.json
+	# ярлык приложения и иконка в меню (этап 11)
+	command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
+	command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload || true
+		if systemctl is-active --quiet rubezhd; then
+			systemctl restart rubezhd || true     # обновление пакета
+		fi
+	fi
+	if [ -z "$2" ]; then
+		cat <<'MSG'
+«Рубеж» установлен. Служба НЕ запущена — чтобы не отрезать доступ к машине:
+  1) укажите интерфейсы в /etc/rubezh/rubezhd.toml ([interfaces] tc = [...]);
+  2) проверьте начальные правила: rbz check /etc/rubezh/rules.rbz;
+  3) создайте администратора: rubezhd useradd admin --role admin;
+  4) запустите: systemctl enable --now rubezhd
+Wazuh: /usr/share/rubezh/wazuh/install-wazuh-rules.sh (на менеджере Wazuh).
+MSG
+	fi
+fi
+exit 0

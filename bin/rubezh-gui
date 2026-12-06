@@ -1,0 +1,4 @@
+#!/bin/sh
+# Запуск настольного приложения из дерева исходников (без установки пакета).
+D=$(dirname "$(readlink -f "$0")")/..
+PYTHONPATH="$D/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m rubezh.gui "$@"

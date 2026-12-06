@@ -1,0 +1,20 @@
+Package: rubezh
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Erokhin D. A. <rubezh@localhost>
+Depends: python3 (>= 3.11), libbpf1, iproute2, openssl
+Recommends: logrotate, python3-pyqt6
+Section: net
+Priority: optional
+Installed-Size: @SIZE@
+Homepage: file:///usr/share/doc/rubezh/README
+Description: межсетевой экран «Рубеж» на eBPF (XDP, TC, cgroup)
+ Самостоятельный межсетевой экран для Linux: собственная виртуальная машина
+ байт-кода правил в eBPF по образцу nf_tables, свой трекер соединений,
+ входящий, исходящий и транзитный трафик, правила по программам,
+ интерактивный режим «разрешить / запретить», веб-интерфейс и настольное
+ приложение (PyQt6) с всплывающими запросами,
+ экспорт событий в syslog и Wazuh.
+ .
+ Программы eBPF собраны заранее (CO-RE): компилятор и заголовки ядра
+ на целевой машине не нужны.

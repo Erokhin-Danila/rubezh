@@ -1,0 +1,19 @@
+# Этап 7: правила по программам (cgroup), запросы ask и reject — стенд rubezh-lab.
+# Правила «app …» действуют только на адреса стенда, чтобы не мешать работе ноутбука.
+table inet rubezh {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		tcp dport 2222 ct state new ask            # спросить оператора о новом подключении
+		tcp dport 9091 reject                      # TCP → RST («соединение отклонено»)
+		udp dport 9092 reject                      # UDP → ICMP «порт недоступен»
+	}
+
+	chain output {
+		type filter hook output priority 0; policy accept;
+		app path "/usr/bin/curl" accept            # curl — доверенная программа
+		app path "/usr/bin/wget" ip daddr 10.20.0.0/24 drop
+		app user "nobody" ip daddr 10.20.0.0/24 reject
+		app unknown ip daddr 10.20.0.2 tcp dport 8081 ask
+		tcp dport 9093 reject                      # исходящее: RST вбрасывается локальному сокету
+	}
+}

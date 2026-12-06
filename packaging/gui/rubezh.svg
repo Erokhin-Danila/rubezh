@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- «Рубеж»: щит с линией рубежа — цвета макетов (фон #151B23, акцент #5AA9FF) -->
+  <path d="M32 4 L54 12 V30 C54 44 44.5 54.5 32 60 C19.5 54.5 10 44 10 30 V12 Z"
+        fill="#151B23" stroke="#5AA9FF" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M19 31 H45" stroke="#5AA9FF" stroke-width="4" stroke-linecap="round"/>
+  <path d="M24 22 V40 M32 18 V44 M40 22 V40" stroke="#E7ECF2" stroke-width="3" stroke-linecap="round" opacity="0.9"/>
+</svg>

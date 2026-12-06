@@ -1,0 +1,347 @@
+"""Тесты этапа 8 без root: пользователи (scrypt, блокировка, сессии), HTTP API (роли, CSRF,
+маршруты) и данные разделов. Карты ядра подменены словарями, сервер — без TLS на 127.0.0.1."""
+import contextlib
+import http.client
+import json
+import time
+
+import pytest
+
+from rubezh import auth, maps
+from rubezh.auth import Auth, AuthError
+from rubezh.manager import Manager
+from rubezh.maps import Config, Counter
+from rubezh.panel import Panel
+from rubezh.store import Store
+from rubezh.web import App, WebServer
+
+RULES = """table inet rubezh {
+  chain input { hook input priority 0; policy drop;
+    tcp dport 22 accept
+  }
+}
+"""
+
+
+class FakeMap(dict):
+    def update(self, k, v):
+        self[bytes(k)] = bytes(v)
+
+    def delete(self, k):
+        if bytes(k) not in self:
+            raise OSError("нет ключа")
+        del self[bytes(k)]
+
+
+class FakeMaps:
+    def __init__(self):
+        self.maps, self.cfg, self.bl, self.cnt = {}, Config(), {}, {}
+        self.counters = FakeMap()
+
+    def need(self, name):
+        return self.maps.setdefault(name, FakeMap())
+
+    def get_config(self):
+        return Config(**vars(self.cfg))
+
+    def set_config(self, c):
+        self.cfg = c
+
+    def counter(self, cid):
+        return Counter(self.cnt.get(cid, 0), 0)
+
+    def blacklist_add(self, net, ttl=0):
+        self.bl[str(net)] = ttl
+
+    def blacklist_del(self, net):
+        if str(net) not in self.bl:
+            raise OSError("нет")
+        del self.bl[str(net)]
+
+    def blacklist_list(self):
+        import ipaddress
+        return [maps.BLEntry(ipaddress.ip_network(n), None, 0) for n in self.bl]
+
+
+@pytest.fixture(autouse=True)
+def fast_scrypt(monkeypatch):
+    monkeypatch.setattr(auth, "SCRYPT", (2 ** 10, 8, 1))     # тесты быстрее; формат тот же
+
+
+@pytest.fixture
+def env(tmp_path):
+    fm = FakeMaps()
+    st = Store(str(tmp_path / "r.db"))
+    mgr = Manager(st, open_maps=lambda: contextlib.nullcontext(fm), meta_dir=str(tmp_path / "run"),
+                  ifindex=lambda n: 1)
+    a = Auth(st)
+    a.useradd("admin", "admin-pass-1", "admin")
+    a.useradd("oper", "oper-pass-1", "operator")
+    a.useradd("view", "view-pass-1", "viewer")
+    static = tmp_path / "web"
+    static.mkdir()
+    (static / "index.html").write_text("<!doctype html><title>Рубеж</title>", encoding="utf-8")
+    srv = WebServer(App(mgr, a, static=str(static), secure_cookie=False), ("127.0.0.1", 0), None)
+    srv.start()
+    yield srv, mgr, a, fm, st
+    srv.stop()
+    st.close()
+
+
+class Client:
+    def __init__(self, srv):
+        self.port = srv.server_address[1]
+        self.cookie = None
+
+    def req(self, method, path, body=None, csrf=True):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        h = {"Content-Type": "application/json"}
+        if csrf:
+            h["X-Rubezh"] = "1"
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        c.request(method, path, json.dumps(body) if body is not None else None, h)
+        r = c.getresponse()
+        data = r.read()
+        sc = r.getheader("Set-Cookie")
+        if sc:
+            self.cookie = sc.split(";")[0]
+            self.set_cookie = sc
+        c.close()
+        try:
+            return r.status, json.loads(data)
+        except ValueError:
+            return r.status, data.decode()
+
+    def login(self, user, pw):
+        return self.req("POST", "/api/login", {"login": user, "password": pw})
+
+
+# ---------- пароли и блокировка ----------
+def test_password_hash():
+    h = auth.hash_password("секрет-123")
+    assert h.startswith("scrypt$") and "секрет" not in h
+    assert auth.verify_password("секрет-123", h)
+    assert not auth.verify_password("секрет-124", h)
+    assert auth.hash_password("секрет-123") != h              # соль у каждого хеша своя
+    assert not auth.verify_password("x", "мусор")
+
+
+def test_users_table(tmp_path):
+    st = Store(str(tmp_path / "u.db"))
+    a = Auth(st)
+    a.useradd("danila", "длинный-пароль", "admin")
+    row = st.db.execute("SELECT * FROM users").fetchone()
+    assert row["role"] == "admin" and row["pwhash"].startswith("scrypt$")
+    for bad in (("", "длинный-пароль", "admin"), ("a b", "длинный-пароль", "admin"),
+                ("x", "корот", "admin"), ("x", "длинный-пароль", "root"), ("danila", "длинный-пароль", "viewer")):
+        with pytest.raises(AuthError):
+            a.useradd(*bad)
+    with pytest.raises(AuthError, match="последнего администратора"):
+        a.userdel("danila")
+    st.close()
+
+
+def test_lockout(tmp_path):
+    st = Store(str(tmp_path / "l.db"))
+    now = [1000.0]
+    a = Auth(st, clock=lambda: now[0])
+    a.useradd("u", "верный-пароль", "viewer")
+    for i in range(4):
+        with pytest.raises(AuthError) as e:
+            a.login("u", "неверный")
+        assert e.value.code == 401
+    with pytest.raises(AuthError) as e:                       # 5-я неудача — блокировка
+        a.login("u", "неверный")
+    assert e.value.code == 429 and e.value.retry_after == 900
+    with pytest.raises(AuthError) as e:                       # и верный пароль не помогает
+        a.login("u", "верный-пароль")
+    assert e.value.code == 429 and 0 < e.value.retry_after <= 900
+    now[0] += 15 * 60 + 1
+    s = a.login("u", "верный-пароль")
+    assert s.login == "u" and a.session(s.token) is s
+    # несуществующий логин тоже блокируется (нельзя перебирать имена по ответам)
+    for i in range(5):
+        with pytest.raises(AuthError):
+            a.login("нет-такого", "x")
+    with pytest.raises(AuthError) as e:
+        a.login("нет-такого", "x")
+    assert e.value.code == 429
+    # сессия истекает через 8 ч
+    now[0] += 8 * 3600 + 1
+    assert a.session(s.token) is None
+    assert any(r["action"] == "неудачный вход" for r in st.audit_log(50))
+    st.close()
+
+
+# ---------- HTTP ----------
+def test_auth_required_and_login(env):
+    srv, *_ = env
+    c = Client(srv)
+    assert c.req("GET", "/api/status")[0] == 401
+    st, r = c.login("admin", "неверный")
+    assert st == 401 and "error" in r
+    st, r = c.login("admin", "admin-pass-1")
+    assert st == 200 and r == {"login": "admin", "role": "admin"}
+    assert "HttpOnly" in c.set_cookie and "SameSite=Strict" in c.set_cookie
+    st, r = c.req("GET", "/api/me")
+    assert st == 200 and r["role"] == "admin"
+    st, r = c.req("GET", "/api/status")
+    assert st == 200 and r["mode"] == "interactive" and "host" in r
+    assert c.req("POST", "/api/logout")[0] == 200
+    c.cookie = c.cookie or None
+    assert c.req("GET", "/api/me")[0] == 401
+
+
+def test_lockout_http(env):
+    srv, *_ = env
+    c = Client(srv)
+    for _ in range(4):
+        assert c.login("view", "x")[0] == 401
+    st, r = c.login("view", "x")
+    assert st == 429 and r["retry_after"] == 900
+
+
+def test_csrf_header(env):
+    srv, *_ = env
+    c = Client(srv)
+    assert c.req("POST", "/api/login", {"login": "admin", "password": "admin-pass-1"}, csrf=False)[0] == 403
+    c.login("admin", "admin-pass-1")
+    st, r = c.req("POST", "/api/mode", {"mode": "strict"}, csrf=False)
+    assert st == 403 and "X-Rubezh" in r["error"]
+
+
+def test_roles(env):
+    srv, mgr, a, fm, st = env
+    v, o, ad = Client(srv), Client(srv), Client(srv)
+    v.login("view", "view-pass-1")
+    o.login("oper", "oper-pass-1")
+    ad.login("admin", "admin-pass-1")
+    # смотреть может любой
+    for path in ("/api/overview", "/api/rules", "/api/connections", "/api/apps", "/api/prompts",
+                 "/api/decisions", "/api/blacklist", "/api/journal", "/api/audit"):
+        assert v.req("GET", path)[0] == 200, path
+    # viewer ничего не меняет
+    assert v.req("POST", "/api/blacklist", {"net": "203.0.113.5", "ttl": 0})[0] == 403
+    assert v.req("POST", "/api/rules/apply", {"text": RULES})[0] == 403
+    # operator: чёрный список — да, правила, режим и пользователи — нет
+    assert o.req("POST", "/api/blacklist", {"net": "203.0.113.5", "ttl": 60, "reason": "скан"})[0] == 200
+    assert "203.0.113.5/32" in fm.bl
+    assert o.req("POST", "/api/rules/apply", {"text": RULES})[0] == 403
+    assert o.req("POST", "/api/mode", {"mode": "strict"})[0] == 403
+    assert o.req("GET", "/api/users")[0] == 403
+    # admin — всё
+    st_, r = ad.req("POST", "/api/mode", {"mode": "strict"})
+    assert st_ == 200 and fm.cfg.flags & maps.CFG_STRICT
+    assert ad.req("POST", "/api/mode", {"mode": "learning"})[0] == 200
+    assert fm.cfg.flags & maps.CFG_LEARNING and not fm.cfg.flags & maps.CFG_STRICT
+    assert ad.req("POST", "/api/mode", {"mode": "бог"})[0] == 400
+    st_, r = ad.req("GET", "/api/users")
+    assert st_ == 200 and {u["login"] for u in r["users"]} == {"admin", "oper", "view"}
+    assert all("pwhash" not in u for u in r["users"])
+    # аудит с логином
+    acts = {(x["who"], x["action"]) for x in st.audit_log(100)}
+    assert ("oper", "чёрный список: добавлен") in acts and ("admin", "режим работы") in acts
+
+
+def test_rules_flow(env):
+    srv, mgr, a, fm, st = env
+    c = Client(srv)
+    c.login("admin", "admin-pass-1")
+    st_, r = c.req("POST", "/api/rules/check", {"text": RULES.replace("accept", "acept")})
+    assert st_ == 400 and r["line"] == 3 and "error" in r
+    st_, r = c.req("POST", "/api/rules/check", {"text": RULES})
+    assert st_ == 200 and r["rules"] == 1
+    st_, r = c.req("POST", "/api/rules/apply", {"text": RULES, "confirm": 60, "comment": "из веба"})
+    assert st_ == 200 and r["status"] == "pending", r
+    st_, r = c.req("GET", "/api/status")
+    assert r["status"] == "pending" and r["deadline"] > time.time()
+    assert c.req("POST", "/api/rules/confirm")[0] == 200
+    st_, r = c.req("GET", "/api/rules")
+    assert r["status"] == "active" and "tcp dport 22 accept" in r["text"]
+    assert r["history"][0]["comment"] == "из веба" and r["history"][0]["author"] == "admin"
+    st_, r = c.req("POST", "/api/rules/apply", {"text": RULES.replace("22", "2222"), "confirm": 0})
+    assert st_ == 200
+    st_, r = c.req("POST", "/api/rules/rollback", {"version": 1})
+    assert st_ == 200
+    assert "dport 22 " in c.req("GET", "/api/rules")[1]["text"]
+
+
+def test_prompts_blacklist_users(env):
+    srv, mgr, a, fm, st = env
+    now = time.time()
+    st.db.execute("INSERT INTO prompts (created, last, akey, kind, title, info, status) "
+                  "VALUES (?, ?, ?, 'input', '10.0.0.5 → порт 22/tcp (input)', '{}', 'pending')",
+                  (now, now, "01" + "00" * 31))
+    c = Client(srv)
+    c.login("oper", "oper-pass-1")
+    st_, r = c.req("GET", "/api/prompts")
+    assert st_ == 200 and r["ttl"] == 120 and len(r["prompts"]) == 1
+    pid = r["prompts"][0]["id"]
+    st_, r = c.req("POST", f"/api/prompts/{pid}", {"action": "allow", "duration": 0})
+    assert st_ == 200 and r["verdict"] == "accept" and r["expires"] is None
+    assert c.req("POST", f"/api/prompts/{pid}", {"action": "deny"})[0] == 400   # уже решён
+    st_, r = c.req("GET", "/api/decisions")
+    did = r["decisions"][0]["id"]
+    assert c.req("DELETE", f"/api/decisions/{did}")[0] == 200
+    assert c.req("GET", "/api/decisions")[1]["decisions"] == []
+    # чёрный список
+    assert c.req("POST", "/api/blacklist", {"net": "198.51.100.0/24", "ttl": 0})[0] == 200
+    assert c.req("POST", "/api/blacklist", {"net": "не-адрес"})[0] == 400
+    assert c.req("GET", "/api/blacklist")[1]["items"][0]["net"] == "198.51.100.0/24"
+    assert c.req("DELETE", "/api/blacklist?net=198.51.100.0%2F24")[0] == 200
+    assert c.req("DELETE", "/api/blacklist?net=198.51.100.0%2F24")[0] == 400
+    # пользователи (admin)
+    ad = Client(srv)
+    ad.login("admin", "admin-pass-1")
+    assert ad.req("POST", "/api/users", {"login": "new", "password": "new-pass-12", "role": "viewer"})[0] == 200
+    assert Client(srv).login("new", "new-pass-12")[0] == 200
+    assert ad.req("DELETE", "/api/users/admin")[0] == 400                      # самого себя нельзя
+    assert ad.req("DELETE", "/api/users/new")[0] == 200
+
+
+def test_journal_and_static(env):
+    srv, mgr, a, fm, st = env
+    for i, (v, src) in enumerate([("drop", "1.2.3.4"), ("accept", "5.6.7.8"), ("drop", "1.2.3.4")]):
+        st.db.execute("INSERT INTO events (ts, kind, hook, verdict, prefix, family, proto, src, sport, dst, dport) "
+                      "VALUES (?, 'log', 'input', ?, 'IN', 4, 'tcp', ?, 1000, '10.0.0.1', 22)",
+                      (time.time(), v, src))
+    c = Client(srv)
+    c.login("view", "view-pass-1")
+    st_, r = c.req("GET", "/api/journal?verdict=drop")
+    assert st_ == 200 and len(r["events"]) == 2
+    assert len(c.req("GET", "/api/journal?q=5.6.7")[1]["events"]) == 1
+    st_, r = c.req("GET", "/api/overview")
+    assert r["top"][0] == {"ip": "1.2.3.4", "n": 2, "why": "IN"}
+    assert set(r["hooks"]) == {"input", "forward", "output", "connect"}
+    # статические файлы и защита от выхода за каталог
+    st_, body = c.req("GET", "/")
+    assert st_ == 200 and "Рубеж" in body
+    assert c.req("GET", "/../../etc/passwd")[0] == 404
+    assert c.req("GET", "/api/nope")[0] == 404
+    assert c.req("DELETE", "/api/overview")[0] == 405
+
+
+def test_series(env):
+    srv, mgr, a, fm, st = env
+    p = Panel(mgr)
+    p.sample(1.0)
+    fm.cnt[maps.CNT_VERDICT] = 10                 # input accept
+    fm.cnt[maps.CNT_VERDICT + 1] = 3              # input drop
+    fm.cnt[maps.CNT_XDP_DROP_BL] = 2
+    p.sample(6.0)
+    assert list(p.series) == [{"t": 6.0, "accept": 10, "drop": 5}]
+
+
+def test_publish_cert(tmp_path):
+    """Этап 11: публичная копия сертификата для rubezh-gui — 0644, без ключа."""
+    from rubezh import web
+    tls = tmp_path / "tls"
+    tls.mkdir()
+    (tls / "cert.pem").write_text("-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----\n")
+    (tls / "key.pem").write_text("секрет")
+    dest = tmp_path / "rubezh-web.pem"
+    assert web.publish_cert(str(tls), str(dest))
+    assert dest.read_text() == (tls / "cert.pem").read_text()
+    assert oct(dest.stat().st_mode & 0o777) == "0o644"
+    assert not web.publish_cert(str(tmp_path / "нет"), str(dest))

@@ -1,0 +1,3 @@
+/etc/rubezh/rubezhd.toml
+/etc/rubezh/rules.rbz
+/etc/logrotate.d/rubezh

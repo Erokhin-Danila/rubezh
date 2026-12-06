@@ -1,0 +1,28 @@
+# /etc/rubezh/rules.rbz — начальный набор правил «Рубежа».
+# Применяется службой один раз — при первом запуске, когда в БД ещё нет версий правил.
+# Дальше правила меняются через `rbz -f ФАЙЛ --confirm 60` или веб-интерфейс (с историей и откатом).
+#
+# По умолчанию: входящие — запрещено всё, кроме ответов, ICMP и SSH; транзит запрещён; исходящие разрешены.
+
+table inet rubezh {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		tcp dport 22 accept                 # SSH — первым: сеансы, открытые до запуска, не попадают в conntrack
+		ct state established,related accept
+		ct state invalid drop
+		ip protocol icmp accept
+		meta l4proto icmpv6 accept          # без ICMPv6 не работает обнаружение соседей IPv6
+		udp sport 67 udp dport 68 accept    # ответы DHCP (широковещательные — не попадают в conntrack)
+		udp sport 547 udp dport 546 accept  # DHCPv6
+		log prefix "вход-запрещён" drop
+	}
+
+	chain forward {
+		type filter hook forward priority 0; policy drop;
+		ct state established,related accept
+	}
+
+	chain output {
+		type filter hook output priority 0; policy accept;
+	}
+}

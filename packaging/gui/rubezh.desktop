@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Рубеж
+GenericName=Межсетевой экран
+Comment=Управление межсетевым экраном «Рубеж»: правила, соединения, запросы программ, журнал
+Exec=rubezh-gui
+Icon=rubezh
+Terminal=false
+Categories=System;Security;
+Keywords=firewall;фаервол;межсетевой экран;eBPF;
+StartupWMClass=rubezh

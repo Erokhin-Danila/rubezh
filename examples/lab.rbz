@@ -1,0 +1,46 @@
+# Правила стенда rubezh-lab (этап 5): тот же смысл, что у `rubezhd rules demo` этапа 4,
+# но заданы на языке .rbz.
+#   wan (10.20.0.0/24) → ноутбук: только ping (2/с) и HTTP 8080
+#   lan (10.10.0.0/24) → wan транзитом: только ICMP
+define LAN = "rz-lan"
+define WAN = "rz-wan"
+
+table inet rubezh {
+	set blacklist {
+		type ipv4_addr
+		flags interval, timeout
+		elements = { 10.20.0.66, 203.0.113.0/24 timeout 1h }
+	}
+	set web { type inet_service; elements = { 8080 } }
+
+	chain early {
+		type filter hook ingress priority -100;
+		ip saddr @blacklist drop
+		tcp flags syn limit rate over 200/second burst 400 packets per saddr drop
+	}
+
+	chain input {
+		type filter hook input priority 0; policy drop;
+		ct state established,related accept
+		ct state invalid drop
+		tcp dport 22 accept
+		icmp type echo-request limit rate 2/second accept
+		tcp dport @web accept
+		log prefix "IN-DROP" drop
+	}
+
+	chain forward {
+		type filter hook forward priority 0; policy drop;
+		ct state established,related accept
+		iif $LAN oif $WAN ip protocol icmp accept
+		jump fwd_audit
+	}
+
+	chain fwd_audit {
+		log prefix "FWD-DROP" counter
+	}
+
+	chain output {
+		type filter hook output priority 0; policy accept;
+	}
+}

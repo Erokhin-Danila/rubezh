@@ -1,0 +1,51 @@
+[Unit]
+Description=Межсетевой экран «Рубеж» (eBPF)
+Documentation=file:///usr/share/doc/rubezh/README
+# Фильтр должен работать раньше, чем сеть получит адреса.
+DefaultDependencies=no
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+After=local-fs.target sys-fs-bpf.mount systemd-sysctl.service
+Conflicts=shutdown.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/rubezhd run --config /etc/rubezh/rubezhd.toml
+Restart=on-failure
+RestartSec=2s
+WatchdogSec=30s
+TimeoutStartSec=60s
+# Остановка службы не снимает фильтр: программы закреплены в /sys/fs/bpf/rubezh.
+# Полностью выключить: systemctl stop rubezhd && rubezhd down
+KillMode=mixed
+
+# Не полный root: только нужные возможности ядра.
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/rubezh /var/log/rubezh /run /sys/fs/bpf
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=default
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+StateDirectory=rubezh
+StateDirectoryMode=0700
+LogsDirectory=rubezh
+LogsDirectoryMode=0750
+
+[Install]
+WantedBy=sysinit.target

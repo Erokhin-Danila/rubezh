@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Рубеж (значок и запросы)
+Comment=Значок «Рубежа» в трее и всплывающие запросы «Разрешить / Запретить»
+Exec=rubezh-gui --tray
+Icon=rubezh
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=5

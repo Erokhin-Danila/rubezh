@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Рубеж — чёрный список</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#0E1217}
+a{color:#9CC8FF}a:hover{color:#CFE4FF}
+.rz-mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.rz-card{background:#151B23;border:1px solid #263140;border-radius:14px}
+.rz-th{font-size:12px;font-weight:500;color:#9AA7B6;text-align:left;padding:10px 12px;border-bottom:1px solid #263140;white-space:nowrap}
+.rz-td{font-size:13px;padding:12px;border-bottom:1px solid #1E2731;white-space:nowrap;vertical-align:middle}
+.rz-chip{display:inline-flex;align-items:center;height:24px;padding:0 10px;border-radius:12px;font-size:12px;font-weight:600;white-space:nowrap}
+.rz-label{font-size:12px;color:#9AA7B6}
+.rz-field{box-sizing:border-box;min-height:44px;padding:0 12px;border-radius:10px;border:1px solid #2C3846;background:#0E1217;color:#E7ECF2;font:inherit;font-size:14px;width:100%}
+.rz-btn{border:1px solid #33414F;background:#1B232D;color:#E7ECF2;min-height:44px;padding:0 18px;border-radius:10px;font:inherit;font-size:14px;font-weight:600;cursor:pointer}
+</style>
+</helmet>
+<div style="display: flex; flex-wrap: wrap; min-height: 100vh; background: #0E1217; font-family: Inter, system-ui, sans-serif; color: #E7ECF2">
+  <div style="flex: 1 1 240px; display: flex">
+    <dc-import name="Nav" active="blacklist" hint-size="100%,100%"></dc-import>
+  </div>
+
+  <main style="flex: 999 1 560px; min-width: 0; box-sizing: border-box; padding: 28px 32px 40px; display: flex; flex-direction: column; gap: 20px">
+    <header style="display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px">
+      <div style="display: flex; flex-direction: column; gap: 6px">
+        <h1 style="margin: 0; font-size: 26px; font-weight: 700">Чёрный список</h1>
+        <p style="margin: 0; font-size: 13px; color: #9AA7B6">Набор <span class="rz-mono" style="color: #E7ECF2">@blacklist</span> · 1 204 записи · проверяется уже в драйвере сетевой карты (XDP)</p>
+      </div>
+      <div style="display: flex; gap: 10px">
+        <button class="rz-btn" type="button">Импорт списка</button>
+        <button class="rz-btn" type="button">Экспорт</button>
+      </div>
+    </header>
+
+    <form class="rz-card" aria-label="Добавить в чёрный список" style="padding: 18px; display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; align-items: end">
+      <div style="display: flex; flex-direction: column; gap: 6px">
+        <label class="rz-label" for="bl-addr">Адрес или подсеть</label>
+        <input id="bl-addr" class="rz-field rz-mono" type="text" placeholder="203.0.113.0/24">
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 6px">
+        <label class="rz-label" for="bl-term">Срок</label>
+        <select id="bl-term" class="rz-field">
+          <option>1 час</option>
+          <option>24 часа</option>
+          <option>7 дней</option>
+          <option selected>Бессрочно</option>
+        </select>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 6px">
+        <label class="rz-label" for="bl-dir">Направление</label>
+        <select id="bl-dir" class="rz-field">
+          <option selected>Входящий и исходящий</option>
+          <option>Только входящий</option>
+          <option>Только исходящий</option>
+        </select>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 6px">
+        <label class="rz-label" for="bl-why">Причина</label>
+        <input id="bl-why" class="rz-field" type="text" placeholder="Перебор паролей SSH">
+      </div>
+      <button class="rz-btn" type="button" style="background: #4A2A12; border-color: #8A4C1C; color: #FFD2B0">Заблокировать</button>
+    </form>
+
+    <div role="group" aria-label="Источник записи" style="display: flex; flex-wrap: wrap; gap: 8px">
+      <sc-for list="{{filters}}" as="f" hint-placeholder-count="4">
+        <button type="button" aria-pressed="{{f.pressed}}" onClick="{{f.pick}}" style="{{f.style}}">{{f.label}}</button>
+      </sc-for>
+    </div>
+
+    <section class="rz-card" aria-label="Записи чёрного списка" style="padding: 8px 8px 4px">
+      <div style="overflow-x: auto">
+        <table style="width: 100%; border-collapse: collapse; min-width: 960px">
+          <thead><tr>
+            <th class="rz-th">Адрес</th>
+            <th class="rz-th">Источник</th>
+            <th class="rz-th">Причина</th>
+            <th class="rz-th">Добавил</th>
+            <th class="rz-th">Действует до</th>
+            <th class="rz-th">Отброшено пакетов</th>
+            <th class="rz-th"><span style="position: absolute; left: -9999px">Действия</span></th>
+          </tr></thead>
+          <tbody>
+            <sc-for list="{{rows}}" as="r" hint-placeholder-count="8">
+              <tr>
+                <td class="rz-td rz-mono" style="font-weight: 500">{{r.addr}}</td>
+                <td class="rz-td"><span class="rz-chip" style="{{r.srcStyle}}">{{r.srcLabel}}</span></td>
+                <td class="rz-td" style="color: #C9D3DE; white-space: normal; min-width: 220px">{{r.why}}</td>
+                <td class="rz-td rz-mono" style="color: #9AA7B6">{{r.by}}</td>
+                <td class="rz-td rz-mono" style="color: #9AA7B6">{{r.until}}</td>
+                <td class="rz-td rz-mono">{{r.hits}}</td>
+                <td class="rz-td" style="text-align: right"><button class="rz-btn" type="button" style="min-height: 36px; font-size: 13px; padding: 0 12px">Снять блокировку</button></td>
+              </tr>
+            </sc-for>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":980}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { src: 'all' };
+  }
+  renderVals() {
+    const SRC = {
+      manual: { label: 'вручную', style: 'background: #1E2731; color: #D5DDE6' },
+      auto: { label: 'автоблокировка', style: 'background: #3A2414; color: #FFB07A' },
+      prompt: { label: 'решение по запросу', style: 'background: #2A2240; color: #CDB9FF' },
+      import: { label: 'импорт', style: 'background: #15283D; color: #8EC5FF' }
+    };
+    const all = [
+      { addr: '198.51.100.7', src: 'auto', why: 'SYN-флуд: 18 400 пакетов/с при пороге 200', by: 'rubezhd', until: '01.12 15:12', hits: '1 206 551' },
+      { addr: '203.0.113.0/24', src: 'manual', why: 'Перебор паролей SSH с нескольких адресов подсети', by: 'admin', until: 'бессрочно', hits: '48 210' },
+      { addr: '192.168.56.66', src: 'prompt', why: 'Оператор запретил подключение к порту 22', by: 'admin', until: 'бессрочно', hits: '19' },
+      { addr: '192.0.2.200', src: 'auto', why: 'Сканирование: 112 портов за 5 с', by: 'rubezhd', until: '02.12 14:01', hits: '904' },
+      { addr: '45.155.205.0/24', src: 'import', why: 'Список известных источников атак', by: 'admin', until: 'бессрочно', hits: '12 870' },
+      { addr: '10.10.0.5', src: 'manual', why: 'Узел ЛВС стучится на порт 4444 — проверка на заражение', by: 'operator', until: '08.12 10:00', hits: '3 118' },
+      { addr: '2001:db8:dead::/48', src: 'manual', why: 'Тест фильтрации IPv6', by: 'admin', until: 'бессрочно', hits: '0' }
+    ];
+    const fl = [
+      { id: 'all', label: 'Все' },
+      { id: 'manual', label: 'Вручную' },
+      { id: 'auto', label: 'Автоблокировка' },
+      { id: 'prompt', label: 'По запросу' },
+      { id: 'import', label: 'Импорт' }
+    ];
+    const base = 'border: 1px solid #2C3846; cursor: pointer; min-height: 40px; padding: 0 14px; border-radius: 20px; font: inherit; font-size: 13px; ';
+    const filters = fl.map((f) => ({
+      label: f.label,
+      pressed: f.id === this.state.src ? 'true' : 'false',
+      pick: () => this.setState({ src: f.id }),
+      style: base + (f.id === this.state.src ? 'background: #1F2B3A; color: #FFFFFF; font-weight: 600; border-color: #3B4C60' : 'background: transparent; color: #B4BFCC')
+    }));
+    const rows = all
+      .filter((r) => this.state.src === 'all' || r.src === this.state.src)
+      .map((r) => ({ ...r, srcLabel: SRC[r.src].label, srcStyle: SRC[r.src].style }));
+    return { filters, rows };
+  }
+}
+</script>
+</body>
+</html>

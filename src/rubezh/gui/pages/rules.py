@@ -1,0 +1,491 @@
+"""Правила: структура по цепочкам, редактор текста с подсветкой, проверка, применение с подтверждением,
+откат и история версий."""
+from __future__ import annotations
+
+import html
+import re
+
+from PyQt6.QtCore import QRect, QSize, Qt
+from PyQt6.QtGui import QColor, QPainter, QTextCursor, QTextFormat
+from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+                             QPlainTextEdit, QSpinBox, QStackedWidget, QTabBar, QTextEdit, QVBoxLayout, QWidget)
+
+from .. import fmt, worker
+from ..client import ApiError
+from ..highlight import RulesHighlighter
+from ..listing import parse_listing
+from ..theme import COLORS, mono_font, verdict_color
+from ..widgets import Cell, DataTable, Notice, Segmented, button, card, hbox, label
+from .base import Page
+
+
+class _Numbers(QWidget):
+    def __init__(self, editor: "CodeEditor"):
+        super().__init__(editor)
+        self.editor = editor
+
+    def sizeHint(self) -> QSize:
+        return QSize(self.editor.number_width(), 0)
+
+    def paintEvent(self, e) -> None:
+        self.editor.paint_numbers(e)
+
+
+class CodeEditor(QPlainTextEdit):
+    """Редактор правил: моноширинный шрифт, номера строк, подсветка строки с ошибкой."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("editor")
+        self.setFont(mono_font(10))
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.setTabStopDistance(self.fontMetrics().horizontalAdvance(" ") * 4)
+        self.error_line = 0
+        self.numbers = _Numbers(self)
+        self.blockCountChanged.connect(self._update_margin)
+        self.updateRequest.connect(self._scroll_numbers)
+        self.highlighter = RulesHighlighter(self.document())
+        self._update_margin()
+
+    def number_width(self) -> int:
+        digits = max(3, len(str(self.blockCount())))
+        return 18 + self.fontMetrics().horizontalAdvance("9") * digits
+
+    def _update_margin(self, _=0) -> None:
+        self.setViewportMargins(self.number_width(), 0, 0, 0)
+
+    def _scroll_numbers(self, rect, dy) -> None:
+        if dy:
+            self.numbers.scroll(0, dy)
+        else:
+            self.numbers.update(0, rect.y(), self.numbers.width(), rect.height())
+        if rect.contains(self.viewport().rect()):
+            self._update_margin()
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        cr = self.contentsRect()
+        self.numbers.setGeometry(QRect(cr.left(), cr.top(), self.number_width(), cr.height()))
+
+    def paint_numbers(self, event) -> None:
+        p = QPainter(self.numbers)
+        p.fillRect(event.rect(), QColor(COLORS["panel"]))
+        block = self.firstVisibleBlock()
+        n = block.blockNumber()
+        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+        while block.isValid() and top <= event.rect().bottom():
+            h = round(self.blockBoundingRect(block).height())
+            if block.isVisible() and top + h >= event.rect().top():
+                bad = n + 1 == self.error_line
+                p.setPen(QColor(COLORS["drop"] if bad else COLORS["line3"]))
+                p.drawText(0, top, self.numbers.width() - 8, self.fontMetrics().height(),
+                           Qt.AlignmentFlag.AlignRight, ("■" if bad else "") + str(n + 1))
+            block = block.next()
+            top += h
+            n += 1
+
+    def mark_error(self, line: int) -> None:
+        self.error_line = line
+        sels = []
+        if line > 0:
+            sel = QTextEdit.ExtraSelection()
+            sel.format.setBackground(QColor("#3A2014"))
+            sel.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+            sel.cursor = QTextCursor(self.document().findBlockByNumber(line - 1))
+            sels.append(sel)
+        self.setExtraSelections(sels)
+        self.numbers.update()
+
+    def goto(self, line: int, col: int = 1) -> None:
+        block = self.document().findBlockByNumber(max(0, line - 1))
+        cur = QTextCursor(block)
+        cur.setPosition(block.position() + min(max(0, col - 1), max(0, block.length() - 1)))
+        cur.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cur)
+        self.centerCursor()
+        self.setFocus()
+
+
+class RulesPage(Page):
+    title = "Правила"
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.data: dict | None = None
+        self.dirty = False
+        self.setting_text = False
+        self.loaded_ver = None
+        self.chains: list[dict] = []
+        self.chain = ""
+        self.diag_kind: str | None = None                # None — предупреждения службы; check / err — итог проверки
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(28, 18, 28, 18)
+        lay.setSpacing(10)
+
+        # заголовок раздела: версия, состояние, история, вид
+        self.summary = label("", "muted")
+        self.hist_btn = button("История версий", "link", on_click=self.toggle_history)
+        self.view = Segmented([("struct", "Структура"), ("text", "Текст")])
+        self.view.changed.connect(lambda v: self.stack.setCurrentIndex(0 if v == "struct" else 1))
+        lay.addLayout(hbox(self.summary, None, self.hist_btn, self.view))
+
+        # конфликт правок
+        self.conflict = Notice()
+        self.reload_btn = button("Загрузить версию с сервера", on_click=self.reload_server)
+        self.conflict_row = QWidget()
+        cr = hbox(self.conflict, self.reload_btn)
+        self.conflict_row.setLayout(cr)
+        self.conflict_row.hide()
+        lay.addWidget(self.conflict_row)
+
+        # предупреждения анализатора и ошибки проверки
+        self.diag_card = QFrame()
+        self.diag_card.setObjectName("card")
+        dl = QVBoxLayout(self.diag_card)
+        dl.setContentsMargins(14, 10, 14, 10)
+        dl.setSpacing(4)
+        self.diag_title = label("", "h3")
+        dl.addWidget(self.diag_title)
+        self.diag = QListWidget()
+        self.diag.itemClicked.connect(self.on_diag_click)
+        dl.addWidget(self.diag)
+        self.diag_card.hide()
+        lay.addWidget(self.diag_card)
+
+        # история версий
+        self.hist_card = card(QVBoxLayout(), margins=(0, 0, 0, 10), spacing=6)
+        self.history = DataTable(["Версия", "Создана", "Автор", "Источник", "Комментарий", "Статус"],
+                                 [80, 140, 110, 110, None, 150], "История пуста.", mono=(0,))
+        self.history.setMaximumHeight(190)
+        self.history.itemSelectionChanged.connect(self.update_buttons)
+        self.hist_card.layout().addWidget(self.history)
+        self.restore_btn = button("Вернуть выбранную версию", on_click=self.restore)
+        self.hist_card.layout().addLayout(hbox(14, self.restore_btn, None))
+        self.hist_card.hide()
+        lay.addWidget(self.hist_card)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_struct())
+        self.stack.addWidget(self._build_text())
+        lay.addWidget(self.stack, 1)
+        self.update_buttons()
+
+    # ---------- построение ----------
+    def _build_struct(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        self.tabs = QTabBar()
+        self.tabs.setExpanding(False)
+        self.tabs.setDrawBase(False)
+        self.tabs.currentChanged.connect(self.on_tab)
+        lay.addWidget(self.tabs)
+        self.chain_info = label("", "muted", wrap=True)
+        lay.addWidget(self.chain_info)
+        self.rules_table = DataTable(["Handle", "Условия", "Вердикт", "Пакетов", "Комментарий"],
+                                     [70, None, 170, 90, 240], "В цепочке нет правил, действует политика по умолчанию.",
+                                     mono=(0, 1))
+        box = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
+        box.layout().addWidget(self.rules_table)
+        lay.addWidget(box, 1)
+        return w
+
+    def _build_text(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        self.editor = CodeEditor()
+        self.editor.textChanged.connect(self.on_edit)
+        lay.addWidget(self.editor, 1)
+        self.comment = QLineEdit()
+        self.comment.setMaxLength(200)
+        self.comment.setPlaceholderText("Что изменилось и зачем")
+        self.confirm_sec = QSpinBox()
+        self.confirm_sec.setRange(0, 3600)
+        self.confirm_sec.setValue(60)
+        self.confirm_sec.setSuffix(" с")
+        self.confirm_sec.setToolTip("0 — применить без подтверждения (автоматического отката не будет)")
+        self.check_btn = button("Проверить", on_click=self.check)
+        self.apply_btn = button("Применить", "primary", on_click=self.apply)
+        self.confirm_btn = button("Подтвердить", on_click=lambda: self.act(self.client.confirm, "Правила подтверждены"))
+        self.rollback_btn = button("Откатить", on_click=self.rollback)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        c1 = QVBoxLayout()
+        c1.setSpacing(3)
+        c1.addWidget(label("Комментарий к версии", "small"))
+        c1.addWidget(self.comment)
+        c2 = QVBoxLayout()
+        c2.setSpacing(3)
+        c2.addWidget(label("Подтвердить в течение (0 — без подтверждения)", "small"))
+        c2.addWidget(self.confirm_sec)
+        row.addLayout(c1, 1)
+        row.addLayout(c2)
+        for b in (self.check_btn, self.apply_btn, self.confirm_btn, self.rollback_btn):
+            c = QVBoxLayout()
+            c.addWidget(label(" ", "small"))
+            c.addWidget(b)
+            row.addLayout(c)
+        lay.addLayout(row)
+        lay.addWidget(label("После применения с подтверждением нужно подтвердить изменения за указанное время. Если "
+                            "подтверждения не будет — например, новые правила закрыли вам доступ — фаервол сам "
+                            "вернётся к предыдущей версии.", "small", wrap=True))
+        return w
+
+    def subtitle(self) -> str:
+        return "Таблица inet rubezh: цепочки, порядок и проверка правил"
+
+    # ---------- данные ----------
+    def refresh(self) -> None:
+        self.load(self.client.rules, self.on_data)
+
+    def on_data(self, d: dict) -> None:
+        self.data = d
+        text = d.get("text") or ""
+        if not self.dirty:
+            if self.editor.toPlainText() != text:
+                self.set_text(text)
+            self.loaded_ver = d.get("version")
+        self.render()
+
+    def on_status(self) -> None:
+        if self.data:
+            self.render_summary()
+
+    def tick(self) -> None:
+        if self.data:
+            self.render_summary()
+
+    def set_text(self, text: str) -> None:
+        self.setting_text = True
+        self.editor.setPlainText(text)
+        self.editor.mark_error(0)
+        self.setting_text = False
+
+    def on_edit(self) -> None:
+        if not self.setting_text:
+            self.dirty = True
+            if self.editor.error_line:
+                self.editor.mark_error(0)
+            self.render()
+
+    def reload_server(self) -> None:
+        self.dirty = False
+        self.hide_diag()
+        if self.data:
+            self.set_text(self.data.get("text") or "")
+            self.loaded_ver = self.data.get("version")
+        self.render()
+
+    # ---------- отрисовка ----------
+    def render(self) -> None:
+        d = self.data
+        if not d:
+            return
+        conflict = self.dirty and self.loaded_ver is not None and d.get("version") != self.loaded_ver
+        if conflict:
+            self.conflict.show_message("warn", f"На сервере появилась новая версия правил v{d.get('version')}. "
+                                       "Ваши правки не потеряны и не перезаписаны.")
+        self.conflict_row.setVisible(conflict)
+        self.render_summary()
+        warns = d.get("warnings") or []
+        if self.diag_kind is None:                        # результат проверки не затираем
+            if warns:
+                self.show_diag(f"Анализатор правил: предупреждений — {len(warns)}", [("warn", w) for w in warns])
+            else:
+                self.diag_card.hide()
+        self.chains = parse_listing(d.get("listing") or "")
+        self.render_chains()
+        hist = d.get("history") or []
+        self.history.set_rows([[f"v{h['id']}", fmt.fmt_dt(h.get("created")), h.get("author") or "",
+                                Cell(h.get("source") or "", color=COLORS["muted"]), h.get("comment") or "",
+                                fmt.HIST_STATUS.get(h.get("status"), h.get("status") or "")] for h in hist],
+                              [h["id"] for h in hist])
+        self.update_buttons()
+
+    def render_summary(self) -> None:
+        d, st = self.data or {}, self.win.status or {}
+        pend = (st.get("status") or d.get("status")) == "pending"
+        dl = st.get("deadline") or d.get("deadline")
+        if pend:
+            left = max(0, int((dl or 0) - self.client.now() + 0.999))
+            state = f'<span style="color:{COLORS["warn"]}">▲ ждёт подтверждения' + (f": {left} с" if dl else "") + "</span>"
+        else:
+            state = f'<span style="color:{COLORS["ok"]}">● активна</span>'
+        v = d.get("version")
+        self.summary.setText(f'Версия <span style="color:{COLORS["text"]}">v{v if v is not None else "—"}</span>'
+                             f"&nbsp;&nbsp;&nbsp;Состояние {state}")
+        self.confirm_btn.setEnabled(pend and self.allowed("rules"))
+
+    def render_chains(self) -> None:
+        names = [c["name"] for c in self.chains]
+        if names != [self.tabs.tabData(i) for i in range(self.tabs.count())]:
+            self.tabs.blockSignals(True)
+            while self.tabs.count():
+                self.tabs.removeTab(0)
+            if self.chain not in names and names:
+                self.chain = next((c["name"] for c in self.chains if c["hook"] == "input"),
+                                  next((c["name"] for c in self.chains if c["hook"]), names[0]))
+            for c in self.chains:
+                self.tabs.setTabData(self.tabs.addTab(self.tab_title(c)), c["name"])
+            self.tabs.setCurrentIndex(names.index(self.chain) if self.chain in names else 0)
+            self.tabs.blockSignals(False)
+        for i, c in enumerate(self.chains):
+            self.tabs.setTabText(i, self.tab_title(c))
+        ch = next((c for c in self.chains if c["name"] == self.chain), None)
+        if ch is None:
+            self.chain_info.setText("Цепочек в таблице нет.")
+            self.rules_table.set_rows([])
+            return
+        pol = fmt.vnorm(ch["policy"])
+        pol_text = fmt.verdict_text(pol, True) if pol else (ch["policy"] or "—")
+        info = [("Таблица", ch["table"] or "—"), ("Точка перехвата", ch["hook"] or "нет (цепочка-приёмник)")]
+        if ch["prio"]:
+            info.append(("Приоритет", ch["prio"]))
+        if ch["hook"]:
+            info.append(("Политика по умолчанию", pol_text))
+        self.chain_info.setText("&nbsp;&nbsp;&nbsp;&nbsp;".join(
+            f"{html.escape(k)}: <span style='color:{COLORS['text']}'>{html.escape(str(v))}</span>" for k, v in info))
+        rows = []
+        for i, r in enumerate(ch["rules"]):
+            rows.append([r["handle"] if r["handle"] is not None else str(i + 1),
+                         "  ·  ".join(r["chips"]) or Cell("любой пакет", color=COLORS["muted"], mono=False),
+                         self.rule_verdict(r),
+                         Cell("—" if r["pkts"] is None else fmt.fmt_num(r["pkts"]), right=True,
+                              color=COLORS["text"] if r["pkts"] == 0 else COLORS["muted"],
+                              tip="Правило ещё не срабатывало" if r["pkts"] == 0 else ""),
+                         Cell(r["comment"], color=COLORS["muted"])])
+        self.rules_table.set_rows(rows)
+
+    @staticmethod
+    def tab_title(c: dict) -> str:
+        return (fmt.HOOK[c["name"]] + " · " if c["name"] in fmt.HOOK else "") + f"{c['name']}   {len(c['rules'])}"
+
+    @staticmethod
+    def rule_verdict(r: dict) -> Cell:
+        k = fmt.vnorm(r["verb"])
+        if k:
+            c = fmt.verdict_text(k, True) + (f"  {r['rest']}" if r["rest"] else "")
+            return Cell(c, color=verdict_color(k))
+        if r["verb"] in ("jump", "goto"):
+            return Cell(f"→ в цепочку {r['target']}", color=COLORS["muted2"])
+        if r["verb"] == "return":
+            return Cell("↩ вернуться", color=COLORS["muted2"])
+        if r["verb"] == "continue":
+            return Cell("→ продолжить", color=COLORS["muted2"])
+        return Cell("—", color=COLORS["muted"])
+
+    def on_tab(self, i: int) -> None:
+        if i >= 0:
+            self.chain = self.tabs.tabData(i)
+            self.render_chains()
+
+    def toggle_history(self) -> None:
+        self.hist_card.setVisible(not self.hist_card.isVisible())
+
+    def update_buttons(self) -> None:
+        ok = self.allowed("rules")
+        tip = "" if ok else self.denied_tip()
+        for b in (self.apply_btn, self.rollback_btn):
+            b.setEnabled(ok)
+            b.setToolTip(tip)
+        self.comment.setEnabled(ok)
+        self.confirm_sec.setEnabled(ok)
+        self.editor.setReadOnly(not ok)
+        key, d = self.history.selected_key(), self.data or {}
+        is_active = key is not None and d.get("version") == key and d.get("status") == "active"
+        self.restore_btn.setEnabled(ok and key is not None and not is_active)
+        self.restore_btn.setToolTip(tip)
+
+    # ---------- проверка и ошибки ----------
+    def show_diag(self, title: str, items: list[tuple[str, str]], lines: list[int | None] | None = None) -> None:
+        """items: (kind, текст); kind: ok / warn / err. Элемент с номером строки переходит к ней по щелчку."""
+        self.diag.clear()
+        mark = {"ok": ("●", COLORS["ok"]), "warn": ("▲", COLORS["warn"]), "err": ("■", COLORS["drop"])}
+        for n, (kind, text) in enumerate(items):
+            line = (lines[n] if lines else None) or self.line_of(text)
+            it = QListWidgetItem(f"{mark[kind][0]}  {text}" + (f"   (строка {line}, нажмите для перехода)" if line else ""))
+            it.setForeground(QColor(mark[kind][1] if kind == "err" else COLORS["text"]))
+            it.setData(Qt.ItemDataRole.UserRole, line)
+            self.diag.addItem(it)
+        self.diag_title.setText(title)
+        self.diag.setFixedHeight(min(112, 26 * len(items) + 6))
+        self.diag_card.setVisible(True)
+
+    def hide_diag(self) -> None:
+        self.diag_kind = None
+        self.diag_card.hide()
+
+    @staticmethod
+    def line_of(text: str) -> int | None:
+        m = re.search(r"строк[аиеу]?\s+(\d+)", text)
+        return int(m.group(1)) if m else None
+
+    def on_diag_click(self, it: QListWidgetItem) -> None:
+        line = it.data(Qt.ItemDataRole.UserRole)
+        if line:
+            self.view.set_value("text", True)
+            self.editor.goto(int(line))
+
+    def on_rule_error(self, e: Exception) -> None:
+        if isinstance(e, ApiError) and e.status == 400:
+            line, col = int(e.data.get("line") or 0), int(e.data.get("col") or 1)
+            self.view.set_value("text", True)
+            if line:
+                self.editor.mark_error(line)
+                self.editor.goto(line, col)
+            self.diag_kind = "err"
+            self.show_diag("Ошибка в правилах" + (f": строка {line}, столбец {col}" if line else ""),
+                           [("err", e.message)], [line or None])
+        else:
+            self.win.on_error(e, show=True)
+
+    def check(self) -> None:
+        text, c = self.editor.toPlainText(), self.client
+
+        def ok(r):
+            self.win.set_online(True)
+            self.editor.mark_error(0)
+            self.diag_kind = "check"
+            warns = r.get("warnings") or []
+            n = r.get("rules")
+            self.show_diag(f"Проверка пройдена: синтаксис корректен, разобрано правил — {fmt.fmt_num(len(n) if isinstance(n, list) else n)}, "
+                           f"предупреждений — {len(warns)}", [("warn", w) for w in warns] or [("ok", "Замечаний нет")])
+
+        worker.call(lambda: c.check(text), ok, self.on_rule_error)
+
+    def apply(self) -> None:
+        text, comment, sec, c = self.editor.toPlainText(), self.comment.text().strip(), self.confirm_sec.value(), self.client
+        if sec == 0 and QMessageBox.question(self, "Применить правила", "Применить правила без подтверждения? "
+                                             "Автоматического отката не будет.") != QMessageBox.StandardButton.Yes:
+            return
+
+        def ok(_):
+            self.win.set_online(True)
+            self.dirty = False
+            self.editor.mark_error(0)
+            self.hide_diag()
+            self.win.notify(f"Правила применены. Подтвердите их в течение {sec} с." if sec
+                            else "Правила применены без подтверждения.", "ok")
+            self.win.refresh_all()
+
+        worker.call(lambda: c.apply(text, sec, comment), ok, self.on_rule_error)
+
+    def rollback(self) -> None:
+        if QMessageBox.question(self, "Откатить правила", "Вернуться к предыдущей версии правил?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.act(self.client.rollback, "Выполнен откат правил", self.after_rollback)
+
+    def restore(self) -> None:
+        v = self.history.selected_key()
+        if v is None or QMessageBox.question(self, "Вернуть версию", f"Вернуть правила версии v{v}?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.act(lambda: self.client.rollback(v), f"Версия v{v} возвращена", self.after_rollback)
+
+    def after_rollback(self, _=None) -> None:
+        self.dirty = False
+        self.hide_diag()

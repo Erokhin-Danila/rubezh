@@ -1,0 +1,99 @@
+{
+  // Задачи «Рубежа» для VS Code (Терминал → Выполнить задачу…). Команды с sudo спрашивают пароль в терминале.
+  // Рабочая установка — служба rubezhd из пакета; «Запустить из исходников» временно подменяет её кодом из src/.
+  "version": "2.0.0",
+  "options": { "env": { "PYTHONPATH": "${workspaceFolder}/src" } },
+  "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+  "tasks": [
+    {
+      "label": "Рубеж: состояние службы и счётчики",
+      "type": "shell",
+      "command": "systemctl status rubezhd --no-pager -n 0; echo; sudo rubezhd stats; echo; sudo rbz status",
+      "problemMatcher": []
+    },
+    {
+      "label": "Рубеж: журнал службы (в реальном времени)",
+      "type": "shell",
+      "command": "journalctl -u rubezhd -f -n 30 -o cat",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "Рубеж: события фильтра (monitor)",
+      "type": "shell",
+      "command": "sudo rubezhd monitor",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "Рубеж: открыть веб-интерфейс",
+      "type": "shell",
+      "command": "xdg-open https://127.0.0.1:8443/",
+      "presentation": { "reveal": "silent" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Рубеж: интерфейс в демо-режиме (без службы и root)",
+      "detail": "Статические файлы src/rubezh/web на http://127.0.0.1:8090/?demo со встроенными примерами данных",
+      "type": "shell",
+      "command": "(sleep 1; xdg-open 'http://127.0.0.1:8090/?demo') & python3 -m http.server 8090 --bind 127.0.0.1 --directory src/rubezh/web",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "Рубеж: проверить и применить правила (rules.rbz)",
+      "type": "shell",
+      "command": "rbz check /etc/rubezh/rules.rbz && sudo rbz -f /etc/rubezh/rules.rbz",
+      "problemMatcher": []
+    },
+    {
+      "label": "Рубеж: запустить из исходников (вместо службы)",
+      "detail": "Останавливает службу, запускает bin/rubezhd run с /etc/rubezh/rubezhd.toml; Ctrl+C — вернуть службу",
+      "type": "shell",
+      "command": "sudo systemctl stop rubezhd && trap 'sudo systemctl start rubezhd; echo служба rubezhd снова запущена' EXIT INT; sudo ${workspaceFolder}/bin/rubezhd run --config /etc/rubezh/rubezhd.toml",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "Сборка: программы eBPF",
+      "type": "shell",
+      "command": "make all",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "Сборка: пакет .deb",
+      "type": "shell",
+      "command": "make deb && ls -l dist/",
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "Тесты: без root (язык, хранилище, экспорт, веб)",
+      "type": "shell",
+      "command": "python3 -m pytest -q tests/lang tests/store tests/export tests/web",
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "Тесты: eBPF (root)",
+      "type": "shell",
+      "command": "make test",
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "Тесты: стенд netns этапов 5–8 (root)",
+      "type": "shell",
+      "command": "sudo tests/netns/run.sh 05-rbz 06-service 07-app 08-web",
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "Этап 10: графики замеров",
+      "type": "shell",
+      "command": "python3 tests/bench/plots.py bench-results && xdg-open bench-results/plots",
+      "problemMatcher": []
+    }
+  ]
+}

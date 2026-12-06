@@ -1,0 +1,10 @@
+{
+  "python.analysis.extraPaths": ["${workspaceFolder}/src"],
+  "python.testing.pytestEnabled": true,
+  "python.testing.pytestArgs": ["tests/lang", "tests/store", "tests/export", "tests/web"],
+  "terminal.integrated.env.linux": { "PYTHONPATH": "${workspaceFolder}/src" },
+  "files.associations": { "*.rbz": "shellscript", "*.toml": "toml" },
+  "files.exclude": { "**/__pycache__": true, ".pytest_cache": true },
+  "C_Cpp.default.includePath": ["${workspaceFolder}/bpf"],
+  "C_Cpp.default.defines": ["__TARGET_ARCH_x86"]
+}

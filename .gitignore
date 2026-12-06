@@ -1,0 +1,7 @@
+bpf/vmlinux.h
+src/rubezh/bpfobj/*.o
+__pycache__/
+.pytest_cache/
+dist/
+*.deb
+bench-results/log.txt

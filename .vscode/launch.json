@@ -1,0 +1,25 @@
+{
+  // «Запуск и отладка» (F5). Служба работает с правами root, поэтому реальный запуск идёт задачей
+  // в терминале (там sudo спросит пароль), а браузер открывается на интерфейс.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Рубеж: веб-интерфейс (работающая служба)",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "xdg-open https://127.0.0.1:8443/ && echo 'Интерфейс открыт в браузере: https://127.0.0.1:8443/'"
+    },
+    {
+      "name": "Рубеж: интерфейс в демо-режиме",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "(sleep 1; xdg-open 'http://127.0.0.1:8090/?demo') & python3 -m http.server 8090 --bind 127.0.0.1 --directory src/rubezh/web"
+    },
+    {
+      "name": "Рубеж: запустить службу из исходников",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "sudo systemctl stop rubezhd && trap 'sudo systemctl start rubezhd; echo служба rubezhd снова запущена' EXIT INT; (sleep 4; xdg-open https://127.0.0.1:8443/) & sudo ${workspaceFolder}/bin/rubezhd run --config /etc/rubezh/rubezhd.toml"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+<!--
+  Декодер Wazuh для «Рубежа»: сообщения syslog программы rubezhd (тело — JSON).
+  Для файла /var/log/rubezh/events.json (localfile, log_format json) он не нужен — там работает встроенный json.
+-->
+<decoder name="rubezh">
+  <program_name>^rubezhd$</program_name>
+  <plugin_decoder>JSON_Decoder</plugin_decoder>
+</decoder>

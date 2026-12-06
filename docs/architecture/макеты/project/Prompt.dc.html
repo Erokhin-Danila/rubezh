@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Рубеж — запрос оператору</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#0E1217}
+a{color:#9CC8FF}a:hover{color:#CFE4FF}
+.rz-mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.rz-btn{border:1px solid #33414F;background:#1B232D;color:#E7ECF2;min-height:48px;padding:0 16px;border-radius:10px;font:inherit;font-size:14px;font-weight:600;cursor:pointer}
+.rz-k{font-size:12px;color:#9AA7B6}
+</style>
+</helmet>
+<div style="width: 600px; height: 680px; box-sizing: border-box; padding: 24px; background: #0A0D11; display: flex; align-items: center; justify-content: center; font-family: Inter, system-ui, sans-serif; color: #E7ECF2">
+  <section role="dialog" aria-labelledby="rz-q-title" style="width: 100%; box-sizing: border-box; background: #151B23; border: 1px solid #4A3D73; border-radius: 18px; padding: 24px; display: flex; flex-direction: column; gap: 18px">
+    <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px">
+      <div style="display: flex; align-items: center; gap: 12px">
+        <div style="width: 40px; height: 40px; border-radius: 10px; background: #2A2240; display: flex; align-items: center; justify-content: center">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#CDB9FF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"></path></svg>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 2px">
+          <span style="font-size: 12px; color: #CDB9FF; font-weight: 600">Запрос 1 из 2 · входящее подключение</span>
+          <h1 id="rz-q-title" style="margin: 0; font-size: 19px; font-weight: 700">Пустить клиента к службе SSH?</h1>
+        </div>
+      </div>
+      <div role="timer" aria-label="Осталось времени на решение" style="width: 56px; height: 56px; border-radius: 28px; border: 3px solid #B69CFF; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 15px; font-weight: 500">{{secs}}</div>
+    </div>
+
+    <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding: 16px; background: #0E1217; border-radius: 12px">
+      <div style="display: flex; flex-direction: column; gap: 3px"><span class="rz-k">Откуда</span><span class="rz-mono" style="font-size: 14px">192.168.56.10:53926</span></div>
+      <div style="display: flex; flex-direction: column; gap: 3px"><span class="rz-k">Куда</span><span class="rz-mono" style="font-size: 14px">192.168.56.20:22 / TCP</span></div>
+      <div style="display: flex; flex-direction: column; gap: 3px"><span class="rz-k">Служба на порту</span><span class="rz-mono" style="font-size: 14px">sshd · PID 812 · root</span></div>
+      <div style="display: flex; flex-direction: column; gap: 3px"><span class="rz-k">Интерфейс</span><span class="rz-mono" style="font-size: 14px">enp0s8 (host-only)</span></div>
+      <div style="display: flex; flex-direction: column; gap: 3px"><span class="rz-k">Раньше с этого адреса</span><span style="font-size: 14px">впервые</span></div>
+      <div style="display: flex; flex-direction: column; gap: 3px"><span class="rz-k">Сработало правило</span><span class="rz-mono" style="font-size: 14px">input #7 ask</span></div>
+    </div>
+
+    <p style="margin: 0; font-size: 13px; color: #9AA7B6; line-height: 1.5">Первый пакет клиента задержан. Клиент сам повторит попытку через 1, 3 и 7 секунд — если вы разрешите сейчас, подключение пройдёт без ошибки.</p>
+
+    <sc-if value="{{decided}}" hint-placeholder-val="{{ false }}">
+      <div role="status" style="padding: 12px 14px; border-radius: 10px; background: #1B232D; font-size: 14px">{{result}}</div>
+    </sc-if>
+
+    <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
+      <button class="rz-btn" type="button" onClick="{{once}}">Разрешить один раз</button>
+      <button class="rz-btn" type="button" onClick="{{always}}" style="background: #1E4F86; border-color: #2E6BB0; color: #FFFFFF">Разрешить всегда</button>
+      <button class="rz-btn" type="button" onClick="{{deny}}" style="background: #4A2A12; border-color: #8A4C1C; color: #FFD2B0">Запретить адрес</button>
+      <button class="rz-btn" type="button" onClick="{{denyNet}}" style="color: #FFB07A; border-color: #6B4A1F">Запретить подсеть /24</button>
+    </div>
+
+    <div style="display: flex; align-items: center; gap: 10px">
+      <input id="rz-q-port" type="checkbox" checked style="width: 20px; height: 20px; accent-color: #5AA9FF">
+      <label for="rz-q-port" style="font-size: 13px; color: #C9D3DE">Решение только для порта 22, а не для всех портов</label>
+    </div>
+    <div style="font-size: 12px; color: #9AA7B6">Если не ответить, сработает политика цепочки: <strong style="color: #FFB07A; font-weight: 600">запретить</strong>.</div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":600,"height":680}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { left: 30, result: '' };
+  }
+  componentDidMount() {
+    this.timer = setInterval(() => {
+      if (this.state.result) return;
+      this.setState({ left: this.state.left > 0 ? this.state.left - 1 : 30 });
+    }, 1000);
+  }
+  componentWillUnmount() {
+    clearInterval(this.timer);
+  }
+  renderVals() {
+    const set = (t) => () => this.setState({ result: t });
+    return {
+      secs: this.state.left + ' с',
+      decided: !!this.state.result,
+      result: this.state.result,
+      once: set('Разрешено один раз: адрес добавлен в @allowed_tmp на 10 минут.'),
+      always: set('192.168.56.10 добавлен в @trusted для порта 22.'),
+      deny: set('192.168.56.10 добавлен в чёрный список.'),
+      denyNet: set('192.168.56.0/24 добавлена в чёрный список. Внимание: это ваша host-only сеть.')
+    };
+  }
+}
+</script>
+</body>
+</html>

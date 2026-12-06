@@ -1,0 +1,163 @@
+"""События и интерактивный режим «Разрешить / Запретить» (раздел 6 архитектуры).
+
+Служба читает кольцевой буфер `events`, обогащает события (PID → путь программы,
+UID → пользователь), пишет их в БД, а события ask превращает в запросы оператору.
+Решение оператора записывается в карту `ask_dec` (ядро применяет его к следующему пакету
+или вызову connect()) и в БД — оно переживает перезапуск службы.
+"""
+from __future__ import annotations
+
+import json
+import struct
+import threading
+import time
+
+from . import events
+from .maps import boot_now_ns
+from .store import Store
+
+ASK_KEY = struct.Struct("<BBHIQ16s")       # struct rz_ask_key
+ASK_DEC = struct.Struct("<QII")            # struct rz_ask_dec
+V_ACCEPT, V_DROP = 1, 2
+PROMPT_TTL = 120                           # запрос без ответа «истекает» (пакеты и так отброшены)
+ONCE = 60                                  # «разрешить один раз» — окно для повторной попытки
+KEEP_EVENTS = 200_000
+
+
+def ask_key(ev: events.Event) -> bytes:
+    if ev.hook == "connect":
+        return ASK_KEY.pack(2, 0, 0, ev.app_dev, ev.app_ino, bytes(16))
+    import ipaddress
+    a = ipaddress.ip_address(ev.src).packed.ljust(16, b"\0")
+    return ASK_KEY.pack(1, ev.family, ev.dport, 0, 0, a)
+
+
+class Prompts:
+    def __init__(self, store: Store, open_maps):
+        self.store, self.open_maps = store, open_maps
+        self.lock = threading.RLock()
+        self.n = 0
+
+    # ---------- события ----------
+    def on_event(self, ev: events.Event, prefix: str = "") -> str:
+        """Событие → журнал (и запрос, если ask). Возвращает путь программы (для экспорта)."""
+        path = events.exe_of(ev.pid) if ev.pid else ""
+        db = self.store.db
+        with self.store.lock:
+            db.execute("INSERT INTO events (ts, kind, hook, verdict, prefix, family, proto, src, sport, dst, "
+                       "dport, ifname, pid, uid, comm, path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (ev.time.timestamp(), ev.kind, ev.hook, ev.verdict, prefix, ev.family, ev.proto,
+                        ev.src, ev.sport, ev.dst, ev.dport, ev.ifname() if ev.ifindex else "",
+                        ev.pid, ev.uid, ev.comm, path))
+        if ev.kind == "ask":
+            self._ask(ev, path)
+        self.n += 1
+        if self.n % 1000 == 0:
+            with self.store.lock:
+                db.execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?", (KEEP_EVENTS,))
+        return path
+
+    def _ask(self, ev: events.Event, path: str) -> None:
+        key = ask_key(ev).hex()
+        if ev.hook == "connect":
+            user = events.user_of(ev.uid)
+            prog = path or ev.comm
+            title = f"{prog} ({user}) хочет подключиться к {ev.dst}:{ev.dport}/{ev.proto}"
+            info = {"path": path, "comm": ev.comm, "pid": ev.pid, "uid": ev.uid, "user": user,
+                    "dst": ev.dst, "dport": ev.dport, "proto": ev.proto}
+            kind = "app"
+        else:
+            title = f"{ev.src} → порт {ev.dport}/{ev.proto} ({ev.hook})"
+            info = {"src": ev.src, "dst": ev.dst, "dport": ev.dport, "proto": ev.proto, "hook": ev.hook}
+            kind = "input"
+        db = self.store.db
+        with self.store.lock:
+            row = db.execute("SELECT id FROM prompts WHERE akey = ? AND status = 'pending'", (key,)).fetchone()
+            if row:
+                db.execute("UPDATE prompts SET last = ?, hits = hits + 1 WHERE id = ?", (time.time(), row[0]))
+            else:
+                db.execute("INSERT INTO prompts (created, last, akey, kind, title, info, status) "
+                           "VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+                           (time.time(), time.time(), key, kind, title, json.dumps(info, ensure_ascii=False)))
+
+    def events_after(self, after: int = 0, limit: int = 200) -> list[dict]:
+        if after <= 0:       # первый запрос — последние события
+            rows = self.store.db.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return [dict(r) for r in reversed(rows)]
+        rows = self.store.db.execute("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?", (after, limit))
+        return [dict(r) for r in rows]
+
+    # ---------- запросы ----------
+    def expire(self) -> int:
+        with self.store.lock:
+            cur = self.store.db.execute("UPDATE prompts SET status = 'expired' WHERE status = 'pending' "
+                                        "AND last < ?", (time.time() - PROMPT_TTL,))
+            return cur.rowcount
+
+    def pending(self) -> list[dict]:
+        rows = self.store.db.execute("SELECT * FROM prompts WHERE status = 'pending' ORDER BY id")
+        return [dict(r, info=json.loads(r["info"])) for r in rows]
+
+    def decide(self, pid: int, action: str, who: str, duration: float | None = None) -> dict:
+        """action: allow / deny; duration: секунды, None — по умолчанию (allow — один раз, deny — всегда),
+        0 — бессрочно."""
+        with self.lock:
+            p = self.store.db.execute("SELECT * FROM prompts WHERE id = ?", (pid,)).fetchone()
+            if p is None:
+                raise KeyError(f"нет запроса {pid}")
+            if p["status"] != "pending":
+                raise ValueError(f"запрос {pid} уже {'решён' if p['status'] == 'decided' else 'истёк'}")
+            if action not in ("allow", "deny"):
+                raise ValueError("решение: allow или deny")
+            if duration is None:
+                duration = ONCE if action == "allow" else 0
+            verdict = "accept" if action == "allow" else "drop"
+            self._write(p["akey"], verdict, duration)
+            exp = time.time() + duration if duration else None
+            with self.store.lock:
+                self.store.db.execute(
+                    "INSERT INTO decisions (created, who, akey, title, verdict, expires) VALUES (?,?,?,?,?,?) "
+                    "ON CONFLICT(akey) DO UPDATE SET created=excluded.created, who=excluded.who, "
+                    "verdict=excluded.verdict, expires=excluded.expires, title=excluded.title",
+                    (time.time(), who, p["akey"], p["title"], verdict, exp))
+                self.store.db.execute("UPDATE prompts SET status = 'decided', decision = ? WHERE id = ?",
+                                      (f"{verdict}" + (f" на {duration:g} с" if duration else " всегда"), pid))
+            self.store.audit(who, "решение по запросу", f"{p['title']}: {verdict}"
+                             + (f" на {duration:g} с" if duration else " бессрочно"))
+            return {"prompt": pid, "verdict": verdict, "expires": exp}
+
+    def _write(self, akey_hex: str, verdict: str, duration: float) -> None:
+        exp = boot_now_ns() + int(duration * 1e9) if duration else 0
+        with self.open_maps() as m:
+            m.need("ask_dec").update(bytes.fromhex(akey_hex),
+                                     ASK_DEC.pack(exp, V_ACCEPT if verdict == "accept" else V_DROP, 0))
+
+    def decisions(self) -> list[dict]:
+        now = time.time()
+        rows = self.store.db.execute("SELECT * FROM decisions WHERE expires IS NULL OR expires > ? ORDER BY id",
+                                     (now,))
+        return [dict(r) for r in rows]
+
+    def forget(self, did: int, who: str) -> dict:
+        with self.lock:
+            r = self.store.db.execute("SELECT * FROM decisions WHERE id = ?", (did,)).fetchone()
+            if r is None:
+                raise KeyError(f"нет решения {did}")
+            with self.open_maps() as m:
+                try:
+                    m.need("ask_dec").delete(bytes.fromhex(r["akey"]))
+                except OSError:
+                    pass
+            with self.store.lock:
+                self.store.db.execute("DELETE FROM decisions WHERE id = ?", (did,))
+            self.store.audit(who, "отмена решения", r["title"])
+            return {"forgot": did}
+
+    def restore(self) -> int:
+        """Старт службы: действующие решения из БД → карта ask_dec."""
+        n = 0
+        for d in self.decisions():
+            left = d["expires"] - time.time() if d["expires"] else 0
+            self._write(d["akey"], d["verdict"], left)
+            n += 1
+        return n

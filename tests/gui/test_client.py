@@ -1,0 +1,338 @@
+"""Тесты клиента настольного приложения (этап 11) без Qt и без root: ApiClient против настоящего
+WebServer на 127.0.0.1 (карты ядра подменены, как в tests/web), закрепление сертификата — на
+настоящем TLS-сервере с самоподписанным сертификатом (openssl; без него эти тесты пропускаются)."""
+import contextlib
+import http.client
+import json
+import shutil
+import ssl
+import time
+
+import pytest
+
+from rubezh import auth, maps
+from rubezh.auth import Auth
+from rubezh.gui.client import (ApiClient, ApiError, CertMismatch, CertUnknown, fingerprint, format_fingerprint,
+                               load_settings, save_settings)
+from rubezh.manager import Manager
+from rubezh.maps import Config, Counter
+from rubezh.store import Store
+from rubezh.web import App, WebServer, tls_context
+
+RULES = """table inet rubezh {
+  chain input { hook input priority 0; policy drop;
+    tcp dport 22 accept
+  }
+}
+"""
+
+
+class FakeMap(dict):
+    def update(self, k, v):
+        self[bytes(k)] = bytes(v)
+
+    def delete(self, k):
+        if bytes(k) not in self:
+            raise OSError("нет ключа")
+        del self[bytes(k)]
+
+
+class FakeMaps:
+    def __init__(self):
+        self.maps, self.cfg, self.bl, self.cnt = {}, Config(), {}, {}
+        self.counters = FakeMap()
+
+    def need(self, name):
+        return self.maps.setdefault(name, FakeMap())
+
+    def get_config(self):
+        return Config(**vars(self.cfg))
+
+    def set_config(self, c):
+        self.cfg = c
+
+    def counter(self, cid):
+        return Counter(self.cnt.get(cid, 0), 0)
+
+    def blacklist_add(self, net, ttl=0):
+        self.bl[str(net)] = ttl
+
+    def blacklist_del(self, net):
+        if str(net) not in self.bl:
+            raise OSError("нет")
+        del self.bl[str(net)]
+
+    def blacklist_list(self):
+        import ipaddress
+        return [maps.BLEntry(ipaddress.ip_network(n), None, 0) for n in self.bl]
+
+
+@pytest.fixture(autouse=True)
+def fast_scrypt(monkeypatch):
+    monkeypatch.setattr(auth, "SCRYPT", (2 ** 10, 8, 1))
+
+
+def make_server(tmp_path, ctx=None, secure_cookie=False):
+    fm = FakeMaps()
+    st = Store(str(tmp_path / "r.db"))
+    mgr = Manager(st, open_maps=lambda: contextlib.nullcontext(fm), meta_dir=str(tmp_path / "run"),
+                  ifindex=lambda n: 1)
+    a = Auth(st)
+    a.useradd("admin", "admin-pass-1", "admin")
+    a.useradd("oper", "oper-pass-1", "operator")
+    a.useradd("view", "view-pass-1", "viewer")
+    static = tmp_path / "web"
+    static.mkdir(exist_ok=True)
+    srv = WebServer(App(mgr, a, static=str(static), secure_cookie=secure_cookie), ("127.0.0.1", 0), ctx)
+    srv.start()
+    return srv, fm, st
+
+
+@pytest.fixture
+def env(tmp_path):
+    srv, fm, st = make_server(tmp_path)
+    yield srv, fm, st
+    srv.stop()
+    st.close()
+
+
+def client(srv, **kw) -> ApiClient:
+    return ApiClient(f"http://127.0.0.1:{srv.server_address[1]}", **kw)
+
+
+def login(srv, user="admin", pw="admin-pass-1") -> ApiClient:
+    c = client(srv)
+    c.login(user, pw)
+    return c
+
+
+# ---------- вход и ошибки ----------
+def test_login_logout(env):
+    srv, *_ = env
+    c = client(srv)
+    with pytest.raises(ApiError) as e:                          # без входа — 401
+        c.me()
+    assert e.value.status == 401
+    assert c.login("admin", "admin-pass-1") == {"login": "admin", "role": "admin"}
+    assert c.cookie
+    assert c.me() == {"login": "admin", "role": "admin"}
+    assert c.status()["mode"] == "interactive"
+    c.logout()
+    assert c.cookie is None
+    with pytest.raises(ApiError) as e:
+        c.me()
+    assert e.value.status == 401
+
+
+def test_wrong_password_and_lockout(env):
+    srv, *_ = env
+    c = client(srv)
+    for _ in range(4):
+        with pytest.raises(ApiError) as e:
+            c.login("view", "неверный-пароль")
+        assert e.value.status == 401 and e.value.message
+    with pytest.raises(ApiError) as e:                          # 5-я неудача — блокировка
+        c.login("view", "неверный-пароль")
+    assert e.value.status == 429 and e.value.retry_after == 900
+    with pytest.raises(ApiError) as e:                          # верный пароль в блокировке не помогает
+        c.login("view", "view-pass-1")
+    assert e.value.status == 429 and 0 < e.value.retry_after <= 900
+
+
+def test_csrf_header_is_sent(env):
+    srv, fm, _ = env
+    c = login(srv)
+    c.set_mode("strict")                                        # POST без X-Rubezh сервер отклонил бы
+    assert fm.cfg.flags & maps.CFG_STRICT
+    c.blacklist_add("203.0.113.5", 60, "скан")
+    # то же без заголовка — 403
+    raw = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+    raw.request("POST", "/api/mode", json.dumps({"mode": "learning"}),
+                {"Content-Type": "application/json", "Cookie": f"rz_session={c.cookie}"})
+    assert raw.getresponse().status == 403
+    raw.close()
+
+
+def test_no_connection():
+    c = ApiClient("http://127.0.0.1:1", timeout=1)
+    with pytest.raises(ApiError) as e:
+        c.status()
+    assert e.value.status == 0 and "Нет связи" in e.value.message
+
+
+def test_bad_url():
+    with pytest.raises(ValueError):
+        ApiClient("ftp://example.com")
+
+
+# ---------- роли ----------
+def test_roles(env):
+    srv, fm, _ = env
+    v, o, ad = login(srv, "view", "view-pass-1"), login(srv, "oper", "oper-pass-1"), login(srv)
+    assert v.rules()["version"] is None or v.rules()["version"] >= 1     # смотреть может любой
+    for read in (v.overview, v.connections, v.apps, v.prompts, v.decisions, v.blacklist, v.journal, v.audit):
+        read()
+    with pytest.raises(ApiError) as e:
+        v.apply(RULES)
+    assert e.value.status == 403
+    with pytest.raises(ApiError) as e:
+        v.blacklist_add("203.0.113.5")
+    assert e.value.status == 403
+    o.blacklist_add("203.0.113.5", 60, "скан")
+    assert "203.0.113.5/32" in fm.bl
+    for denied in (lambda: o.apply(RULES), lambda: o.set_mode("strict"), o.users):
+        with pytest.raises(ApiError) as e:
+            denied()
+        assert e.value.status == 403
+    assert {u["login"] for u in ad.users()["users"]} == {"admin", "oper", "view"}
+
+
+# ---------- действия ----------
+def test_rules_flow(env):
+    srv, *_ = env
+    c = login(srv)
+    with pytest.raises(ApiError) as e:
+        c.check(RULES.replace("accept", "acept"))
+    assert e.value.status == 400 and e.value.data["line"] == 3 and e.value.message
+    assert c.check(RULES)["rules"] == 1
+    r = c.apply(RULES, 60, "из приложения")
+    assert r["status"] == "pending"
+    st = c.status()
+    assert st["status"] == "pending" and st["deadline"] > time.time()
+    c.confirm()
+    d = c.rules()
+    assert d["status"] == "active" and "tcp dport 22 accept" in d["text"]
+    assert d["history"][0]["comment"] == "из приложения" and d["history"][0]["author"] == "admin"
+    c.apply(RULES.replace("22", "2222"), 0)
+    c.rollback(1)
+    assert "dport 22 " in c.rules()["text"]
+
+
+def test_blacklist_and_journal(env):
+    srv, fm, st = env
+    c = login(srv, "oper", "oper-pass-1")
+    c.blacklist_add("198.51.100.0/24", 0, "тест")
+    assert c.blacklist()["items"][0]["net"] == "198.51.100.0/24"
+    with pytest.raises(ApiError) as e:
+        c.blacklist_add("не-адрес")
+    assert e.value.status == 400
+    c.blacklist_del("198.51.100.0/24")
+    assert c.blacklist()["items"] == []
+    with pytest.raises(ApiError):
+        c.blacklist_del("198.51.100.0/24")                      # второй раз — «нет в списке»
+    for v, src in (("drop", "1.2.3.4"), ("accept", "5.6.7.8"), ("drop", "1.2.3.4")):
+        st.db.execute("INSERT INTO events (ts, kind, hook, verdict, prefix, family, proto, src, sport, dst, dport) "
+                      "VALUES (?, 'log', 'input', ?, 'IN', 4, 'tcp', ?, 1000, '10.0.0.1', 22)", (time.time(), v, src))
+    assert len(c.journal()["events"]) == 3
+    assert len(c.journal(verdict="drop")["events"]) == 2
+    assert len(c.journal(q="5.6.7", kind="log", hook="input")["events"]) == 1
+    first = c.journal()["events"][0]["id"]
+    assert c.journal(after=first)["events"] == []               # дозагрузка: новее нет
+    assert [a["action"] for a in c.audit(10)["audit"]][:2] == ["чёрный список: удалён", "чёрный список: добавлен"]
+
+
+def test_prompts_and_users(env):
+    srv, fm, st = env
+    now = time.time()
+    st.db.execute("INSERT INTO prompts (created, last, akey, kind, title, info, status) "
+                  "VALUES (?, ?, ?, 'input', '10.0.0.5 → порт 22/tcp (input)', '{}', 'pending')",
+                  (now, now, "01" + "00" * 31))
+    c = login(srv, "oper", "oper-pass-1")
+    p = c.prompts()
+    assert p["ttl"] == 120 and len(p["prompts"]) == 1
+    r = c.decide(p["prompts"][0]["id"], "allow", 0)
+    assert r["verdict"] == "accept" and r["expires"] is None
+    with pytest.raises(ApiError) as e:
+        c.decide(p["prompts"][0]["id"], "deny")                 # уже решён
+    assert e.value.status == 400
+    did = c.decisions()["decisions"][0]["id"]
+    c.forget(did)
+    assert c.decisions()["decisions"] == []
+    ad = login(srv)
+    ad.useradd("new", "new-pass-12", "viewer")
+    assert ApiClient(f"http://127.0.0.1:{srv.server_address[1]}").login("new", "new-pass-12")["role"] == "viewer"
+    with pytest.raises(ApiError) as e:
+        ad.userdel("admin")                                     # самого себя нельзя
+    assert e.value.status == 400
+    ad.userdel("new")
+
+
+# ---------- сертификат (Т6) ----------
+needs_openssl = pytest.mark.skipif(shutil.which("openssl") is None, reason="нет openssl")
+
+
+def cert_der(path) -> bytes:
+    with open(path, encoding="ascii") as f:
+        return ssl.PEM_cert_to_DER_cert(f.read())
+
+
+@pytest.fixture
+def tls_env(tmp_path):
+    ctx = tls_context(str(tmp_path / "tls"))
+    srv, fm, st = make_server(tmp_path, ctx, secure_cookie=True)
+    yield srv, tmp_path / "tls" / "cert.pem"
+    srv.stop()
+    st.close()
+
+
+def https(srv, **kw) -> ApiClient:
+    return ApiClient(f"https://127.0.0.1:{srv.server_address[1]}", **kw)
+
+
+@needs_openssl
+def test_local_cert_is_trusted(tls_env):
+    srv, cert = tls_env
+    c = https(srv, cafile=str(cert))                            # аналог /run/rubezh-web.pem
+    assert not c.pinned
+    assert c.login("admin", "admin-pass-1")["role"] == "admin"
+    assert c.status()["mode"] == "interactive"
+
+
+@needs_openssl
+def test_other_local_cert_is_rejected(tls_env, tmp_path):
+    srv, _ = tls_env
+    other = tls_context(str(tmp_path / "other-tls"))             # чужой самоподписанный сертификат
+    assert other
+    c = https(srv, cafile=str(tmp_path / "other-tls" / "cert.pem"))
+    with pytest.raises(CertMismatch):
+        c.login("admin", "admin-pass-1")
+
+
+@needs_openssl
+def test_pinning_flow(tls_env, tmp_path):
+    srv, cert = tls_env
+    store = str(tmp_path / "cfg" / "gui.json")
+    fp = fingerprint(cert_der(cert))
+    c = https(srv, cafile="", pin_store=store)
+    assert c.pinned and c.pinned_fingerprint() is None
+    with pytest.raises(CertUnknown) as e:                        # первое подключение — вопрос пользователю
+        c.login("admin", "admin-pass-1")
+    assert e.value.fingerprint == fp
+    assert load_settings(store).get("pins") is None              # ничего не запомнено без согласия
+    c.trust(fp)
+    assert c.login("admin", "admin-pass-1")["login"] == "admin"  # после согласия — работает
+    assert load_settings(store)["pins"] == {c.key: fp}
+    again = https(srv, cafile="", pin_store=store)               # отпечаток хранится на диске
+    assert again.login("admin", "admin-pass-1")["role"] == "admin"
+    assert len(format_fingerprint(fp)) == 95 and format_fingerprint(fp).count(":") == 31
+
+
+@needs_openssl
+def test_pinning_mismatch(tls_env, tmp_path):
+    srv, cert = tls_env
+    store = str(tmp_path / "gui.json")
+    c = https(srv, cafile="", pin_store=store)
+    c.trust("00" * 32)                                           # раньше был другой сертификат
+    with pytest.raises(CertMismatch) as e:
+        c.login("admin", "admin-pass-1")
+    assert e.value.expected == "00" * 32 and e.value.fingerprint == fingerprint(cert_der(cert))
+    assert c.cookie is None
+
+
+def test_settings_roundtrip(tmp_path):
+    p = str(tmp_path / "x" / "gui.json")
+    assert load_settings(p) == {}
+    save_settings({"url": "https://10.0.0.1:8443", "pins": {"a:1": "ff"}}, p)
+    assert load_settings(p)["pins"] == {"a:1": "ff"}
+    (tmp_path / "x" / "gui.json").write_text("не json", encoding="utf-8")
+    assert load_settings(p) == {}
