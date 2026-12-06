@@ -22,6 +22,8 @@ enum {
 	RZ_CNT_TC_OUTPUT = 10,
 	RZ_CNT_TC_NONIP = 11,
 	RZ_CNT_CT_NEW = 12, /* + (ct state - 1): NEW, EST, REL, INV, UNTRACKED */
+	RZ_CNT_TC_DROP_BL = 18, /* TC: адрес из чёрного списка (этап 12) */
+	RZ_CNT_CT_KILLED = 19,  /* TC: пакет разорванного соединения (этап 12) */
 	RZ_CNT_VERDICT = 24, /* + (хук - 1) * 3 + (вердикт - 1): accept, drop, reject */
 	RZ_CNT_RULES = 64,
 	RZ_CNT_MAX = 4096,
@@ -101,6 +103,33 @@ struct {
 	__type(key, struct rz_lpm6);
 	__type(value, struct rz_bl_val);
 } blacklist_v6 SEC(".maps");
+
+/* 1 — адрес в чёрном списке (и срок не истёк). Общая проверка для XDP и TC.
+ * Значение в LPM_TRIE лежит сразу за ключом и может быть не выровнено: атомарная
+ * операция через границу строки кэша = «split lock», ядро на Intel падает (Oops).
+ * Поэтому счётчик — обычное увеличение (при гонке возможна потеря единицы в статистике). */
+static __always_inline int rz_bl_hit(__u8 family, const __u8 *addr)
+{
+	struct rz_bl_val *v;
+
+	if (family == 4) {
+		struct rz_lpm4 k = { .prefixlen = 32 };
+
+		__builtin_memcpy(k.addr, addr, 4);
+		v = bpf_map_lookup_elem(&blacklist_v4, &k);
+	} else {
+		struct rz_lpm6 k = { .prefixlen = 128 };
+
+		__builtin_memcpy(k.addr, addr, 16);
+		v = bpf_map_lookup_elem(&blacklist_v6, &k);
+	}
+	if (!v)
+		return 0;
+	if (v->expires && v->expires < bpf_ktime_get_boot_ns())
+		return 0;
+	v->hits++;
+	return 1;
+}
 
 /* ---------- ограничение SYN на источник ---------- */
 struct rz_src {

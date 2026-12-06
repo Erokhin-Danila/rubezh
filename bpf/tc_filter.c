@@ -35,6 +35,23 @@ static __always_inline int rz_tc_verdict(struct __sk_buff *skb, const struct rz_
 	return TC_ACT_SHOT;
 }
 
+/* Пакет, который «Рубеж» не пропускает до исполнения правил (этап 12): чёрный список или
+ * разорванное оператором соединение. may_reject — можно ответить отправителю (RST / ICMP):
+ * на входе — всегда, на выходе — только своей программе (источник — адрес узла); пакет,
+ * вернувшийся после NAT, просто отбрасывается, чтобы не слать сброс наружу. */
+static __always_inline int rz_tc_stop(struct __sk_buff *skb, const struct rz_pkt *p, __u8 hook, int may_reject,
+				      __u32 cnt)
+{
+	rz_count(cnt, p->len);
+	if (may_reject && p->l4proto == RZ_IPPROTO_TCP && !(p->tcp_flags & RZ_TCP_RST)) {
+		int r = rz_reject(skb, p, hook == RZ_HOOK_OUTPUT);
+
+		if (r >= 0)
+			return r;
+	}
+	return TC_ACT_SHOT;
+}
+
 /* Ответ, собранный rz_reject, не проверяется повторно. */
 static __always_inline int rz_is_reply(struct __sk_buff *skb)
 {
@@ -44,7 +61,6 @@ static __always_inline int rz_is_reply(struct __sk_buff *skb)
 	return 1;
 }
 
-/* Выходной интерфейс транзитного пакета по таблице маршрутизации ядра. */
 /* Выходной интерфейс транзитного пакета по таблице маршрутизации ядра.
  * Возврат: 1 — ядро пакет не перешлёт (маршрута нет, адрес локальный/широковещательный/групповой,
  * пересылка выключена) — значит, это не транзит, а входящий; 0 — транзит, *oif — выход (0 — неизвестен). */
@@ -112,7 +128,15 @@ int tc_ingress(struct __sk_buff *skb)
 		hook = RZ_HOOK_FORWARD;
 		rz_count(RZ_CNT_TC_FORWARD, p.len);
 	}
+	/* чёрный список (этап 12): источник — всегда и молча; назначение — у транзита,
+	 * клиенту за шлюзом — отказ (RST), чтобы его программа сразу получила ошибку */
+	if (rz_bl_hit(p.family, p.saddr))
+		return rz_tc_stop(skb, &p, hook, 0, RZ_CNT_TC_DROP_BL);
+	if (hook == RZ_HOOK_FORWARD && rz_bl_hit(p.family, p.daddr))
+		return rz_tc_stop(skb, &p, hook, 1, RZ_CNT_TC_DROP_BL);
 	st = rz_ct_process(data, data_end, &p, hook, skb->ifindex);
+	if (st == RZ_CT_KILLED)
+		return rz_tc_stop(skb, &p, hook, 1, RZ_CNT_CT_KILLED);
 	rz_count_ct(st, p.len);
 
 	int v = rz_tc_verdict(skb, &p, rz_filter(&p, hook, st, skb->ifindex, oif, skb->mark, skb->ifindex),
@@ -143,7 +167,11 @@ int tc_egress(struct __sk_buff *skb)
 	}
 	p.len = skb->len;
 	rz_count(RZ_CNT_TC_OUTPUT, p.len);
+	if (rz_bl_hit(p.family, p.daddr))
+		return rz_tc_stop(skb, &p, RZ_HOOK_OUTPUT, rz_is_local_addr(p.family, p.saddr), RZ_CNT_TC_DROP_BL);
 	st = rz_ct_process(data, data_end, &p, RZ_HOOK_OUTPUT, skb->ifindex);
+	if (st == RZ_CT_KILLED)
+		return rz_tc_stop(skb, &p, RZ_HOOK_OUTPUT, rz_is_local_addr(p.family, p.saddr), RZ_CNT_CT_KILLED);
 	rz_count_ct(st, p.len);
 	return rz_tc_verdict(skb, &p, rz_filter(&p, RZ_HOOK_OUTPUT, st, 0, skb->ifindex, skb->mark,
 						 skb->ifindex), RZ_HOOK_OUTPUT);

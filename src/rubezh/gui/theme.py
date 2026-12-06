@@ -161,7 +161,17 @@ QMenu::item:selected {{ background: {c['sel']}; }}
 QMenu::item:disabled {{ color: {c['line3']}; }}
 QMenu::separator {{ height: 1px; background: {c['line']}; margin: 4px 6px; }}
 QMessageBox {{ background: {c['panel']}; }}
-QCheckBox {{ spacing: 8px; }}
+QCheckBox {{ spacing: 8px; padding: 3px 0; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 4px; border: 2px solid {c['muted2']};
+    background: {c['panel3']}; }}
+QCheckBox::indicator:hover {{ border-color: {c['accent']}; }}
+QCheckBox::indicator:checked {{ border: 2px solid {c['accent']}; background: {c['accent']}; }}
+QCheckBox::indicator:disabled {{ border-color: {c['line2']}; }}
+QPushButton#toggle {{ min-height: 30px; padding: 7px 18px; font-weight: 600; font-size: 14px; }}
+QRadioButton {{ spacing: 8px; padding: 3px 0; }}
+QRadioButton::indicator {{ width: 14px; height: 14px; border-radius: 8px; border: 1px solid {c['line3']};
+    background: {c['panel3']}; }}
+QRadioButton::indicator:checked {{ border: 4px solid {c['accent']}; background: {c['text']}; width: 8px; height: 8px; }}
 """
 
 

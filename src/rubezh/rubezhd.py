@@ -271,7 +271,17 @@ def cmd_run(a) -> None:
 
     cfg = config.from_args(a)
     warned: set = set()
+    upgraded = True
+    try:
+        up = loader.upgrade_programs()             # после обновления пакета — новые программы на старых связях
+        if up:
+            log("программы eBPF обновлены без снятия фильтра: " + ", ".join(up))
+    except Exception as e:                          # noqa: BLE001 — служба работает и со старыми программами
+        upgraded = False
+        log(f"не удалось обновить программы eBPF ({e}); работают прежние — нужен «rubezhd down» и перезапуск")
     attach_missing(cfg, warned)
+    if upgraded:
+        loader.write_stamp()                        # новые связи созданы из текущих объектов
     ifs = cfg["interfaces"]
     if not ifs["tc"] and not ifs["xdp"] and not ifs["cgroup"]:
         raise RuntimeError("нечего подключать: укажите --tc, --xdp и/или --cgroup (или [interfaces] в настройках)")
@@ -282,8 +292,11 @@ def cmd_run(a) -> None:
     st = store.Store(svc["db"])
     exporter = export.Exporter.from_config(cfg["export"])
     if exporter:
+        # включается из интерфейса (Настройки → Экспорт в SIEM); по умолчанию выключен — не копит файлы на диске
+        exporter.enabled = st.get_setting("export.enabled", "0") == "1"
         st.audit_listeners.append(exporter.audit)
-        log("экспорт: " + "; ".join(exporter.status()["sinks"]))
+        log("экспорт: " + "; ".join(exporter.status()["sinks"])
+            + ("" if exporter.enabled else " — выключен (включается в настройках приложения)"))
     mgr = manager.Manager(st)
     r = mgr.restore()
     if r is None:

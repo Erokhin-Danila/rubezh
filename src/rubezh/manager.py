@@ -175,6 +175,28 @@ class Manager:
             res["message"] = msg
             return res
 
+    def delete_rule(self, chain: str, handle: int, author: str, version: int | None = None,
+                    confirm: float = 60) -> dict:
+        """Удалить правило по handle (этап 14): строка убирается из текста версии, остальное — как было;
+        handle оставшихся правил сохраняются. Применяется с подтверждением (по умолчанию 60 с, затем откат)."""
+        from .ruleedit import RuleEditError, remove_rule
+        with self.lock:
+            row = self.store.current()
+            if row is None:
+                raise OpError("правила ещё не применялись")
+            if version is not None and row["id"] != version:
+                raise OpError(f"правила изменились (сейчас версия {row['id']}) — обновите раздел и повторите")
+            try:
+                text, rtext, _, left = remove_rule(row["text"], chain, handle, row["handles"])
+            except RuleEditError as e:
+                raise OpError(str(e)) from None
+            c = self.compile(text, f"версия {row['id']} без правила {handle}", left)
+            res = self._push(c, f"удаление правила {chain} #{handle}", author, confirm,
+                             f"удалено правило {chain} #{handle}: {rtext}"[:200],
+                             next_handle=row["next_handle"], by_handle=True)
+            res["deleted"] = rtext
+            return res
+
     @staticmethod
     def parse_rule(text: str):
         try:

@@ -14,6 +14,8 @@ from .. import fmt, worker
 from ..client import ApiError
 from ..highlight import RulesHighlighter
 from ..listing import parse_listing
+from ..rulebuilder import RuleBuilderDialog
+from ..rulegen import DuplicateRule, RuleSpec, build_rules, insert_rule
 from ..theme import COLORS, mono_font, verdict_color
 from ..widgets import Cell, DataTable, Notice, Segmented, button, card, hbox, label
 from .base import Page
@@ -118,6 +120,7 @@ class RulesPage(Page):
         self.chains: list[dict] = []
         self.chain = ""
         self.diag_kind: str | None = None                # None — предупреждения службы; check / err — итог проверки
+        self.pending_rule: tuple | None = None                    # правило из конструктора, ждущее загрузки текста
         lay = QVBoxLayout(self)
         lay.setContentsMargins(28, 18, 28, 18)
         lay.setSpacing(10)
@@ -127,7 +130,9 @@ class RulesPage(Page):
         self.hist_btn = button("История версий", "link", on_click=self.toggle_history)
         self.view = Segmented([("struct", "Структура"), ("text", "Текст")])
         self.view.changed.connect(lambda v: self.stack.setCurrentIndex(0 if v == "struct" else 1))
-        lay.addLayout(hbox(self.summary, None, self.hist_btn, self.view))
+        self.add_btn = button("＋ Добавить правило", "primary", "Конструктор: направление, протокол, адреса, порты, "
+                              "действие — без ручной правки текста", on_click=self.open_builder)
+        lay.addLayout(hbox(self.summary, None, self.add_btn, self.hist_btn, self.view))
 
         # конфликт правок
         self.conflict = Notice()
@@ -186,9 +191,13 @@ class RulesPage(Page):
         self.rules_table = DataTable(["Handle", "Условия", "Вердикт", "Пакетов", "Комментарий"],
                                      [70, None, 170, 90, 240], "В цепочке нет правил, действует политика по умолчанию.",
                                      mono=(0, 1))
+        self.rules_table.itemSelectionChanged.connect(self.update_buttons)
         box = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
         box.layout().addWidget(self.rules_table)
         lay.addWidget(box, 1)
+        self.del_btn = button("Удалить правило", "drop", "Удалить выбранное правило (по handle). Применяется "
+                              "с подтверждением: не подтвердите за 60 с — правило вернётся", on_click=self.delete_rule)
+        lay.addLayout(hbox(label("Выберите правило в таблице, чтобы удалить его.", "small"), None, self.del_btn))
         return w
 
     def _build_text(self) -> QWidget:
@@ -249,6 +258,9 @@ class RulesPage(Page):
                 self.set_text(text)
             self.loaded_ver = d.get("version")
         self.render()
+        if self.pending_rule is not None:
+            (spec, dns), self.pending_rule = self.pending_rule, None
+            self.add_rule(spec, dns)
 
     def on_status(self) -> None:
         if self.data:
@@ -357,7 +369,8 @@ class RulesPage(Page):
                               color=COLORS["text"] if r["pkts"] == 0 else COLORS["muted"],
                               tip="Правило ещё не срабатывало" if r["pkts"] == 0 else ""),
                          Cell(r["comment"], color=COLORS["muted"])])
-        self.rules_table.set_rows(rows)
+        self.rules_table.set_rows(rows, [(ch["name"], r["handle"]) for r in ch["rules"]])
+        self.update_buttons()
 
     @staticmethod
     def tab_title(c: dict) -> str:
@@ -388,12 +401,18 @@ class RulesPage(Page):
     def update_buttons(self) -> None:
         ok = self.allowed("rules")
         tip = "" if ok else self.denied_tip()
-        for b in (self.apply_btn, self.rollback_btn):
+        for b in (self.apply_btn, self.rollback_btn, self.add_btn):
             b.setEnabled(ok)
             b.setToolTip(tip)
         self.comment.setEnabled(ok)
         self.confirm_sec.setEnabled(ok)
         self.editor.setReadOnly(not ok)
+        sel = self.rules_table.selected_key() if hasattr(self, "del_btn") else None
+        if hasattr(self, "del_btn"):
+            can_del = ok and sel is not None and sel[1] is not None
+            self.del_btn.setEnabled(can_del)
+            self.del_btn.setToolTip(tip or ("" if sel is None or sel[1] is not None
+                                            else "Номер правила неизвестен — удалите строку в виде «Текст»"))
         key, d = self.history.selected_key(), self.data or {}
         is_active = key is not None and d.get("version") == key and d.get("status") == "active"
         self.restore_btn.setEnabled(ok and key is not None and not is_active)
@@ -489,3 +508,76 @@ class RulesPage(Page):
     def after_rollback(self, _=None) -> None:
         self.dirty = False
         self.hide_diag()
+
+    # ---------- удаление правила (этап 14) ----------
+    def delete_rule(self) -> None:
+        sel = self.rules_table.selected_key()
+        if not self.allowed("rules") or sel is None or sel[1] is None:
+            return
+        chain, handle = sel[0], int(sel[1])
+        ch = next((c for c in self.chains if c["name"] == chain), None)
+        r = next((x for x in (ch or {}).get("rules", []) if str(x["handle"]) == str(handle)), None)
+        what = "  ".join((r or {}).get("chips") or []) + (f"  → {r['verb']}" if r and r.get("verb") else "")
+        warn = ("\n\nВ редакторе есть неприменённые правки: после удаления загрузится версия с сервера."
+                if self.dirty else "")
+        msg = (f"Удалить правило handle {handle} из цепочки {chain}?\n\n{what}\n\n"
+               "Изменение применится с подтверждением: если не подтвердить за 60 с "
+               f"(например, удаление закрыло вам доступ), правило вернётся.{warn}")
+        if QMessageBox.question(self, "Удалить правило", msg) != QMessageBox.StandardButton.Yes:
+            return
+        ver = (self.data or {}).get("version")
+
+        def done(res):
+            self.dirty = False
+            self.win.notify(f"Правило {handle} удалено из {chain}. Подтвердите изменение в течение 60 с.", "ok")
+        self.act(lambda: self.client.delete_rule(chain, handle, ver), "", done)
+
+    # ---------- конструктор правил (этап 12) ----------
+    def current_hook(self) -> str:
+        ch = next((c for c in self.chains if c["name"] == self.chain), None)
+        return ch["hook"] if ch and ch.get("hook") in ("input", "forward", "output") else "input"
+
+    def open_builder(self, spec: RuleSpec | None = None) -> None:
+        if not self.allowed("rules"):
+            return
+        text = self.editor.toPlainText() if self.data is not None else None
+        dlg = RuleBuilderDialog(self, spec or RuleSpec(hook=self.current_hook()), text)
+        if dlg.exec() == RuleBuilderDialog.DialogCode.Accepted:
+            self.add_rule(dlg.spec, dlg.dns)
+
+    def add_rule(self, spec: RuleSpec, dns: dict | None = None) -> int:
+        """Вставить правило в текст редактора (в нужную цепочку и место), показать и проверить.
+        Возврат: номер первой вставленной строки (0 — текст ещё не загружен, вставка позже)."""
+        if self.data is None:
+            self.pending_rule = (spec, dns)
+            self.refresh()
+            return 0
+        lines = build_rules(spec, dns or {})
+        try:
+            text, ln = insert_rule(self.editor.toPlainText(), spec.hook, lines, spec.where)
+        except DuplicateRule as e:
+            self.view.set_value("text", True)
+            self.editor.goto(e.line)
+            self.mark_added(e.line, 1)
+            self.win.notify(f"Не добавлено: {e}", "warn")
+            return 0
+        self.editor.setPlainText(text)                   # on_edit → правки не применены (dirty)
+        self.view.set_value("text", True)
+        self.editor.goto(ln)
+        self.mark_added(ln, len(lines))
+        if not self.comment.text().strip():
+            self.comment.setText(f"правило: {lines[0][:120]}")
+        self.win.notify(f"Правило добавлено в цепочку {spec.hook} (строка {ln}). Проверьте и нажмите «Применить».",
+                        "ok")
+        self.check()
+        return ln
+
+    def mark_added(self, line: int, count: int) -> None:
+        sels = []
+        for n in range(line, line + count):
+            sel = QTextEdit.ExtraSelection()
+            sel.format.setBackground(QColor("#16324F"))
+            sel.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+            sel.cursor = QTextCursor(self.editor.document().findBlockByNumber(n - 1))
+            sels.append(sel)
+        self.editor.setExtraSelections(sels)

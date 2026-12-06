@@ -12,6 +12,7 @@ enum {
 	RZ_CT_RELATED = 3,
 	RZ_CT_INVALID = 4,
 	RZ_CT_UNTRACKED = 5, /* прочие протоколы и служебные ICMP */
+	RZ_CT_KILLED = 6,    /* соединение разорвано оператором (этап 12): правила не исполняются */
 };
 
 /* Внутренний автомат TCP */
@@ -62,6 +63,15 @@ struct {
 	__type(value, struct rz_ct);
 } ct_table SEC(".maps");
 
+/* Разорванные оператором соединения (этап 12): ключ conntrack → срок (CLOCK_BOOTTIME, нс).
+ * Пакеты такого соединения отбрасываются (TCP — сброс), новый SYN с тем же ключом снимает отметку. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct rz_ct_key);
+	__type(value, __u64);
+} ct_killed SEC(".maps");
+
 struct rz_addr_key {
 	__u8 family;
 	__u8 pad[3];
@@ -99,12 +109,17 @@ static __always_inline struct rz_ct_scratch *rz_scratch(void)
 	return bpf_map_lookup_elem(&ct_scratch, &z);
 }
 
+static __always_inline int rz_is_local_addr(__u8 family, const __u8 *addr)
+{
+	struct rz_addr_key k = { .family = family };
+
+	__builtin_memcpy(k.addr, addr, 16);
+	return bpf_map_lookup_elem(&local_addrs, &k) != NULL;
+}
+
 static __always_inline int rz_is_local(const struct rz_pkt *p)
 {
-	struct rz_addr_key k = { .family = p->family };
-
-	__builtin_memcpy(k.addr, p->daddr, 16);
-	return bpf_map_lookup_elem(&local_addrs, &k) != NULL;
+	return rz_is_local_addr(p->family, p->daddr);
 }
 
 static __always_inline int rz_addr_cmp(const __u8 *a, const __u8 *b)
@@ -283,8 +298,18 @@ static __noinline int rz_ct_process(void *data, void *data_end, const struct rz_
 	__builtin_memset(k, 0, sizeof(*k));
 	__u8 dir = rz_ct_make_key(p->family, proto, p->saddr, p->daddr, sp, dp, k);
 	__u64 now = bpf_ktime_get_boot_ns();
-	struct rz_ct *e = bpf_map_lookup_elem(&ct_table, k);
 	__u8 f = p->tcp_flags;
+	__u64 *kill = bpf_map_lookup_elem(&ct_killed, k);
+
+	if (kill) {
+		if (*kill < now)
+			bpf_map_delete_elem(&ct_killed, k);              /* срок вышел */
+		else if (proto == RZ_IPPROTO_TCP && (f & (RZ_TCP_SYN | RZ_TCP_ACK)) == RZ_TCP_SYN)
+			bpf_map_delete_elem(&ct_killed, k);              /* новое соединение с тем же набором */
+		else
+			return RZ_CT_KILLED;
+	}
+	struct rz_ct *e = bpf_map_lookup_elem(&ct_table, k);
 
 	if (e && now - e->last > rz_ct_timeout(k, e)) {
 		bpf_map_delete_elem(&ct_table, k);

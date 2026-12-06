@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import os
 import shutil
 import socket
@@ -203,6 +204,72 @@ def attached() -> dict[str, list[str]]:
                       for p in glob.glob(os.path.join(PIN_DIR, prefix + "*")))
     return {"xdp": names("xdp_"), "tc": names("tcxin_"),
             "cgroup": [CGROUP_ROOT] if os.path.exists(os.path.join(PIN_DIR, "cg_connect4")) else []}
+
+
+STAMP = "/run/rubezh-bpf.stamp"      # отпечаток объектов, из которых загружены подключённые программы
+
+
+def objects_digest() -> str:
+    h = hashlib.sha256()
+    for name in ("xdp_ingress", "tc_filter", "cgroup_app"):
+        try:
+            with open(bpf_object_path(name), "rb") as f:
+                h.update(name.encode() + f.read())
+        except FileNotFoundError:
+            pass
+    return h.hexdigest()
+
+
+def _replace(obj: libbpf.Object, prog: str, pin: str) -> None:
+    lfd = libbpf.obj_get(pin)
+    try:
+        libbpf.link_update(lfd, obj.program(prog).fd)
+    finally:
+        libbpf.close_fd(lfd)
+
+
+def upgrade_programs() -> list[str]:
+    """Обновление пакета: подключённые связи (закреплены в bpffs и пережили перезапуск службы) переводятся на
+    программы из новых объектов атомарно (bpf_link_update) — фильтр не снимается ни на миг, правила и таблица
+    соединений сохраняются (карты закреплены по имени, новые карты создаются). Возврат: что обновлено."""
+    digest = objects_digest()
+    try:
+        with open(STAMP) as f:
+            if f.read().strip() == digest:
+                return []
+    except FileNotFoundError:
+        pass
+    done = []
+    at = attached()
+    if at["tc"]:
+        with load_tc() as obj:
+            _prepare(obj, False)
+            for i in at["tc"]:
+                _replace(obj, "tc_ingress", _pin("tcxin_", i))
+                _replace(obj, "tc_egress", _pin("tcxout_", i))
+                done.append(f"tc:{i}")
+    if at["xdp"]:
+        with load_xdp() as obj:
+            _prepare(obj, False)
+            for i in at["xdp"]:
+                _replace(obj, "xdp_ingress", _pin("xdp_", i))
+                done.append(f"xdp:{i}")
+    if at["cgroup"]:
+        with load_object("cgroup_app") as obj:
+            _prepare(obj, False)
+            for name in CG_PROGS:
+                _replace(obj, name, os.path.join(PIN_DIR, name))
+            done.append("cgroup")
+    write_stamp(digest)
+    return done
+
+
+def write_stamp(digest: str | None = None) -> None:
+    try:
+        with open(STAMP, "w") as f:
+            f.write(digest or objects_digest())
+    except OSError:
+        pass
 
 
 def open_pinned() -> Maps:

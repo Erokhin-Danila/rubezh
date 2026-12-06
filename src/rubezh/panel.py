@@ -61,6 +61,23 @@ class Panel:
             self.mgr.store.audit(who, "режим работы", f"{old} → {mode}")
         return {"mode": mode}
 
+    # ---------- экспорт в SIEM (этап 14) ----------
+    def set_export(self, on: bool, who: str) -> dict:
+        ex = self.exporter
+        if ex is None:
+            raise OpError("приёмники SIEM не настроены: /etc/rubezh/rubezhd.toml, раздел [export] "
+                          "(file — файл для агента Wazuh, syslog — адрес сервера)")
+        if on == ex.enabled:
+            return ex.status()
+        self.mgr.store.set_setting("export.enabled", "1" if on else "0")
+        if on:
+            ex.enabled = True                       # запись о включении уже уходит в SIEM
+            self.mgr.store.audit(who, "экспорт в SIEM", "включён: " + "; ".join(ex.status()["sinks"]))
+        else:
+            self.mgr.store.audit(who, "экспорт в SIEM", "выключен")    # последняя запись, которую увидит SIEM
+            ex.enabled = False
+        return ex.status()
+
     def status(self) -> dict:
         s = self.mgr.status()
         s["mode"] = self.mode()
@@ -139,16 +156,41 @@ class Panel:
                         "pid": c.pid, "prog": os.path.basename(path) if path else ""})
         return {"conns": out}
 
-    def kill(self, proto: str, src: str, dst: str, block: bool, who: str) -> dict:
+    # сколько держится отметка «разорвано» (этап 12): за это время стороны получат сброс или бросят попытки
+    KILL_TTL = {6: 120, 17: 30}
+
+    @staticmethod
+    def remote_side(c: ct.Conn) -> str:
+        """Адрес, который блокировать по умолчанию: у входящего — источник, у исходящего и транзитного —
+        назначение (сайт или сервер, куда идёт соединение)."""
+        return c.src if c.hook == 1 else c.dst
+
+    def kill(self, proto: str, src: str, dst: str, block: bool, who: str, block_addr: str | None = None) -> dict:
+        """Разорвать соединение: запись conntrack удаляется, ключ отмечается в ct_killed — следующий пакет
+        соединения получает сброс (TCP) или отбрасывается, новое соединение проходит по правилам.
+        block — ещё и внести адрес в чёрный список (block_addr — одна из сторон; по умолчанию удалённая)."""
         n, victim = 0, None
         with self.open_maps() as m:
             t = m.need("ct_table")
+            m.need("ct_killed")
             for c in self._conns(m):
                 p = ct.PROTOS.get(c.proto, str(c.proto))
                 if p == proto and hostport(c.src, c.sport, p) == src and hostport(c.dst, c.dport, p) == dst:
-                    t.delete(c.key)
+                    if block:
+                        sides = {str(ipaddress.ip_address(c.src)), str(ipaddress.ip_address(c.dst))}
+                        if block_addr:
+                            want = str(ipaddress.ip_address(block_addr))
+                            if want not in sides:
+                                raise ValueError(f"{block_addr} — не адрес этого соединения")
+                            victim = want
+                        else:
+                            victim = self.remote_side(c)
+                    try:
+                        t.delete(c.key)
+                    except OSError:
+                        pass                                   # запись успела истечь — отметку всё равно ставим
+                    m.kill_mark(c.key, self.KILL_TTL.get(c.proto, 30))
                     n += 1
-                    victim = c.dst if c.hook == 3 else c.src       # удалённая сторона
             if not n:
                 raise OpError("соединение не найдено (уже закрыто?)")
             if block and victim:

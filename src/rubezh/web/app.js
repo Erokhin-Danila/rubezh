@@ -616,7 +616,7 @@ function ovTop() {
 /* =====================================================================
    Раздел «Правила»
    ===================================================================== */
-const RL = { view: 'struct', chain: null, data: null, dirty: false, draft: '', loadedVer: null, hist: false, check: null, err: null };
+const RL = { view: 'struct', chain: null, data: null, dirty: false, draft: '', loadedVer: null, hist: false, check: null, err: null, goto: null };
 const RULE_KEYS = new Set(['iifname', 'oifname', 'iif', 'oif', 'ip', 'ip6', 'tcp', 'udp', 'icmp', 'icmpv6', 'ct', 'meta', 'limit', 'app', 'ether', 'vlan', 'sctp', 'fib', 'socket', 'log', 'mark', 'meter', 'frag']);
 const VERBS = new Set(['accept', 'drop', 'reject', 'ask', 'jump', 'goto', 'return', 'continue']);
 
@@ -685,6 +685,7 @@ SEC.rules = {
     root.innerHTML = `<div class="stack-sm">
       <div class="rl-bar"><div id="rl-sum" class="row" style="gap:6px 24px"></div>
         <div class="row row-end">
+          <button type="button" class="btn btn-primary btn-sm" data-act="rl-add" title="Собрать правило из полей: цепочка, протокол, адреса, порты, действие — без ручной правки текста"${dis('rules')}>＋ Добавить правило</button>
           <button type="button" class="btn btn-link" id="rl-hist-btn" data-act="rl-hist" aria-expanded="${RL.hist}">История версий</button>
           <div class="seg seg-dark" role="radiogroup" aria-label="Вид" id="rl-views"></div>
         </div></div>
@@ -710,6 +711,7 @@ SEC.rules = {
     ta.addEventListener('scroll', () => { $('#rl-gut').scrollTop = ta.scrollTop; rlHl(); });
     rlViews(); rlGutter();
     if (RL.data) rlRender();
+    if (RL.goto) setTimeout(rlGoto);
   },
   async refresh() { RL.data = await api('GET', '/api/rules'); rlRender(); },
   status() { if (RL.data) rlSummary(); }
@@ -790,12 +792,14 @@ function rlStruct(d) {
   const ch = chains.find(c => c.name === RL.chain);
   const tabs = chains.map(c => `<button type="button" role="tab" class="tab" aria-selected="${c.name === RL.chain}" data-act="rl-chain" data-chain="${esc(c.name)}"><span>${esc(HOOK[c.name] ? HOOK[c.name] + ' · ' : '')}<span class="mono">${esc(c.name)}</span></span><span class="n">${c.rules.length}</span></button>`).join('');
   const pol = vNorm(ch.policy);
+  const delOff = dis('rules');
   const rows = ch.rules.map((r, i) => `<tr>
       <td class="num muted" style="text-align:left">${esc(r.handle != null ? r.handle : i + 1)}</td>
       <td><div class="chips">${r.chips.map(c => `<span class="chip">${esc(c)}</span>`).join('') || '<span class="muted">любой пакет</span>'}</div></td>
       <td>${ruleVerdict(r)}</td>
       <td class="num" style="color:${r.pkts === 0 ? '#E7ECF2' : '#9AA7B6'}" ${r.pkts === 0 ? 'title="Правило ещё не срабатывало"' : ''}>${r.pkts == null ? '—' : fmtNum(r.pkts)}</td>
-      <td class="muted">${esc(r.comment)}</td></tr>`).join('');
+      <td class="muted">${esc(r.comment)}</td>
+      <td class="right">${r.handle != null ? `<button type="button" class="btn btn-sm btn-drop-soft" data-act="rl-del" data-chain="${esc(ch.name)}" data-handle="${esc(r.handle)}" data-what="${esc(r.chips.join('  ') + (r.verb ? '  → ' + r.verb : ''))}" title="Удалить правило handle ${esc(r.handle)}"${delOff}>Удалить</button>` : ''}</td></tr>`).join('');
   return `<div class="stack-sm"><div class="tabs" role="tablist" aria-label="Цепочки">${tabs}</div>
     <div class="chain-info" role="tabpanel">
       <span class="k">Таблица<span class="mono">${esc(ch.table || '—')}</span></span>
@@ -804,9 +808,27 @@ function rlStruct(d) {
       ${ch.hook ? `<span class="k">Политика по умолчанию${pol ? vBadge(pol, true) : `<span class="mono">${esc(ch.policy || '—')}</span>`}</span>` : ''}
     </div>
     <div class="card card-flush" style="padding:0"><div class="tbl-wrap"><table class="tbl t-min-900">
-      <thead><tr><th scope="col" style="width:70px">Handle</th><th scope="col">Условия</th><th scope="col">Вердикт</th><th scope="col" class="right">Пакетов</th><th scope="col">Комментарий</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="5" class="empty">В цепочке нет правил, действует политика по умолчанию.</td></tr>'}</tbody></table></div></div></div>`;
+      <thead><tr><th scope="col" style="width:70px">Handle</th><th scope="col">Условия</th><th scope="col">Вердикт</th><th scope="col" class="right">Пакетов</th><th scope="col">Комментарий</th><th scope="col"><span class="vh">Действия</span></th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="6" class="empty">В цепочке нет правил, действует политика по умолчанию.</td></tr>'}</tbody></table></div></div></div>`;
 }
+ACT['rl-del'] = el => {
+  RL.del = { chain: el.dataset.chain, handle: +el.dataset.handle };
+  openModal('Удалить правило',
+    `<p>Цепочка <span class="mono">${esc(RL.del.chain)}</span>, правило handle <span class="mono">${esc(RL.del.handle)}</span>:</p>
+     <div class="rb-prev mono sm">${esc(el.dataset.what || '—')}</div>
+     <p class="muted sm">Изменение применится с подтверждением: если не подтвердить за 60 с (например, удаление закрыло вам доступ), правило вернётся само.</p>
+     ${RL.dirty ? '<p class="sm c-drop">В редакторе есть неприменённые правки — после удаления загрузится версия с сервера.</p>' : ''}`,
+    `<button type="button" class="btn" data-act="modal-close">Отмена</button><button type="button" class="btn btn-drop" data-act="rl-del-go" autofocus>Удалить правило</button>`);
+};
+ACT['rl-del-go'] = async () => {
+  const d = RL.del;
+  closeModal();
+  if (!d) return;
+  await post('/api/rules/delete', { chain: d.chain, handle: d.handle, version: RL.data ? RL.data.version : null, confirm: 60 });
+  RL.dirty = false;
+  toast('Правило ' + d.handle + ' удалено из ' + d.chain + '. Подтвердите изменение в течение 60 с.', 'ok');
+  await refreshStatus(); await SEC.rules.refresh();
+};
 ACT['rl-chain'] = el => { RL.chain = el.dataset.chain; rlRender(true); setHtml($('#rl-struct'), rlStruct(RL.data)); };
 
 const HIST_ST = { active: 'активна', old: 'прежняя', pending: 'ждёт подтверждения', superseded: 'заменена', rolled_back: 'откатана', reverted: 'откатана', rejected: 'отклонена', failed: 'не применена' };
@@ -868,9 +890,189 @@ ACT['rl-apply'] = () => rlApply(60);
 ACT['rl-apply0'] = () => rlApply(0);
 
 /* =====================================================================
+   Окна (диалоги) и конструктор правил (этап 13 — как в приложении)
+   ===================================================================== */
+let MODAL = null;
+function openModal(title, body, foot, opts = {}) {
+  closeModal();
+  const bg = document.createElement('div');
+  bg.className = 'modal-bg';
+  bg.innerHTML = `<div class="modal${opts.wide ? ' modal-wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="modal-t">
+    <div class="modal-head"><h2 id="modal-t" class="h2">${esc(title)}</h2><button type="button" class="modal-x" data-act="modal-close" aria-label="Закрыть">×</button></div>
+    <div class="modal-body">${body}</div><div class="modal-foot">${foot}</div></div>`;
+  bg.addEventListener('mousedown', e => { if (e.target === bg) closeModal(); });
+  bg.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.stopPropagation(); closeModal(); }
+    if (e.key === 'Tab') {                                     // фокус не уходит из окна
+      const f = $$('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea', bg);
+      if (!f.length) return;
+      if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+      else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+    }
+  });
+  MODAL = { el: bg, back: document.activeElement, onClose: opts.onClose };
+  document.body.appendChild(bg);
+  const first = bg.querySelector('[autofocus]') || bg.querySelector('.modal-body input:not(:disabled),.modal-body select');
+  if (first) first.focus();
+  return bg;
+}
+function closeModal() {
+  if (!MODAL) return;
+  const m = MODAL; MODAL = null;
+  m.el.remove();
+  if (m.onClose) m.onClose();
+  if (m.back && document.contains(m.back)) m.back.focus({ preventScroll: true });
+}
+ACT['modal-close'] = () => closeModal();
+
+const RB_HOOKS = [['input', 'Входящий (input) — к этому узлу'], ['forward', 'Транзитный (forward) — через этот узел'], ['output', 'Исходящий (output) — от этого узла']];
+const RB_PROTOS = [['any', 'Любой'], ['tcp', 'TCP'], ['udp', 'UDP'], ['tcp+udp', 'TCP и UDP'], ['icmp', 'ICMP']];
+const RB_VERDICTS = [['drop', 'Запретить (молча отбросить)'], ['reject', 'Отклонить (ответить отказом)'], ['accept', 'Разрешить'], ['ask', 'Спросить оператора']];
+const RB_WHERE = [['top', 'В начало цепочки — действует сразу, и на уже открытые соединения'], ['after_est', 'После «ct state established» — только на новые соединения'], ['end', 'В конец цепочки (перед итоговым запретом)']];
+const RB_LABEL = {
+  saddr: 'Адрес источника — IP, подсеть, диапазон через «-» или домен',
+  daddr: 'Адрес назначения — IP, подсеть, диапазон через «-» или домен',
+  sport: 'Порт источника — номер, диапазон через «-» или имя службы',
+  dport: 'Порт назначения — номер, диапазон через «-» или имя службы',
+  iif: 'Входной интерфейс — откуда пакет пришёл',
+  oif: 'Выходной интерфейс — куда пакет уйдёт'
+};
+const RB_WHY = {
+  iif: 'у исходящих пакетов нет входного интерфейса — они рождаются на этом узле',
+  oif: 'у входящих пакетов нет выходного интерфейса — они остаются на этом узле',
+  port: 'порты есть только у TCP и UDP'
+};
+const RB = { seq: 0, timer: null, res: null, base: null, after: null };
+const RB_DEF = { hook: 'input', proto: 'any', saddr: '', daddr: '', sport: '', dport: '', iif: '', oif: '', new_only: false, verdict: 'drop', log: false, log_prefix: '', comment: '', where: 'top' };
+
+const rbSel = (id, opts, v) => `<select class="sel" id="rb-${id}" data-f="rb">${opts.map(([k, l]) => `<option value="${k}"${k === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+const rbInp = (id, v, extra = '') => `<input class="inp mono" id="rb-${id}" data-f="rb" type="text" value="${esc(v)}" placeholder="любой" autocomplete="off" spellcheck="false"${extra}>`;
+const rbFld = (id, label, ctl, span) => `<label class="field${span ? ' span2' : ''}" id="rbf-${id}"><span>${esc(label)}</span>${ctl}<span class="rb-err" id="rbe-${id}" hidden></span></label>`;
+
+/* base — текст правил, куда вставлять; after(r) — что сделать с результатом */
+function openRuleBuilder(spec, base, after) {
+  const s = Object.assign({}, RB_DEF, spec || {});
+  RB.base = base; RB.after = after; RB.res = null;
+  const body = `<p class="muted sm">Пустое поле — любое значение. Несколько значений — через запятую.</p>
+    <div class="rb-grid">
+      ${rbFld('hook', 'Направление (цепочка)', rbSel('hook', RB_HOOKS, s.hook))}
+      ${rbFld('verdict', 'Действие', rbSel('verdict', RB_VERDICTS, s.verdict))}
+      ${rbFld('proto', 'Протокол', rbSel('proto', RB_PROTOS, s.proto))}
+      <div class="field"><span>Состояние соединения</span><label class="rb-chk"><input type="checkbox" id="rb-new_only" data-f="rb"${s.new_only ? ' checked' : ''}> Только новые соединения</label></div>
+      ${rbFld('saddr', RB_LABEL.saddr, rbInp('saddr', s.saddr))}
+      ${rbFld('daddr', RB_LABEL.daddr, rbInp('daddr', s.daddr))}
+      ${rbFld('sport', RB_LABEL.sport, rbInp('sport', s.sport))}
+      ${rbFld('dport', RB_LABEL.dport, rbInp('dport', s.dport))}
+      ${rbFld('iif', RB_LABEL.iif, rbInp('iif', s.iif, ' maxlength="15"'))}
+      ${rbFld('oif', RB_LABEL.oif, rbInp('oif', s.oif, ' maxlength="15"'))}
+      <div class="field"><span>Журнал</span><label class="rb-chk"><input type="checkbox" id="rb-log" data-f="rb"${s.log ? ' checked' : ''}> Записывать в журнал</label></div>
+      ${rbFld('log_prefix', 'Метка в журнале', `<input class="inp" id="rb-log_prefix" data-f="rb" type="text" maxlength="32" value="${esc(s.log_prefix)}" placeholder="метка записи в журнале">`)}
+      ${rbFld('comment', 'Комментарий (попадёт в текст правил после #)', `<input class="inp" id="rb-comment" data-f="rb" type="text" maxlength="120" value="${esc(s.comment)}" placeholder="необязательно">`, true)}
+      ${rbFld('where', 'Куда вставить', rbSel('where', RB_WHERE, s.where), true)}
+    </div>
+    <p class="muted sm" id="rb-hint"></p>
+    <div class="rb-prev"><div class="muted xs">Будет добавлено в правила</div><div id="rb-lines" class="mono sm"></div><div id="rb-notes" class="muted xs"></div></div>`;
+  const foot = `<span class="muted sm" style="margin-right:auto">После добавления — «Проверить» и «Применить».</span>
+    <button type="button" class="btn" data-act="modal-close">Отмена</button>
+    <button type="button" class="btn btn-primary" id="rb-ok" data-act="rb-ok" disabled>Добавить в правила</button>`;
+  openModal('Новое правило', body, foot, { wide: true, onClose: () => { clearTimeout(RB.timer); RB.seq++; } });
+  rbView(); rbBuild();
+}
+function rbSpec() {
+  const v = id => $('#rb-' + id).value, c = id => $('#rb-' + id).checked;
+  const hook = v('hook'), proto = v('proto'), ports = ['tcp', 'udp', 'tcp+udp'].includes(proto);
+  return { hook, proto, saddr: v('saddr'), daddr: v('daddr'), sport: ports ? v('sport') : '', dport: ports ? v('dport') : '',
+    iif: hook !== 'output' ? v('iif') : '', oif: hook !== 'input' ? v('oif') : '', new_only: c('new_only'), verdict: v('verdict'),
+    log: c('log'), log_prefix: v('log_prefix').trim(), comment: v('comment'), where: v('where') };
+}
+function rbView() {
+  const s = rbSpec(), ports = ['tcp', 'udp', 'tcp+udp'].includes(s.proto);
+  const on = { iif: s.hook !== 'output', oif: s.hook !== 'input', sport: ports, dport: ports };
+  for (const [k, en] of Object.entries(on)) {
+    const el = $('#rb-' + k), why = RB_WHY[k] || RB_WHY.port;
+    el.disabled = !en;
+    el.placeholder = en ? 'любой' : 'не применяется: ' + why;
+    el.title = en ? '' : 'Не применяется: ' + why;
+  }
+  $('#rb-log_prefix').disabled = !s.log;
+  const what = { input: 'пакеты, адресованные этому узлу', forward: 'пакеты, которые узел пересылает между сетями', output: 'пакеты, которые отправляет сам узел' }[s.hook];
+  const act = { drop: 'будут молча отброшены', reject: 'получат отказ (TCP — сброс, UDP — «порт недоступен»)', accept: 'будут пропущены', ask: 'вызовут запрос оператору («Разрешить / Запретить»)' }[s.verdict];
+  const where = { top: 'Правило станет первым и подействует и на уже открытые соединения.', after_est: 'Уже открытые соединения правило не затронет.', end: 'Правило проверится последним: если выше совпадёт другое правило, сработает оно.' }[s.where];
+  $('#rb-hint').textContent = `Совпавшие ${what} ${act}. ${where}`;
+}
+FLD['rb'] = el => {
+  if (el.id === 'rb-verdict') {
+    if (el.value === 'ask') $('#rb-new_only').checked = true;
+    if (el.value === 'accept' && $('#rb-where').value === 'top') $('#rb-where').value = 'after_est';
+  }
+  rbView();
+  $('#rb-ok').disabled = true;
+  clearTimeout(RB.timer);
+  RB.timer = setTimeout(rbBuild, 350);
+};
+async function rbBuild() {
+  if (!MODAL || !$('#rb-ok')) return null;
+  const seq = ++RB.seq;
+  $('#rb-lines').innerHTML = '<span class="muted">проверяю…</span>';
+  let r;
+  try { r = await post('/api/rules/build', { spec: rbSpec(), text: RB.base }); }
+  catch (e) { if (seq === RB.seq) $('#rb-lines').innerHTML = `<span class="rb-bad">${esc(e.message)}</span>`; return null; }
+  if (seq !== RB.seq || !$('#rb-ok')) return null;
+  RB.res = r;
+  const E = r.errors || {};
+  for (const el of $$('.rb-err')) {
+    const k = el.id.slice(4), m = E[k] || (k === 'proto' && E.duplicate) || '';
+    el.textContent = m; el.hidden = !m;
+    const inp = $('#rb-' + k);
+    if (inp) inp.setAttribute('aria-invalid', m ? 'true' : 'false');
+  }
+  const bad = Object.keys(E).length > 0;
+  const vc = { accept: 'var(--ok)', drop: 'var(--drop)', reject: 'var(--reject)', ask: 'var(--ask)' }[rbSpec().verdict];
+  const hook = rbSpec().hook;
+  $('#rb-lines').innerHTML = bad ? `<span class="muted">${E.duplicate ? esc(E.duplicate) : 'исправьте поля, отмеченные красным'}</span>`
+    : asList(r.lines).map(l => `<div><span class="muted">chain ${esc(hook)} › </span><span style="color:${vc}">${esc(l)}</span></div>`).join('');
+  $('#rb-notes').textContent = bad ? '' : asList(r.notes).join(' · ');
+  $('#rb-ok').disabled = bad;
+  return r;
+}
+ACT['rb-ok'] = async () => {
+  clearTimeout(RB.timer);
+  const r = await rbBuild();
+  if (!r || Object.keys(r.errors || {}).length || r.text == null) return;
+  const after = RB.after;
+  closeModal();
+  after(r);
+};
+
+/* вставить результат конструктора в редактор раздела «Правила» */
+function rlInsertBuilt(r) {
+  RL.dirty = true; RL.draft = r.text; RL.err = null; RL.view = 'text'; RL.goto = { line: r.line, n: asList(r.lines).length };
+  if (S.sec !== 'rules') { location.hash = 'rules'; return; }        // окно откроется с черновиком
+  $('#rl-ta').value = r.text;
+  rlViews(); rlGutter(); rlRender(true); rlGoto();
+}
+function rlGoto() {
+  const g = RL.goto, ta = $('#rl-ta');
+  if (!g || !ta) return;
+  RL.goto = null;
+  const lines = ta.value.split('\n');
+  let a = 0; for (let i = 0; i < g.line - 1 && i < lines.length; i++) a += lines[i].length + 1;
+  let b = a; for (let i = g.line - 1; i < g.line - 1 + g.n && i < lines.length; i++) b += lines[i].length + 1;
+  ta.focus(); ta.setSelectionRange(a, Math.max(a, b - 1));
+  ta.scrollTop = Math.max(0, (g.line - 4) * 20); rlGutter();
+  const c = $('#rl-comment');
+  if (c && !c.value.trim()) c.value = 'правило: ' + (ta.value.split('\n')[g.line - 1] || '').trim().slice(0, 120);
+  toast('Правило добавлено (строка ' + g.line + '). Проверьте и нажмите «Применить».', 'ok');
+  ACT['rl-check']();
+}
+const rlCurHook = () => { const ch = RL.data && parseListing(RL.data.listing).find(c => c.name === RL.chain); return ch && ['input', 'forward', 'output'].includes(ch.hook) ? ch.hook : 'input'; };
+ACT['rl-add'] = () => openRuleBuilder({ hook: rlCurHook() }, $('#rl-ta').value, rlInsertBuilt);
+
+/* =====================================================================
    Раздел «Соединения»
    ===================================================================== */
-const CN = { hook: 'all', q: '', conns: null };
+const CN = { hook: 'all', q: '', conns: null, sel: null };
+const cnKey = c => c.proto + '|' + c.src + '|' + c.dst;
 const TCP_ST = { new: 'новое', established: 'установлено', related: 'связанное', invalid: 'некорректное', syn_sent: 'SYN отправлен', syn_recv: 'SYN получен', fin_wait: 'закрывается', close_wait: 'закрывается', last_ack: 'закрывается', time_wait: 'ожидание', close: 'закрыто', closing: 'закрывается' };
 const stateL = s => { const k = String(s || '').toLowerCase(); return TCP_ST[k] || s || '—'; };
 
@@ -884,6 +1086,7 @@ SEC.connections = {
         <label class="search"><span class="vh">Поиск по адресу, порту или программе</span>${SVG_SEARCH}<input type="search" id="cn-q" data-f="cn-q" placeholder="Адрес, порт или программа" value="${esc(CN.q)}" autocomplete="off"></label>
         <div class="row-end row muted sm"><span class="pulse" aria-hidden="true"></span><span id="cn-count"></span></div>
       </div>
+      <div class="row cn-acts" id="cn-acts"></div>
       <div class="card" style="padding:0"><div id="cn-table" class="tbl-wrap"></div></div></div>`;
     cnRender();
   },
@@ -901,22 +1104,84 @@ function cnRender() {
   const rows = all.filter(c => (CN.hook === 'all' || c.hook === CN.hook) && (!q || [c.prog, c.pid, c.src, c.dst, c.proto].join(' ').toLowerCase().includes(q)));
   $('#cn-count').textContent = rows.length + ' из ' + all.length + ' · conntrack';
   if (!CN.conns) { setHtml($('#cn-table'), '<p class="empty">Загрузка…</p>'); return; }
-  const off = dis('ops');
-  setHtml($('#cn-table'), `<table class="tbl t-min-1000"><thead><tr><th scope="col">Программа</th><th scope="col">Направление</th><th scope="col">Источник</th><th scope="col">Назначение</th><th scope="col">Протокол</th><th scope="col">Состояние</th><th scope="col" class="right">Пакеты / байты</th><th scope="col">Возраст / простой</th><th scope="col" class="right">Действия</th></tr></thead>
+  if (CN.sel && !all.some(c => cnKey(c) === CN.sel)) CN.sel = null;          // соединение закрылось
+  const sel = all.find(c => cnKey(c) === CN.sel);
+  const noSel = sel ? '' : ' disabled title="Выберите соединение в таблице"';
+  const opOff = can('ops') ? noSel : dis('ops'), rlOff = can('rules') ? noSel : dis('rules');
+  setHtml($('#cn-acts'), `<span class="muted sm">${sel ? `Выбрано: <span class="mono">${esc(sel.src)} → ${esc(sel.dst)}</span> · ${esc(sel.proto)}` : 'Выберите соединение в таблице:'}</span>
+    <div class="row row-end">
+      <button type="button" class="btn" data-act="cn-kill" data-block="0" title="Оборвать сейчас; новые соединения пройдут по правилам"${opOff}>Разорвать</button>
+      <button type="button" class="btn btn-drop" data-act="cn-kill" data-block="1" title="Оборвать и внести адрес в чёрный список: новые соединения с ним не пройдут"${opOff}>Разорвать и заблокировать</button>
+      <button type="button" class="btn" data-act="cn-rule" title="Создать правило по этому соединению"${rlOff}>Правило…</button></div>`);
+  setHtml($('#cn-table'), `<table class="tbl t-min-900 tbl-sel"><thead><tr><th scope="col">Программа</th><th scope="col">Направление</th><th scope="col">Источник</th><th scope="col">Назначение</th><th scope="col">Протокол</th><th scope="col">Состояние</th><th scope="col" class="right">Пакеты / байты</th><th scope="col">Возраст / простой</th></tr></thead>
     <tbody>${rows.map(c => {
-      const data = `data-proto="${esc(c.proto)}" data-src="${esc(c.src)}" data-dst="${esc(c.dst)}"`;
-      return `<tr><td><div style="display:flex;flex-direction:column;line-height:1.3"><span class="mono" style="font-size:13px;font-weight:500">${esc(c.prog || '—')}</span>${c.pid ? `<span class="muted xs">PID ${esc(c.pid)}</span>` : ''}</div></td>
+      const on = cnKey(c) === CN.sel;
+      return `<tr data-act="cn-sel" data-key="${esc(cnKey(c))}" tabindex="0" aria-selected="${on}"><td><div style="display:flex;flex-direction:column;line-height:1.3"><span class="mono" style="font-size:13px;font-weight:500">${esc(c.prog || '—')}</span>${c.pid ? `<span class="muted xs">PID ${esc(c.pid)}</span>` : ''}</div></td>
         <td>${esc(hookL(c.hook))}</td><td class="m nowrap">${esc(c.src)}</td><td class="m nowrap">${esc(c.dst)}</td><td class="m">${esc(c.proto)}</td>
         <td><span class="tag ${/estab/i.test(c.tcp || c.state) ? 'tag-solid' : /new/i.test(c.tcp || c.state) ? 'tag-dash' : 'tag-dot'}">${esc(stateL(c.tcp || c.state))}</span></td>
-        <td class="num">${fmtNum(c.pkts)} / ${fmtBytes(c.bytes)}</td><td class="muted nowrap">${esc(fmtDur(c.age))} / ${esc(fmtDur(c.idle))}</td>
-        <td><div class="act"><button type="button" class="btn btn-sm" data-act="cn-kill" ${data} data-block="0"${off}>Разорвать</button><button type="button" class="btn btn-sm btn-drop-soft" data-act="cn-kill" ${data} data-block="1" title="Разорвать и внести удалённый адрес в чёрный список" aria-label="Разорвать и заблокировать"${off}>■ Блок</button></div></td></tr>`;
-    }).join('') || '<tr><td colspan="9" class="empty">Ничего не найдено. Измените фильтр или запрос.</td></tr>'}</tbody></table>`);
+        <td class="num">${fmtNum(c.pkts)} / ${fmtBytes(c.bytes)}</td><td class="muted nowrap">${esc(fmtDur(c.age))} / ${esc(fmtDur(c.idle))}</td></tr>`;
+    }).join('') || '<tr><td colspan="8" class="empty">Ничего не найдено. Измените фильтр или запрос.</td></tr>'}</tbody></table>`);
 }
+function cnHost(hp) {
+  hp = String(hp || '');
+  if (hp.startsWith('[')) { const i = hp.indexOf(']:'); return i > 0 ? [hp.slice(1, i), hp.slice(i + 2)] : [hp.slice(1, -1), '']; }
+  const i = hp.lastIndexOf(':');
+  return i > 0 && !hp.slice(0, i).includes(':') ? [hp.slice(0, i), hp.slice(i + 1)] : [hp, ''];
+}
+const cnConn = () => (CN.conns || []).find(c => cnKey(c) === CN.sel) || null;
+ACT['cn-sel'] = el => { CN.sel = CN.sel === el.dataset.key ? null : el.dataset.key; cnRender(); };
+document.addEventListener('keydown', e => {
+  const tr = e.target.closest && e.target.closest('tr[data-act="cn-sel"]');
+  if (tr && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); tr.click(); }
+});
 ACT['cn-kill'] = async el => {
-  const block = el.dataset.block === '1';
-  await post('/api/connections/kill', { proto: el.dataset.proto, src: el.dataset.src, dst: el.dataset.dst, block });
-  toast(block ? 'Соединение разорвано, источник заблокирован' : 'Соединение разорвано', 'ok');
+  const c = cnConn();
+  if (!c) return;
+  if (el.dataset.block !== '1') {
+    await post('/api/connections/kill', { proto: c.proto, src: c.src, dst: c.dst, block: false });
+    toast('Соединение разорвано; новые соединения пройдут по правилам', 'ok');
+    await SEC.connections.refresh();
+    return;
+  }
+  const src = cnHost(c.src)[0], dst = cnHost(c.dst)[0], def = c.hook === 'input' ? src : dst;
+  const opt = (a, who) => `<label class="rb-chk"><input type="radio" name="cn-victim" value="${esc(a)}"${a === def ? ' checked' : ''}> ${who}: <span class="mono">${esc(a)}</span>${a === def ? ' <span class="muted">— удалённая сторона</span>' : ''}</label>`;
+  openModal('Разорвать и заблокировать',
+    `<div class="stack-sm"><p class="sm"><span class="mono">${esc(c.src)}</span> → <span class="mono">${esc(c.dst)}</span> · ${esc(c.proto)} · ${esc(hookL(c.hook))}</p>
+     <p class="muted sm">Соединение будет разорвано, выбранный адрес — внесён в чёрный список: ни это, ни новые соединения с ним не пройдут. Снять блокировку — в разделе «Чёрный список».</p>
+     <fieldset class="rb-set"><legend class="muted sm">Какой адрес заблокировать</legend>${src === dst ? opt(src, 'Адрес') : opt(src, 'Источник') + opt(dst, 'Назначение')}</fieldset></div>`,
+    `<button type="button" class="btn" data-act="modal-close">Отмена</button><button type="button" class="btn btn-drop" data-act="cn-kill-go" autofocus>Разорвать и заблокировать</button>`);
+  CN.pend = c;
+};
+ACT['cn-kill-go'] = async () => {
+  const c = CN.pend, v = $('input[name="cn-victim"]:checked');
+  if (!c || !v) return;
+  const addr = v.value;
+  closeModal();
+  await post('/api/connections/kill', { proto: c.proto, src: c.src, dst: c.dst, block: true, block_addr: addr });
+  toast('Соединение разорвано, ' + addr + ' в чёрном списке', 'ok');
   await SEC.connections.refresh();
+};
+/* правило по соединению: запрет этого направления к удалённой стороне (как spec_from_conn в службе) */
+ACT['cn-rule'] = async () => {
+  const c = cnConn();
+  if (!c) return;
+  const hook = c.hook === 'connect' ? 'output' : (['input', 'forward', 'output'].includes(c.hook) ? c.hook : 'input');
+  const proto = ['tcp', 'udp'].includes(c.proto) ? c.proto : (/icmp/.test(c.proto) ? 'icmp' : 'any');
+  const [sa] = cnHost(c.src), [da, dp] = cnHost(c.dst);
+  const s = { hook, proto, verdict: 'drop', where: 'top', log: true, log_prefix: 'блок' };
+  if (hook === 'input') s.saddr = sa; else if (hook === 'output') s.daddr = da; else { s.saddr = sa; s.daddr = da; }
+  if (['tcp', 'udp'].includes(proto) && /^\d+$/.test(dp)) s.dport = dp;
+  const base = RL.dirty ? RL.draft : (await api('GET', '/api/rules')).text || '';
+  openRuleBuilder(s, base, rlInsertBuilt);
+};
+
+ACT['st-export'] = async el => {
+  const on = el.dataset.on !== '1';
+  el.disabled = true;
+  try {
+    await post('/api/export', { enabled: on });
+    toast(on ? 'Экспорт в SIEM включён' : 'Экспорт в SIEM выключен', 'ok');
+  } finally { await refreshStatus(); }
 };
 
 /* =====================================================================
@@ -1195,8 +1460,10 @@ SEC.settings = {
       <section class="card card-col" aria-labelledby="st-mode-h"><h2 id="st-mode-h" class="h2">Режим работы</h2><div id="st-mode" role="radiogroup" aria-labelledby="st-mode-h" class="mode-rows"></div>
         ${can('mode') ? '' : '<p class="muted xs">Менять режим может только администратор.</p>'}</section>
       <section class="card card-col" aria-labelledby="st-node-h"><h2 id="st-node-h" class="h2">Узел</h2><div id="st-node"></div></section>
-      <section class="card card-col" style="grid-column:1/-1" aria-labelledby="st-exp-h"><h2 id="st-exp-h" class="h2">Экспорт в SIEM</h2><div id="st-exp"></div>
-        <p class="muted xs">Настраивается в файле <span class="mono">/etc/rubezh/rubezhd.toml</span>, раздел <span class="mono">[export]</span>: файл JSON для Wazuh, syslog RFC 5424 (UDP / TCP / TLS), формат JSON или CEF.</p></section>
+      <section class="card card-col" style="grid-column:1/-1" aria-labelledby="st-exp-h"><h2 id="st-exp-h" class="h2">Экспорт в SIEM</h2>
+        <p class="muted sm" style="max-width:900px">SIEM — внешняя система, которая собирает события безопасности со многих компьютеров (у нас — Wazuh). Если экспорт включён, каждое событие журнала (правила с «log», запросы) и каждое действие из аудита дополнительно записываются в файл для агента SIEM и отправляются по syslog. Если SIEM у вас не используется — оставьте выключенным: файл растёт на сотни записей в минуту.</p>
+        <div id="st-exp"></div>
+        <p class="muted xs">Куда отправлять, задаёт администратор в <span class="mono">/etc/rubezh/rubezhd.toml</span>, раздел <span class="mono">[export]</span>: файл JSON для агента Wazuh, syslog RFC 5424 (UDP / TCP / TLS), формат JSON или CEF.</p></section>
       <section class="card card-flush" style="grid-column:1/-1" aria-labelledby="st-if-h"><div class="card-head"><h2 id="st-if-h" class="h2">Сетевые интерфейсы</h2></div>
         <p class="muted sm" style="margin:0 20px 12px">Где работают программы eBPF: фильтрация (tc) и ранний отсев в драйвере (XDP). Только просмотр.</p><div id="st-ifs" class="tbl-wrap"></div></section>
       <section class="card card-flush" style="grid-column:1/-1" aria-labelledby="st-users-h">
@@ -1225,11 +1492,14 @@ function stRender() {
   if (!st) return;
   setHtml($('#st-node'), `<dl class="app-dl"><dt>Имя узла</dt><dd class="mono">${esc(st.host || '—')}</dd><dt>Адреса</dt><dd class="mono wrap-any">${asList(st.addrs).map(esc).join('<br>') || '—'}</dd><dt>Версия правил</dt><dd class="mono">v${esc(st.version)}</dd><dt>Ждущих запросов</dt><dd>${fmtNum(st.prompts)}</dd></dl>`);
   const ex = st.export;
-  setHtml($('#st-exp'), ex ? `<dl class="app-dl"><dt>Приёмники</dt><dd class="mono wrap-any">${asList(ex.sinks).map(esc).join('<br>')}</dd>
+  const exOn = !!(ex && ex.enabled !== false);
+  setHtml($('#st-exp'), ex ? `<div class="st-exp-row"><span class="st-exp-state ${exOn ? 'c-accept' : 'muted'}">${exOn ? '● Экспорт включён' : '○ Экспорт выключен'}</span>
+    <button class="btn ${exOn ? 'btn-drop' : 'btn-primary'} st-exp-btn" data-act="st-export" data-on="${exOn ? 1 : 0}" aria-pressed="${exOn}"${dis('mode')}>${exOn ? 'Выключить экспорт в SIEM' : 'Включить экспорт в SIEM'}</button></div>
+    <dl class="app-dl"><dt>Приёмники</dt><dd class="mono wrap-any">${asList(ex.sinks).map(esc).join('<br>')}</dd>
     <dt>Отправлено</dt><dd>${fmtNum(ex.sent)}</dd><dt>В очереди</dt><dd>${fmtNum(ex.queued)}</dd>
     <dt>Отброшено</dt><dd>${ex.dropped ? '<span class="c-drop">' + fmtNum(ex.dropped) + '</span>' : '0'}</dd>
     <dt>Ошибки</dt><dd>${ex.errors ? '<span class="c-drop">' + fmtNum(ex.errors) + '</span> <span class="muted sm">' + esc(ex.last_error) + '</span>' : '0'}</dd></dl>`
-    : '<p class="muted sm">Экспорт выключен.</p>');
+    : '<p class="muted sm">Приёмники не настроены — включать нечего.</p>');
   const xdp = asList(st.xdp).map(itemName), tc = asList(st.tc).map(itemName), cg = asList(st.cgroup).map(itemName);
   const names = Array.from(new Set(xdp.concat(tc)));
   const on = b => b ? '<span class="vd v-accept"><span aria-hidden="true">●</span> включено</span>' : '<span class="muted"><span aria-hidden="true">○</span> выключено</span>';
@@ -1269,9 +1539,33 @@ function demoApi(method, path, body) {
   const [p, qs] = path.split('?'), q = new URLSearchParams(qs || '');
   return new Promise(resolve => setTimeout(() => resolve(demoHandle(method, p, q, body)), 15));
 }
+/* демо: строка правила без службы (упрощённо — без DNS, диапазонов и имён служб) */
+function demoBuild(b) {
+  const s = b.spec || {}, ip = /:/.test(s.saddr + s.daddr) ? 'ip6' : 'ip', set = v => { const a = String(v || '').split(/[\s,]+/).filter(Boolean); return a.length > 1 ? '{ ' + a.join(', ') + ' }' : a[0]; };
+  const p = [];
+  if (s.iif) p.push(`iif "${s.iif}"`);
+  if (s.oif) p.push(`oif "${s.oif}"`);
+  if (s.saddr) p.push(ip + ' saddr ' + set(s.saddr));
+  if (s.daddr) p.push(ip + ' daddr ' + set(s.daddr));
+  const l4 = s.proto === 'tcp+udp' ? 'tcp' : s.proto;
+  if (['tcp', 'udp', 'tcp+udp'].includes(s.proto)) { if (s.sport) p.push(l4 + ' sport ' + set(s.sport)); if (s.dport) p.push(l4 + ' dport ' + set(s.dport)); if (!s.sport && !s.dport) p.push('meta l4proto ' + l4); }
+  if (s.proto === 'icmp') p.push('ip protocol icmp');
+  if (s.new_only) p.push('ct state new');
+  if (s.log) p.push(s.log_prefix ? `log prefix "${s.log_prefix}"` : 'log');
+  p.push(s.verdict);
+  const line = p.join(' ') + (s.comment ? '   # ' + s.comment : '');
+  if (!p.slice(0, -1).length && s.proto === 'any') return { errors: { proto: 'укажите хотя бы одно условие' }, lines: [], notes: [] };
+  const text = String(b.text || ''), rows = text.split('\n'), at = rows.findIndex(r => new RegExp('hook\\s+' + s.hook + '\\b').test(r));
+  if (at < 0) return { errors: {}, lines: [line], notes: ['демо'], text: text + '\n' + line, line: rows.length + 1 };
+  rows.splice(at + 1, 0, '\t\t' + line);
+  return { errors: {}, lines: [line], notes: ['демо: адреса, диапазоны и службы разбирает служба'], text: rows.join('\n'), line: at + 2 };
+}
+const DEMO_EXPORT = { on: false };
 function demoHandle(method, p, q, body) {
   if (method !== 'GET') {
     if (p === '/api/rules/check') { toast('демо', 'info'); return { rules: DEMO_RULES_N(), warnings: DEMO_WARN }; }
+    if (p === '/api/rules/build') return demoBuild(body);
+    if (p === '/api/export') { DEMO_EXPORT.on = !!body.enabled; return { enabled: DEMO_EXPORT.on }; }
     toast('демо', 'info');
     return {};
   }
@@ -1281,7 +1575,7 @@ function demoHandle(method, p, q, body) {
     case '/api/status': return {
       version: 42, status: QS.has('pending') ? 'pending' : 'active', deadline: QS.has('pending') ? t + 47 : null, mode: QS.get('mode') || 'interactive',
       xdp: ['enp0s3'], tc: ['enp0s3', 'enp0s8', 'enp0s9'], cgroup: ['/sys/fs/cgroup'], prompts: QS.get('mode') === 'strict' ? 0 : 3, host: 'rubezh-fw', addrs: ['192.168.56.102', '10.10.0.1', '203.0.113.2'],
-      export: { sinks: ['файл /var/log/rubezh/events.json', 'syslog udp://192.0.2.10:514 (json)'], sent: 18233, queued: 0, dropped: 0, errors: 0, last_error: '' }
+      export: { enabled: DEMO_EXPORT.on, sinks: ['файл /var/log/rubezh/events.json', 'syslog udp://192.0.2.10:514 (json)'], sent: 18233, queued: 0, dropped: 0, errors: 0, last_error: '' }
     };
     case '/api/overview': return demoOverview(t);
     case '/api/rules': return demoRules(t);

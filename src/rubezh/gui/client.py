@@ -276,14 +276,24 @@ class ApiClient:
     def confirm(self) -> dict:
         return self.post("/api/rules/confirm")
 
+    def delete_rule(self, chain: str, handle: int, version: int | None = None, confirm: float = 60) -> dict:
+        return self.post("/api/rules/delete", {"chain": chain, "handle": handle, "version": version,
+                                               "confirm": confirm})
+
+    def set_export(self, enabled: bool) -> dict:
+        return self.post("/api/export", {"enabled": enabled})
+
     def rollback(self, version: int | None = None) -> dict:
         return self.post("/api/rules/rollback", {} if version is None else {"version": version})
 
     def connections(self) -> dict:
         return self.get("/api/connections")
 
-    def kill(self, proto: str, src: str, dst: str, block: bool = False) -> dict:
-        return self.post("/api/connections/kill", {"proto": proto, "src": src, "dst": dst, "block": block})
+    def kill(self, proto: str, src: str, dst: str, block: bool = False, block_addr: str | None = None) -> dict:
+        body = {"proto": proto, "src": src, "dst": dst, "block": block}
+        if block_addr:
+            body["block_addr"] = block_addr
+        return self.post("/api/connections/kill", body)
 
     def apps(self) -> dict:
         return self.get("/api/apps")

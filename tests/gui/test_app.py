@@ -181,10 +181,135 @@ def test_kill_connection_and_block(app):
     cn = open_section(win, "connections")
     key = ("tcp", "203.0.113.15:61800", "192.168.56.102:443")
     cn.table.selectRow(cn.table.keys.index(key))
-    cn.kill(True)
+    cn.kill(True, confirm=False)
     wait_until(lambda: key not in cn.table.keys)
     bl = open_section(win, "blacklist")
     assert "203.0.113.15" in bl.table.keys
+    close(win)
+
+
+def test_kill_forward_blocks_destination(app):
+    """Этап 12: у транзитного соединения блокируется адрес назначения, окно предлагает выбор."""
+    from rubezh.gui.pages.connections import KillDialog, default_victim
+    win = open_window()
+    cn = open_section(win, "connections")
+    key = ("tcp", "10.10.0.15:53344", "142.250.74.46:443")
+    c = cn.by_key[key]
+    assert default_victim(c) == "142.250.74.46"
+    dlg = KillDialog(cn, c, True)
+    assert dlg.addr() == "142.250.74.46"
+    dlg.group.buttons()[1].setChecked(True)
+    assert dlg.addr() == "10.10.0.15"
+    assert KillDialog(cn, c, False).addr() is None
+    cn.table.selectRow(cn.table.keys.index(key))
+    cn.kill(True, confirm=False)
+    wait_until(lambda: key not in cn.table.keys)
+    bl = open_section(win, "blacklist")
+    assert "142.250.74.46" in bl.table.keys and "10.10.0.15" not in bl.table.keys
+    close(win)
+
+
+def test_rule_builder_dialog_and_insert(app):
+    """Этап 12: конструктор — ошибки полей, предпросмотр, вставка в цепочку forward и проверка."""
+    from rubezh.gui.rulebuilder import RuleBuilderDialog
+    from rubezh.gui.rulegen import RuleSpec
+    win = open_window()
+    rp = open_section(win, "rules")
+    wait_until(lambda: rp.data is not None)
+    assert rp.add_btn.isEnabled()
+    dlg = RuleBuilderDialog(rp, RuleSpec(hook="forward"))
+    # этап 13: по умолчанию всё «любой», порты выключены, пока протокол не TCP/UDP
+    assert dlg.proto.currentData() == "any" and dlg.saddr.placeholderText() == "любой"
+    assert not dlg.dport.isEnabled() and "TCP и UDP" in dlg.dport.placeholderText()
+    _set = dlg.proto.findData("tcp")
+    dlg.proto.setCurrentIndex(_set)
+    assert dlg.dport.isEnabled() and dlg.oif.isEnabled()
+    dlg.dport.setText("70000")
+    assert not dlg.ok_btn.isEnabled() and dlg.err["dport"].isVisibleTo(dlg)
+    dlg.dport.setText("80, 443")
+    dlg.daddr.setText("185.15.59.224")
+    dlg.log.setChecked(True)
+    dlg.log_prefix.setText("блок-вики")
+    assert dlg.ok_btn.isEnabled()
+    assert dlg.lines == ['ip daddr 185.15.59.224 tcp dport { 80, 443 } log prefix "блок-вики" drop']
+    dlg.on_ok()
+    assert dlg.result() == RuleBuilderDialog.DialogCode.Accepted
+    ln = rp.add_rule(dlg.spec)
+    assert ln > 0 and rp.dirty and rp.view.value == "text"
+    lines = rp.editor.toPlainText().split("\n")
+    assert lines[ln - 1].strip() == dlg.lines[0]
+    assert any("hook forward" in x for x in lines[:ln - 1])
+    wait_until(lambda: rp.diag_kind in ("check", "err"))
+    # то же правило ещё раз: не дублируется, курсор — на уже имеющуюся строку
+    before = rp.editor.toPlainText()
+    assert rp.add_rule(dlg.spec) == 0 and rp.editor.toPlainText() == before
+    dlg2 = RuleBuilderDialog(rp, dlg.spec, rp.editor.toPlainText())
+    assert not dlg2.ok_btn.isEnabled() and "уже есть" in dlg2.err["proto"].text()
+    close(win)
+
+
+def test_rule_builder_domain_service(app):
+    """Этап 13: домен определяется в фоне, имя службы → номер порта, oif выключен во входящей цепочке."""
+    from rubezh.gui.rulebuilder import RuleBuilderDialog
+    from rubezh.gui.rulegen import RuleSpec
+    calls = []
+
+    def fake(names):
+        calls.append(list(names))
+        return {n: ["203.0.113.7", "203.0.113.8"] for n in names}
+    dlg = RuleBuilderDialog(None, RuleSpec(hook="input", proto="tcp"), resolver=fake)
+    assert not dlg.oif.isEnabled() and "остаются на этом узле" in dlg.oif.toolTip()
+    dlg.saddr.setText("example.org, 10.0.0.10-10.0.0.13")
+    dlg.dport.setText("ssh")
+    dlg.resolve_domains()
+    wait_until(lambda: dlg.lines)
+    assert calls and calls[0] == ["example.org"]
+    assert dlg.lines == ["ip saddr { 10.0.0.10/31, 10.0.0.12/31, 203.0.113.7, 203.0.113.8 } tcp dport 22 drop"]
+    note = dlg.notes.text()
+    assert "ssh → 22" in note and "example.org → 203.0.113.7" in note
+    dlg.close()
+
+
+def test_delete_rule_and_export_switch(app, monkeypatch):
+    """Этап 14: «Удалить правило» по выбранной строке (с подтверждением) и выключатель экспорта в SIEM."""
+    from PyQt6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    win = open_window()
+    rp = open_section(win, "rules")
+    wait_until(lambda: rp.data is not None and rp.rules_table.rowCount() > 0)
+    assert not rp.del_btn.isEnabled()                                  # ничего не выбрано
+    rp.rules_table.selectRow(1)
+    chain, handle = rp.rules_table.selected_key()
+    assert rp.del_btn.isEnabled() and str(handle).isdigit()
+    before = win.client.text
+    rp.del_btn.click()
+    wait_until(lambda: win.client.text != before)
+    assert win.client.status_ == "pending" and len(win.client.text) < len(before)
+    wait_until(lambda: (win.status or {}).get("status") == "pending")
+    st = open_section(win, "settings")
+    wait_until(lambda: st.export.isVisible() or st.export_off.isVisible())
+    assert not st.export_sw.isChecked() and st.export_sw.isEnabled()    # по умолчанию выключен
+    st.export_sw.setChecked(True)
+    wait_until(lambda: win.client.export_on)
+    wait_until(lambda: ((win.status or {}).get("export") or {}).get("enabled"))
+    assert st.export_sw.isChecked()
+    close(win)
+    viewer = open_window(role="viewer")
+    st = open_section(viewer, "settings")
+    assert not st.export_sw.isEnabled()
+    rp = open_section(viewer, "rules")
+    wait_until(lambda: rp.rules_table.rowCount() > 0)
+    rp.rules_table.selectRow(0)
+    assert not rp.del_btn.isEnabled()
+    close(viewer)
+
+
+def test_rule_builder_viewer_hidden(app):
+    win = open_window(role="viewer")
+    rp = open_section(win, "rules")
+    assert not rp.add_btn.isEnabled()
+    cn = open_section(win, "connections")
+    assert not cn.btn_rule.isEnabled()
     close(win)
 
 

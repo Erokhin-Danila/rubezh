@@ -127,6 +127,7 @@ class DemoClient:
             {"id": 39, "created": t - 90500, "author": "kmarina", "source": "панель",
              "comment": "forward: проброс 443 на 10.10.0.20", "status": "superseded"}]
         self.conns = [self._conn(i, r) for i, r in enumerate(CONNS)]
+        self.export_on = False
         self.prompts_ = [
             {"id": 1, "created": t - 6, "last": t - 6, "hits": 3, "kind": "input",
              "title": "Пустить клиента к службе SSH?",
@@ -263,7 +264,8 @@ class DemoClient:
                     "xdp": ["enp0s3"], "tc": ["enp0s3", "enp0s8", "enp0s9"], "cgroup": ["/sys/fs/cgroup"],
                     "prompts": 0 if self.mode == "strict" else len(self.prompts_), "host": "rubezh-fw",
                     "addrs": ["192.168.56.102", "10.10.0.1", "203.0.113.2"],
-                    "export": {"sinks": ["файл /var/log/rubezh/events.json", "syslog udp://192.0.2.10:514 (json)"],
+                    "export": {"enabled": self.export_on,
+                               "sinks": ["файл /var/log/rubezh/events.json", "syslog udp://192.0.2.10:514 (json)"],
                                "sent": 18233 + int((time.time() - self.t0) * 3), "queued": 0, "dropped": 0,
                                "errors": 0, "last_error": ""}}
 
@@ -409,6 +411,43 @@ class DemoClient:
                         + (f", подтверждение {confirm:g} с" if confirm else ""))
             return {"version": self.version, "status": self.status_, "deadline": self.deadline}
 
+    def delete_rule(self, chain: str, handle: int, version: int | None = None, confirm: float = 60) -> dict:
+        """Демо: номера правил — как в исходном листинге (по порядку с 2); после правок текста — недоступно."""
+        self._need("admin")
+        with self.lock:
+            if self.text != self.base_text:
+                raise ApiError(400, "демо: удаление по номеру — только в исходном наборе")
+            h, where = 2, None
+            for name, (_, rules) in RULE_SRC.items():
+                for i in range(len(rules)):
+                    if h == handle and name == chain:
+                        where = (name, i)
+                    h += 1
+            if where is None:
+                raise ApiError(400, f"в цепочке {chain} нет правила с handle {handle}")
+            lines, cur, idx, out, gone = self.text.split("\n"), None, -1, [], ""
+            for ln in lines:
+                st = ln.strip()
+                if st.startswith("chain "):
+                    cur, idx = st.split()[1], -1
+                elif cur and "counter" in st:
+                    idx += 1
+                    if (cur, idx) == where:
+                        gone = st
+                        continue
+                out.append(ln)
+        r = self.apply("\n".join(out), confirm, f"удалено правило {chain} #{handle}")
+        r["deleted"] = gone
+        return r
+
+    def set_export(self, enabled: bool) -> dict:
+        self._need("admin")
+        with self.lock:
+            if enabled != self.export_on:
+                self.export_on = enabled
+                self._audit(self.me_login, "экспорт в SIEM", "включён" if enabled else "выключен")
+        return {"enabled": self.export_on}
+
     def confirm(self) -> dict:
         self._need("admin")
         with self.lock:
@@ -443,14 +482,16 @@ class DemoClient:
         with self.lock:
             return self._rollback_locked(version, self.me_login)
 
-    def kill(self, proto: str, src: str, dst: str, block: bool = False) -> dict:
+    def kill(self, proto: str, src: str, dst: str, block: bool = False, block_addr: str | None = None) -> dict:
         self._need("operator")
         with self.lock:
             for c in self.conns:
                 if (c["proto"], c["src"], c["dst"]) == (proto, src, dst):
+                    host = lambda hp: hp.rsplit(":", 1)[0].strip("[]")       # noqa: E731
+                    if block_addr and block_addr not in (host(src), host(dst)):
+                        raise ApiError(400, f"{block_addr} — не адрес этого соединения")
                     self.conns.remove(c)
-                    victim = dst if c["hook"] == "connect" else src
-                    victim = victim.rsplit(":", 1)[0].strip("[]")
+                    victim = block_addr or host(src if c["hook"] == "input" else dst)
                     if block:
                         self.bl.insert(0, {"net": victim, "expires": None, "hits": 0})
                     self._audit(self.me_login, "разрыв соединения", f"{proto} {src} → {dst}"

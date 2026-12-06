@@ -72,7 +72,7 @@ def test_migration(tmp_path):
     p = str(tmp_path / "x.db")
     Store(p).close()
     st = Store(p)
-    assert st.db.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert st.db.execute("PRAGMA user_version").fetchone()[0] == 4
     assert {r[0] for r in st.db.execute("SELECT name FROM sqlite_master WHERE type='table'")} >= \
         {"ruleset_versions", "audit", "events", "prompts", "decisions", "users"}
     with pytest.raises(sqlite3.IntegrityError):

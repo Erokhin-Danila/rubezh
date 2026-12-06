@@ -1,6 +1,7 @@
 """SQLite-хранилище «Рубежа» (раздел 7.1 архитектуры): версии наборов правил и журнал аудита.
 
-Схема растёт миграциями по PRAGMA user_version; миграция 2 — события и запросы (этап 7), 3 — пользователи (этап 8).
+Схема растёт миграциями по PRAGMA user_version; миграция 2 — события и запросы (этап 7), 3 — пользователи (этап 8),
+4 — настройки службы (этап 14: экспорт в SIEM включается из интерфейса).
 """
 from __future__ import annotations
 
@@ -88,6 +89,13 @@ MIGRATIONS = [
         created REAL NOT NULL,
         failed  INTEGER NOT NULL DEFAULT 0, -- неудачных попыток подряд
         locked_until REAL                   -- время Unix; NULL — не заблокирован
+    );
+    """,
+    # 4 — этап 14
+    """
+    CREATE TABLE settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
     );
     """,
 ]
@@ -182,6 +190,16 @@ class Store:
         return d
 
     # ---------- аудит ----------
+    # ---------- настройки ----------
+    def get_setting(self, key: str, default: str = "") -> str:
+        row = self.db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.lock:
+            self.db.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
     def audit(self, who: str, action: str, details: str = "") -> None:
         ts = time.time()
         with self.lock:

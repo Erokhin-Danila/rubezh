@@ -1,0 +1,52 @@
+# Ноутбук — шлюз для ВМ Rubezh-FW (демонстрация цепочки forward).
+#   ВМ 192.168.0.50 в домашней сети (мост VirtualBox), своего выхода в интернет нет:
+#   маршрут по умолчанию — через ноутбук 192.168.0.16. Ноутбук пересылает её пакеты
+#   (вход и выход — один интерфейс wlo1) и маскарадит их (таблица nft rubezh_gw — инфраструктура, не фильтр).
+#   Остальное — как в fw-laptop.rbz (SSH, Wazuh, стенд rubezh-lab).
+define LAN = "rz-lan"
+define HOME = "wlo1"
+define VM = 192.168.0.50
+
+table inet rubezh {
+	set wazuh { type inet_service; elements = { 443, 1514, 1515, 8443, 55000 } }
+	# Запрещённые для ВМ узлы. 185.15.59.0/24 — Википедия (Wikimedia, Амстердам): пример блокировки соединения.
+	set vm_block { type ipv4_addr; flags interval; elements = { 185.15.59.0/24 } }
+
+	chain input {
+		type filter hook input priority 0; policy drop;
+		tcp dport 22 accept                 # SSH — первым: уже открытые сеансы не попадают в conntrack
+		iif $HOME ip saddr @vm_block drop   # ответы запрещённых узлов (до established — рвёт и открытые соединения)
+		ct state established,related accept
+		# Ответы на маскарадированные соединения ВМ. NAT (netfilter) возвращает адрес ВМ уже ПОСЛЕ TC,
+		# поэтому «Рубеж» видит ответ как входящий к ноутбуку без своей записи conntrack (specs/03, ограничение NAT).
+		# Пропускаем только ответы с разрешённых для ВМ портов на временные порты (32768–60999).
+		iif $HOME udp sport 53 udp dport 32768-60999 accept
+		iif $HOME tcp sport { 80, 443 } tcp dport 32768-60999 accept
+		iif $HOME udp sport 443 udp dport 32768-60999 accept
+		icmp type echo-reply accept
+		ct state invalid drop
+		ip protocol icmp accept
+		meta l4proto icmpv6 accept
+		udp sport 67 udp dport 68 accept
+		ip saddr 192.168.0.0/24 tcp dport @wazuh accept
+		log prefix "вход-запрещён" drop
+	}
+
+	chain forward {
+		type filter hook forward priority 0; policy drop;
+		ip daddr @vm_block log prefix "шлюз-ВМ-блок" drop          # ВЫШЕ established: иначе открытое соединение продолжит работать
+		ct state established,related accept
+		iif $LAN accept                                            # стенд: lan → интернет и wan
+		iif $HOME ip saddr $VM udp dport 53 accept                 # ВМ: DNS
+		iif $HOME ip saddr $VM tcp dport { 80, 443 } ct state new log prefix "шлюз-ВМ-веб" accept
+		iif $HOME ip saddr $VM udp dport 443 accept                # ВМ: HTTP/3 (QUIC)
+		iif $HOME ip saddr $VM ip protocol icmp accept             # ВМ: ping
+		iif $HOME ip saddr $VM tcp dport { 80, 443 } accept        # продолжение веб-соединений: SYN-ACK прошёл мимо
+		                                                           # записи forward (NAT), поэтому её состояние не established
+		iif $HOME ip saddr $VM log prefix "шлюз-ВМ-запрет" drop    # остальное от ВМ — запрет с записью
+	}
+
+	chain output {
+		type filter hook output priority 0; policy accept;
+	}
+}

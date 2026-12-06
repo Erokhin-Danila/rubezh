@@ -5,12 +5,12 @@ import os
 import shutil
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import (QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLineEdit, QMessageBox, QVBoxLayout,
-                             QWidget)
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLineEdit, QMessageBox, QPushButton,
+                             QVBoxLayout, QWidget)
 
 from .. import fmt
 from ..theme import COLORS
-from ..widgets import Cell, DataTable, ModeCard, button, card, clear_layout, hbox, label, scrollable
+from ..widgets import Cell, DataTable, ModeCard, button, card, clear_layout, hbox, label, scrollable, set_variant
 from .base import Page
 
 
@@ -110,12 +110,27 @@ class SettingsPage(Page):
         # экспорт в SIEM
         exp = QVBoxLayout()
         exp.addWidget(label("Экспорт в SIEM", "h2"))
+        exp.addWidget(label(
+            "SIEM — внешняя система, которая собирает события безопасности со многих компьютеров (у нас — Wazuh). "
+            "Если экспорт включён, каждое событие журнала (правила с «log», запросы) и каждое действие из аудита "
+            "дополнительно записываются в файл для агента SIEM и отправляются по syslog. "
+            "Если SIEM у вас не используется — оставьте выключенным: файл растёт на сотни записей в минуту.",
+            "small", wrap=True))
+        # заметная кнопка-переключатель (флажок на тёмной теме легко не заметить)
+        self.export_sw = QPushButton()
+        self.export_sw.setObjectName("toggle")
+        self.export_sw.setCheckable(True)
+        self.export_sw.toggled.connect(self.set_export)
+        self.export_state = label("", "h2")
+        exp.addLayout(hbox(self.export_state, None, self.export_sw))
+        self.paint_export()
         self.export = InfoGrid()
-        self.export_off = label("Экспорт выключен.", "muted")
+        self.export_off = label("Приёмники не настроены — включать нечего.", "muted")
         exp.addWidget(self.export)
         exp.addWidget(self.export_off)
-        exp.addWidget(label("Настраивается в файле /etc/rubezh/rubezhd.toml, раздел [export]: файл JSON для Wazuh, "
-                            "syslog RFC 5424 (UDP / TCP / TLS), формат JSON или CEF.", "small", wrap=True))
+        exp.addWidget(label("Куда отправлять, задаёт администратор в /etc/rubezh/rubezhd.toml, раздел [export]: "
+                            "файл JSON для агента Wazuh, syslog RFC 5424 (UDP / TCP / TLS), формат JSON или CEF.",
+                            "small", wrap=True))
         col.addWidget(card(exp, spacing=8))
 
         # приложение: значок в трее при входе в систему (только для текущего пользователя ОС)
@@ -227,6 +242,13 @@ class SettingsPage(Page):
         ex = st.get("export")
         self.export.setVisible(bool(ex))
         self.export_off.setVisible(not ex)
+        can = bool(ex) and self.allowed("mode")
+        self.export_sw.blockSignals(True)
+        self.export_sw.setChecked(bool(ex and ex.get("enabled", True)))
+        self.export_sw.blockSignals(False)
+        self.paint_export()
+        self.export_sw.setEnabled(can)
+        self.export_sw.setToolTip("" if can else ("Приёмники не настроены" if not ex else self.denied_tip()))
         if ex:
             bad = COLORS["drop"]
             self.export.set_rows([("Приёмники", "\n".join(ex.get("sinks") or [])), ("Отправлено", fmt.fmt_num(ex.get("sent"))),
@@ -267,6 +289,26 @@ class SettingsPage(Page):
         key = self.users_table.selected_key()
         self.del_btn.setEnabled(key is not None and key != self.win.me["login"])
         self.del_btn.setToolTip("Нельзя удалить собственную учётную запись" if key == self.win.me["login"] else "")
+
+    # ---------- экспорт в SIEM (этап 14) ----------
+    def paint_export(self) -> None:
+        """Надпись и вид кнопки по текущему положению переключателя."""
+        on = self.export_sw.isChecked()
+        self.export_sw.setText("Выключить экспорт в SIEM" if on else "Включить экспорт в SIEM")
+        set_variant(self.export_sw, "drop" if on else "primary")
+        self.export_state.setText("● Экспорт включён" if on else "○ Экспорт выключен")
+        self.export_state.setStyleSheet(f"color: {COLORS['ok'] if on else COLORS['muted']};")
+
+    def set_export(self, on: bool) -> None:
+        self.paint_export()
+
+        def back():
+            self.export_sw.blockSignals(True)
+            self.export_sw.setChecked(not on)
+            self.export_sw.blockSignals(False)
+            self.paint_export()
+        self.act(lambda: self.client.set_export(on), "Экспорт в SIEM включён" if on else "Экспорт в SIEM выключен",
+                 failed=back)
 
     # ---------- пользователи ----------
     def user_add(self) -> None:

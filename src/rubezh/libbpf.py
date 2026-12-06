@@ -57,6 +57,7 @@ _set_pin_path = _fn("bpf_map__set_pin_path", c_int, c_void_p, c_char_p)
 _obj_pin = _fn("bpf_obj_pin", c_int, c_int, c_char_p)
 _obj_get = _fn("bpf_obj_get", c_int, c_char_p)
 _link_create = _fn("bpf_link_create", c_int, c_int, c_int, c_int, c_void_p)
+_link_update = _fn("bpf_link_update", c_int, c_int, c_int, c_void_p)
 _update = _fn("bpf_map_update_elem", c_int, c_int, c_void_p, c_void_p, ctypes.c_uint64)
 _lookup = _fn("bpf_map_lookup_elem", c_int, c_int, c_void_p, c_void_p)
 _delete = _fn("bpf_map_delete_elem", c_int, c_int, c_void_p)
@@ -277,6 +278,13 @@ def link_create(prog_fd: int, target: int, attach_type: int, flags: int = 0) -> 
     if fd < 0:
         raise _err("создание связи", fd)
     return fd
+
+
+def link_update(link_fd: int, prog_fd: int) -> None:
+    """Атомарно заменить программу связи (без окна, когда фильтра нет)."""
+    rc = _link_update(link_fd, prog_fd, None)
+    if rc:
+        raise _err("замена программы связи", rc)
 
 
 def obj_pin(fd: int, path: str) -> None:

@@ -202,8 +202,9 @@ class Exporter:
     """Очередь записей → приёмники. emit() не блокирует; при переполнении запись отбрасывается."""
 
     def __init__(self, sinks: list, fmt: str = "json", events: bool = True, audit: bool = True,
-                 maxsize: int = 10000):
+                 maxsize: int = 10000, enabled: bool = True):
         self.sinks, self.fmt = sinks, fmt
+        self.enabled = enabled          # выключатель из интерфейса (этап 14); приёмники остаются открытыми
         self.want = {"event": events, "audit": audit}
         self.q: queue.Queue = queue.Queue(maxsize)
         self.sent = self.dropped = self.errors = 0
@@ -225,7 +226,7 @@ class Exporter:
         return cls(sinks, e["format"], e["events"], e["audit"], e["queue"])
 
     def emit(self, r: dict) -> None:
-        if not self.want.get(r["type"], False):
+        if not self.enabled or not self.want.get(r["type"], False):
             return
         try:
             self.q.put_nowait(r)
@@ -273,5 +274,5 @@ class Exporter:
 
     def status(self) -> dict:
         names = [s.describe() if hasattr(s, "describe") else type(s).__name__ for s in self.sinks]
-        return {"sinks": names, "sent": self.sent, "dropped": self.dropped, "errors": self.errors,
+        return {"enabled": self.enabled, "sinks": names, "sent": self.sent, "dropped": self.dropped, "errors": self.errors,
                 "queued": self.q.qsize(), "last_error": self.last_error}

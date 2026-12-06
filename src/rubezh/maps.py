@@ -26,6 +26,8 @@ CNT_CT_ESTABLISHED = 13
 CNT_CT_RELATED = 14
 CNT_CT_INVALID = 15
 CNT_CT_UNTRACKED = 16
+CNT_TC_DROP_BL = 18      # этап 12: чёрный список в TC
+CNT_CT_KILLED = 19       # этап 12: пакеты разорванных оператором соединений
 
 COUNTER_NAMES = [
     (CNT_XDP_TOTAL, "XDP: всего"),
@@ -38,6 +40,8 @@ COUNTER_NAMES = [
     (CNT_TC_FORWARD, "TC: транзит (forward)"),
     (CNT_TC_OUTPUT, "TC: исходящие (output)"),
     (CNT_TC_NONIP, "TC: не IP"),
+    (CNT_TC_DROP_BL, "TC: отброшено, чёрный список"),
+    (CNT_CT_KILLED, "TC: разорванные соединения"),
     (CNT_CT_NEW, "ct: new"),
     (CNT_CT_ESTABLISHED, "ct: established"),
     (CNT_CT_RELATED, "ct: related"),
@@ -48,7 +52,7 @@ COUNTER_NAMES = [
 # Все карты, общие для объектов (закрепляются по имени в /sys/fs/bpf/rubezh)
 MAP_NAMES = ["counters", "rz_config", "blacklist_v4", "blacklist_v6", "syn_limit",
              "ct_table", "local_addrs", "rz_prog", "chain_index", "set_addr", "set_port",
-             "limits", "events", "ask_dec", "ask_seen"]
+             "limits", "events", "ask_dec", "ask_seen", "ct_killed"]
 
 # Счётчики вердиктов: 24 + (хук − 1) · 3 + (вердикт − 1)
 CNT_VERDICT = 24
@@ -126,6 +130,7 @@ class Maps:
         self.ct_table: libbpf.Map | None = g("ct_table")
         self.local_addrs: libbpf.Map | None = g("local_addrs")
         self.events: libbpf.Map | None = g("events")
+        self.ct_killed: libbpf.Map | None = g("ct_killed")
 
     @classmethod
     def from_object(cls, obj: libbpf.Object) -> "Maps":
@@ -191,6 +196,12 @@ class Maps:
         expires = now + int(ttl * 1e9) if ttl > 0 else 0
         v4, key = self._key(net)
         (self.bl4 if v4 else self.bl6).update(key, struct.pack("<QQ", expires, 0))
+
+    def kill_mark(self, key: bytes, ttl: float, now_ns: int | None = None) -> None:
+        """Отметить соединение (ключ conntrack) разорванным на ttl секунд (этап 12)."""
+        m = self.need("ct_killed")
+        now = boot_now_ns() if now_ns is None else now_ns
+        m.update(key, struct.pack("<Q", now + int(ttl * 1e9)))
 
     def blacklist_del(self, net) -> None:
         net = ipaddress.ip_network(net, strict=False)

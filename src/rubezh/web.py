@@ -21,6 +21,7 @@ from .auth import Auth, AuthError, allowed
 from .lang import RbzError
 from .manager import Manager, OpError
 from .panel import Panel
+from .rulegen import RuleSpec, build_and_insert
 
 STATIC = os.path.join(os.path.dirname(__file__), "web")
 TLS_DIR = "/var/lib/rubezh/tls"
@@ -113,6 +114,19 @@ def _check(app, r):
     return app.mgr.check(str(r.body.get("text", "")), "веб")
 
 
+@route("POST", "/api/rules/build", "admin")
+def _build(app, r):
+    """Конструктор правил: поля → строки .rbz (домены — в адреса), при text — вставка в текст правил.
+    Ничего не применяет: результат попадает в редактор, дальше — «Проверить» и «Применить»."""
+    spec = r.body.get("spec")
+    if not isinstance(spec, dict):
+        raise HttpError(400, "нет полей правила (spec)")
+    text = r.body.get("text")
+    if text is not None and (not isinstance(text, str) or len(text) > 1_000_000):
+        raise HttpError(400, "текст правил — строка до 1 МБ")
+    return build_and_insert(RuleSpec.from_dict(spec), text)
+
+
 @route("POST", "/api/rules/apply", "admin")
 def _apply(app, r):
     b = r.body
@@ -120,6 +134,25 @@ def _apply(app, r):
     if not 0 <= confirm <= 3600:
         raise HttpError(400, "срок подтверждения — от 0 до 3600 с")
     return app.mgr.apply_text(str(b.get("text", "")), "веб", r.user.login, confirm, str(b.get("comment", ""))[:200])
+
+
+@route("POST", "/api/rules/delete", "admin")
+def _delete(app, r):
+    b = r.body
+    try:
+        handle = int(b.get("handle"))
+        version = None if b.get("version") is None else int(b.get("version"))
+        confirm = float(b.get("confirm", 60))
+    except (TypeError, ValueError):
+        raise HttpError(400, "handle и version — числа") from None
+    if not 0 <= confirm <= 3600:
+        raise HttpError(400, "срок подтверждения — от 0 до 3600 с")
+    return app.mgr.delete_rule(str(b.get("chain", "")), handle, r.user.login, version, confirm)
+
+
+@route("POST", "/api/export", "admin")
+def _export(app, r):
+    return app.panel.set_export(bool(r.body.get("enabled")), r.user.login)
 
 
 @route("POST", "/api/rules/confirm", "admin")
@@ -142,7 +175,7 @@ def _conns(app, r):
 def _kill(app, r):
     b = r.body
     return app.panel.kill(str(b.get("proto", "")), str(b.get("src", "")), str(b.get("dst", "")),
-                          bool(b.get("block")), r.user.login)
+                          bool(b.get("block")), r.user.login, str(b.get("block_addr") or "") or None)
 
 
 @route("GET", "/api/apps")

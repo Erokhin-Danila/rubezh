@@ -267,6 +267,89 @@ def test_rules_flow(env):
     assert "dport 22 " in c.req("GET", "/api/rules")[1]["text"]
 
 
+def test_rule_builder_api(env, monkeypatch):
+    """Этап 13: POST /api/rules/build — тот же конструктор, что в приложении (без применения правил)."""
+    from rubezh import rulegen
+    monkeypatch.setattr(rulegen, "resolve", lambda name, ttl=60: ["203.0.113.7"] if name == "example.org" else [])
+    srv, mgr, a, fm, st = env
+    c = Client(srv)
+    c.login("admin", "admin-pass-1")
+    spec = {"hook": "input", "proto": "tcp", "saddr": "example.org", "dport": "ssh", "verdict": "drop"}
+    st_, r = c.req("POST", "/api/rules/build", {"spec": spec, "text": RULES})
+    assert st_ == 200 and r["errors"] == {} and r["lines"] == ["ip saddr 203.0.113.7 tcp dport 22 drop"], r
+    assert r["text"].split("\n")[r["line"] - 1].strip() == r["lines"][0]
+    assert c.req("POST", "/api/rules/check", {"text": r["text"]})[0] == 200
+    st_, r2 = c.req("POST", "/api/rules/build", {"spec": spec, "text": r["text"]})
+    assert "duplicate" in r2["errors"] and r2["duplicate_line"] == r["line"]
+    st_, r3 = c.req("POST", "/api/rules/build", {"spec": dict(spec, saddr="nx.example", verdict="drop")})
+    assert "saddr" in r3["errors"]
+    st_, r4 = c.req("POST", "/api/rules/build", {"spec": dict(spec, verdict='accept"; drop')})
+    assert "verdict" in r4["errors"]
+    assert c.req("POST", "/api/rules/build", {"spec": "x"})[0] == 400
+    assert "203.0.113.7" not in str(c.req("GET", "/api/rules")[1].get("text"))      # ничего не применено
+    o = Client(srv)
+    o.login("oper", "oper-pass-1")
+    assert o.req("POST", "/api/rules/build", {"spec": spec})[0] == 403
+
+
+def test_rule_delete_api(env):
+    """Этап 14: удаление правила по handle — с подтверждением, текст остальных правил не меняется."""
+    srv, mgr, a, fm, st = env
+    c = Client(srv)
+    c.login("admin", "admin-pass-1")
+    text = RULES.replace("    tcp dport 22 accept\n", "    tcp dport 22 accept   # ssh\n    udp dport 53 accept\n")
+    assert c.req("POST", "/api/rules/apply", {"text": text, "confirm": 0})[0] == 200
+    r = c.req("GET", "/api/rules")[1]
+    ver = r["version"]
+    st_, d = c.req("POST", "/api/rules/delete", {"chain": "input", "handle": 1, "version": ver - 1})
+    assert st_ == 400 and "изменились" in d["error"]                    # устаревшая версия — отказ
+    st_, d = c.req("POST", "/api/rules/delete", {"chain": "input", "handle": 1, "version": ver})
+    assert st_ == 200 and d["status"] == "pending" and d["deleted"] == "tcp dport 22 accept", d
+    r = c.req("GET", "/api/rules")[1]
+    assert "dport 22" not in r["text"] and "udp dport 53 accept" in r["text"]
+    assert r["history"][0]["comment"].startswith("удалено правило input #1")
+    # handle оставшегося правила сохранился (2), повторное удаление №1 — ошибка
+    st_, d = c.req("POST", "/api/rules/delete", {"chain": "input", "handle": 1})
+    assert st_ == 400 and "нет правила" in d["error"]
+    assert c.req("POST", "/api/rules/delete", {"chain": "input", "handle": "x"})[0] == 400
+    o = Client(srv)
+    o.login("oper", "oper-pass-1")
+    assert o.req("POST", "/api/rules/delete", {"chain": "input", "handle": 2})[0] == 403
+
+
+def test_export_switch(env, tmp_path):
+    """Этап 14: экспорт в SIEM включается из интерфейса; выключен — в файл ничего не пишется."""
+    from rubezh import export
+    srv, mgr, a, fm, st = env
+    out = tmp_path / "events.json"
+    ex = export.Exporter([export.FileSink(str(out))], enabled=False)
+    srv.app.panel.exporter = ex
+    st.audit_listeners.append(ex.audit)
+    c = Client(srv)
+    c.login("admin", "admin-pass-1")
+    assert c.req("GET", "/api/status")[1]["export"]["enabled"] is False
+    ex.flush()
+    assert not out.exists() or out.read_text() == ""                   # вход в веб не ушёл в SIEM
+    st_, r = c.req("POST", "/api/export", {"enabled": True})
+    assert st_ == 200 and r["enabled"] is True and st.get_setting("export.enabled") == "1"
+    st_, r = c.req("POST", "/api/export", {"enabled": False})
+    assert r["enabled"] is False and st.get_setting("export.enabled") == "0"
+    ex.flush()
+    lines = [json.loads(x) for x in out.read_text(encoding="utf-8").splitlines()]
+    assert [x["details"] for x in lines if x["type"] == "audit"][-2:] == \
+        ["включён: " + "; ".join(ex.status()["sinks"]), "выключен"]
+    n = len(lines)
+    st.audit("admin", "проверка", "после выключения")
+    ex.flush()
+    assert len(out.read_text(encoding="utf-8").splitlines()) == n
+    o = Client(srv)
+    o.login("oper", "oper-pass-1")
+    assert o.req("POST", "/api/export", {"enabled": True})[0] == 403
+    srv.app.panel.exporter = None
+    assert c.req("POST", "/api/export", {"enabled": True})[0] == 400       # приёмники не настроены
+    ex.close()
+
+
 def test_prompts_blacklist_users(env):
     srv, mgr, a, fm, st = env
     now = time.time()

@@ -6,33 +6,6 @@
 
 #define RZ_NS 1000000000ULL
 
-/* 1 — источник в чёрном списке (и срок не истёк). */
-static __always_inline int rz_blacklisted(const struct rz_pkt *p)
-{
-	struct rz_bl_val *v;
-
-	if (p->family == 4) {
-		struct rz_lpm4 k = { .prefixlen = 32 };
-
-		__builtin_memcpy(k.addr, p->saddr, 4);
-		v = bpf_map_lookup_elem(&blacklist_v4, &k);
-	} else {
-		struct rz_lpm6 k = { .prefixlen = 128 };
-
-		__builtin_memcpy(k.addr, p->saddr, 16);
-		v = bpf_map_lookup_elem(&blacklist_v6, &k);
-	}
-	if (!v)
-		return 0;
-	if (v->expires && v->expires < bpf_ktime_get_boot_ns())
-		return 0;
-	/* Значение в LPM_TRIE лежит сразу за ключом и может быть не выровнено: атомарная
-	 * операция через границу строки кэша = «split lock», ядро на Intel падает (Oops).
-	 * Поэтому — обычное увеличение (при гонке возможна потеря единицы в статистике). */
-	v->hits++;
-	return 1;
-}
-
 /* Корзина токенов: 1 — SYN можно пропустить. */
 static __always_inline int rz_syn_allowed(const struct rz_pkt *p, const struct rz_config *cfg)
 {
@@ -95,7 +68,7 @@ int xdp_ingress(struct xdp_md *ctx)
 		return XDP_PASS;
 	}
 
-	if (rz_blacklisted(&p)) {
+	if (rz_bl_hit(p.family, p.saddr)) {
 		rz_count(RZ_CNT_XDP_DROP_BL, p.len);
 		return XDP_DROP;
 	}
