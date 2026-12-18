@@ -61,7 +61,7 @@ COUNTER_NAMES = [
 MAP_NAMES = ["counters", "rz_config", "blacklist_v4", "blacklist_v6", "syn_limit",
              "ct_table", "local_addrs", "rz_prog", "chain_index", "set_addr", "set_port",
              "limits", "events", "ask_dec", "ask_seen", "ct_killed", "app_seen",
-             "dom_dec", "dom_seen", "dom_pend"]
+             "dom_dec", "dom_seen", "dom_pend", "dom_known"]
 
 # Счётчики вердиктов: 24 + (хук − 1) · 3 + (вердикт − 1)
 CNT_VERDICT = 24

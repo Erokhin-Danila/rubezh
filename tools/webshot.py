@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 W, H = 1500, 1000
@@ -49,7 +50,10 @@ def main(out, urls):
         try:
             call(base, "POST", f"/session/{sid}/window/rect", {"width": W, "height": H})
             for url in urls:
-                call(base, "POST", f"/session/{sid}/url", {"url": url})
+                try:
+                    call(base, "POST", f"/session/{sid}/url", {"url": url})
+                except urllib.error.HTTPError as e:   # страница ошибки (соединение сброшено) — тоже снимаем
+                    print(url, "— ошибка перехода:", json.loads(e.read() or b"{}").get("value", {}).get("message", e))
                 time.sleep(2.5)                         # демо-данные приходят через setTimeout, затем перерисовка
                 name = "web-" + (url.rsplit("#", 1)[-1] or "overview") + ".png"
                 png = base64.b64decode(call(base, "GET", f"/session/{sid}/screenshot"))

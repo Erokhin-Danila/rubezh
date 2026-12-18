@@ -32,6 +32,7 @@ enum { RZ_DSRC_DNS = 1, RZ_DSRC_TLS = 2, RZ_DSRC_HTTP = 3 };
 #define RZ_DF_LEARN 4   /* режим обучения: пропущено, решение было бы «спросить» */
 #define RZ_DF_DNS   8
 #define RZ_DF_NEW   16  /* категория не определена — служба классифицирует имя */
+#define RZ_DF_HELD  32  /* соединение придержано до классификации (разрывать его не нужно) */
 
 enum { RZ_DOM_NONE = 0, RZ_DOM_OK = 1, RZ_DOM_WAIT = 2, RZ_DOM_BLOCK = 3 };
 
@@ -48,6 +49,9 @@ enum { RZ_DOM_NONE = 0, RZ_DOM_OK = 1, RZ_DOM_WAIT = 2, RZ_DOM_BLOCK = 3 };
 #define RZ_FNV_OFF   0xcbf29ce484222325ULL
 #define RZ_FNV_PRIME 0x100000001b3ULL
 
+#define RZ_DOM_KNOWN   (1ULL << 63)   /* dom_known: имя классифицировано службой */
+#define RZ_DOM_HOLD_NS 2000000000ULL  /* сколько ждать классификации, затем пропустить (служба не отвечает) */
+
 /* ---------- карты ---------- */
 struct rz_dom_dec {
 	__u8  cat;      /* RZ_DCAT_* */
@@ -63,6 +67,16 @@ struct {
 	__type(key, __u64);
 	__type(value, struct rz_dom_dec);
 } dom_dec SEC(".maps");
+
+/* Имена, уже проверенные службой (и ждущие проверки). Значение — время первой встречи (нс)
+ * или RZ_DOM_KNOWN | время. Незнакомое имя придерживается, пока служба его не классифицирует:
+ * иначе первое соединение к подозрительному сайту успевает пройти (и, например, получить перенаправление). */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, __u64);
+	__type(value, __u64);
+} dom_known SEC(".maps");
 
 struct rz_dom_key {
 	__u64 hash;     /* полное имя */
@@ -655,6 +669,28 @@ static __noinline int rz_dom_ask(struct rz_dom_scratch *s, __u32 mode)
 	return s->emit ? RZ_V_ASK : RZ_V_DROP;   /* RZ_V_ASK — ждать и спросить, RZ_V_DROP — ждать */
 }
 
+/* Незнакомое имя: 0 — пропустить (проверено или служба не ответила за RZ_DOM_HOLD_NS),
+ * 1 — придержать, 2 — придержать и сообщить службе (первая встреча). */
+static __noinline int rz_dom_hold(struct rz_dom_scratch *s)
+{
+	__u64 now = bpf_ktime_get_boot_ns(), v, *k;
+
+	if (!s)
+		return 0;
+	k = bpf_map_lookup_elem(&dom_known, &s->dh[0]);
+	if (k && (*k & RZ_DOM_KNOWN))
+		return 0;
+	if (!k) {
+		bpf_map_update_elem(&dom_known, &s->dh[0], &now, BPF_ANY);
+		return 2;
+	}
+	if (now - *k < RZ_DOM_HOLD_NS)
+		return 1;
+	v = now | RZ_DOM_KNOWN;           /* служба молчит — не держать сеть */
+	bpf_map_update_elem(&dom_known, &s->dh[0], &v, BPF_ANY);
+	return 0;
+}
+
 /* Шаг фильтра сайтов для пакета хука output / forward (после conntrack).
  * RZ_DOM_NONE — имени нет; RZ_DOM_OK — имя есть, правила исполняются с полями domain;
  * RZ_DOM_WAIT — молча отбросить (ждём решения оператора, TCP повторит пакет);
@@ -714,6 +750,21 @@ static __noinline int rz_dom_step(struct __sk_buff *skb, const struct rz_pkt *p,
 			rz_dom_event(s, p, info | RZ_V_ACCEPT << 8 | RZ_EV_DOMAIN << 16);
 		}
 		return RZ_DOM_OK;
+	}
+	/* незнакомое имя (не обучение): придержать, пока служба не определит категорию */
+	if (s->cat == RZ_DCAT_NONE && !(mode & RZ_CFG_LEARNING)) {
+		int h = rz_dom_hold(s);
+
+		if (h) {
+			if (p->l4proto == RZ_IPPROTO_TCP)
+				rz_dom_mark(&cs->k, RZ_CTF_DOMWAIT);
+			rz_count(RZ_CNT_DOM_WAIT, p->len);
+			if (h == 2) {
+				s->flags |= RZ_DF_NEW | RZ_DF_HELD;
+				rz_dom_event(s, p, info | RZ_V_ACCEPT << 8 | RZ_EV_DOMAIN << 16);
+			}
+			return RZ_DOM_WAIT;
+		}
 	}
 	v = s->action;
 	if (v == RZ_V_ASK)

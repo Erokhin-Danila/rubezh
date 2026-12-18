@@ -586,7 +586,7 @@ class DemoClient:
                     "lists": {"total": sum(s["count"] for s in self.site_src if s["enabled"]),
                               "updating": bool(self.site_updating), "updated": max(upd) if upd else None,
                               "sources": srcs},
-                    "psl": True, "refs": 1840, "doh_hosts": 37,
+                    "psl": True, "refs": 10000, "ref_list": {"source": "Tranco", "list_id": "N4J7W", "date": "2026-12-17", "count": 10000, "url": "https://tranco-list.eu/list/N4J7W/10000"}, "doh_hosts": 37,
                     "protect": [dict(p) for p in self.site_prot], "exceptions": [dict(e) for e in self.site_ex],
                     "domains": out, "counters": {"seen": 2814, "blocked": 41, "waiting": 1, "quic": 17},
                     "blocked24h": 36}

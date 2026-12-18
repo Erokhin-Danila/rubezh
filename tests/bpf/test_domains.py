@@ -2,6 +2,7 @@
 import os
 import struct
 import sys
+import time
 
 import pytest
 from scapy.layers.inet import IP, TCP, UDP
@@ -12,7 +13,7 @@ from pkt import E  # noqa: E402
 from test_vm import Env  # noqa: E402
 
 from rubezh import events, libbpf  # noqa: E402
-from rubezh.domains import DOM_DEC, DOM_KEY, DOM_STAT, dhash  # noqa: E402
+from rubezh.domains import DF_HELD, DOM_DEC, DOM_KEY, DOM_STAT, KNOWN, dhash  # noqa: E402
 from rubezh.maps import (CFG_DOMAINS, CFG_DROP_BAD, CFG_LEARNING, CFG_NOQUIC, CFG_STRICT, CNT_DOM_BLOCK,  # noqa: E402
                          CNT_DOM_SEEN, CNT_QUIC_BLOCK, Config)
 from rubezh.prompts import ASK_DEC, ASK_KEY  # noqa: E402
@@ -61,8 +62,16 @@ class D(Env):
     def put(self, name, cat, action, src=0):
         self.dec.update(struct.pack("<Q", dhash(name)), DOM_DEC.pack(cat, action, 0, src))
 
-    def tls(self, sni, dport=443, **kw):
-        """Новое соединение: SYN, затем ClientHello. Возврат: результат для ClientHello."""
+    def known(self, name, ns=None):
+        """Имя проверено службой (dom_known): ядро не придерживает соединение."""
+        v = ns if ns is not None else KNOWN | time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        self.m.need("dom_known").update(struct.pack("<Q", dhash(name.lower())), struct.pack("<Q", v))
+
+    def tls(self, sni, dport=443, hold=False, **kw):
+        """Новое соединение: SYN, затем ClientHello. Возврат: результат для ClientHello.
+        hold=False — имя заранее «проверено службой» (иначе незнакомое имя придерживается)."""
+        if sni and not hold:
+            self.known(sni)
         self.sport += 1
         sp = self.sport
         assert self.run(IP(src=ME, dst=WEB) / TCP(sport=sp, dport=dport, flags="S", seq=999), egress=True) == OK
@@ -244,3 +253,31 @@ def test_domain_rules(d):
                        "t.rbz").ruleset
     d.apply(rs2)
     assert not d.m.get_config().flags & CFG_DOMRULES
+
+
+def test_unknown_name_held_until_classified(d):
+    """Незнакомое имя придерживается, пока служба не определит категорию (иначе первое
+    соединение к подозрительному сайту успевает пройти)."""
+    assert d.tls("www.new-site.test", hold=True) == SHOT, "первая встреча — ждём классификации"
+    ev = d.poll()
+    assert len(ev) == 1 and ev[0].domain == "www.new-site.test" and ev[0].dflags & 16 and ev[0].dflags & DF_HELD
+    assert d.again(client_hello("www.new-site.test")) == SHOT, "повтор до ответа службы — снова ждём"
+    assert d.poll() == [], "событие — одно"
+    for _ in range(12):                                # и после лимита разбираемых пакетов
+        assert d.again(client_hello("www.new-site.test")) == SHOT
+    d.known("www.new-site.test")
+    assert d.again(client_hello("www.new-site.test")) == OK, "служба проверила — пропускаем"
+    # подозрительное: служба записала категорию — повтор идёт по режиму работы
+    assert d.tls("www.gogle.com", hold=True) == SHOT
+    d.put("gogle.com", 2, 7)
+    d.known("www.gogle.com")
+    d.flags(CFG_DROP_BAD | CFG_DOMAINS | CFG_STRICT)
+    assert d.again(client_hello("www.gogle.com")) == REDIRECT, "строгий — сброс"
+    # служба не ответила за 2 с — пропускаем, чтобы не держать сеть
+    d.flags(CFG_DROP_BAD | CFG_DOMAINS)
+    assert d.tls("slow.test", hold=True) == SHOT
+    d.known("slow.test", time.clock_gettime_ns(time.CLOCK_BOOTTIME) - 3_000_000_000)
+    assert d.again(client_hello("slow.test")) == OK
+    # обучение — не придерживается
+    d.flags(CFG_DROP_BAD | CFG_DOMAINS | CFG_LEARNING)
+    assert d.tls("learn-new.test", hold=True) == OK

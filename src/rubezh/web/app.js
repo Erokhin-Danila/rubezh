@@ -1502,6 +1502,7 @@ SEC.sites = {
         <button type="submit" class="btn btn-primary" id="si-ex-btn">Добавить</button></form>
       <div class="card" style="padding:0"><div id="si-body" class="tbl-wrap"></div></div>
       <section id="si-prot" class="card card-col" aria-labelledby="si-prot-h" hidden>
+        <p id="si-ref" class="muted sm"></p>
         <h2 id="si-prot-h" class="h2">Защищаемые имена</h2>
         <p class="muted sm">Домены вашей организации. Они сами считаются обычными, а похожие на них имена (опечатки, подмена букв, другая зона) — подозрительными.</p>
         <div id="si-prot-list" class="tbl-wrap"></div>
@@ -1615,6 +1616,8 @@ function siRenderLists() {
         <td>${esc(SI_FMT[s.fmt] || s.fmt)}</td><td class="num">${fmtNum(s.count)}</td><td class="muted nowrap">${s.updated ? esc(fmtDT(s.updated)) : '—'}</td><td>${state}</td><td class="sm">${esc(s.license || '—')}</td>
         <td><button type="button" class="btn btn-sm btn-drop-soft" data-act="si-srcdel" data-id="${esc(s.id)}" data-name="${esc(s.name)}"${s.builtin ? ' disabled title="Встроенные списки удалить нельзя — только выключить"' : dis('mode')}>Удалить</button></td></tr>`;
     }).join('') || '<tr><td colspan="8" class="empty">Источников нет.</td></tr>'}</tbody></table>`);
+  const R = SI.data.ref_list || {}, rn = R.count != null ? R.count : SI.data.refs;
+  setHtml($('#si-ref'), `Эталон известных сайтов: рейтинг ${R.url ? `<a href="${esc(R.url)}" target="_blank" rel="noopener">Tranco</a>` : 'Tranco'}${R.list_id ? ', список ' + esc(R.list_id) : ''}${R.date ? ' от ' + esc(R.date.split('-').reverse().join('.')) : ''} — ${fmtNum(rn || 0)} самых популярных доменов. Используется только для поиска похожих имён: сам по себе сайт не разрешает и не запрещает.`);
   const pr = asList(SI.data.protect);
   setHtml($('#si-prot-list'), `<table class="tbl t-min-820"><thead><tr><th scope="col">Имя</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col"><span class="vh">Удалить</span></th></tr></thead>
     <tbody>${pr.map(p => `<tr><td class="m wrap-any">${esc(p.name)}</td><td class="m">${esc(p.who || '')}</td><td class="muted nowrap">${esc(fmtDT(p.created))}</td>
@@ -2146,7 +2149,7 @@ function demoSites(t) {
   return {
     enabled: DEMO_SITES.on, mode: demoMode(), noquic: DEMO_SITES.noquic, nodoh: DEMO_SITES.nodoh,
     lists: { total: DEMO_SITES.src.filter(s => s.enabled).reduce((a, s) => a + s.count, 0), updating: !!DEMO_SITES.upd, updated: upd.length ? Math.max(...upd) : null, sources: DEMO_SITES.src.map(s => Object.assign({}, s)) },
-    psl: true, refs: 1840, doh_hosts: 37, protect: DEMO_SITES.prot.slice(), exceptions: DEMO_SITES.ex.slice(),
+    psl: true, refs: 10000, ref_list: { source: 'Tranco', list_id: 'N4J7W', date: '2026-12-17', count: 10000, url: 'https://tranco-list.eu/list/N4J7W/10000' }, doh_hosts: 37, protect: DEMO_SITES.prot.slice(), exceptions: DEMO_SITES.ex.slice(),
     domains: DEMO_SITE_LIST.map(([name, reg, cat, reason, via, first, last, n, denied, ech, clients]) => {
       const ex = demoSiteException(name), dd = DEMO_SITES.dec[reg], shown = ex ? 'exception' : cat;
       return { name, registrable: reg, cat: shown, cat_text: DEMO_SITE_CAT[shown], reason, via, first: t - first, last: t - last, n, denied, ech,

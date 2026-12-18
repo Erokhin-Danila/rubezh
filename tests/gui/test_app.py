@@ -762,6 +762,7 @@ def test_sites_exceptions_lists_and_protect(app, monkeypatch, tmp_path):
     wait_until(lambda: len(sp.src.keys) == 4)
     assert sp.src.item(0, 0).text() == "☑" and sp.src.item(3, 0).text() == "☐"
     assert sp.src.item(1, 3).text() == "94\xa0312" and sp.src.item(0, 5).text() == "● загружен"
+    assert "Tranco, список N4J7W от 17.12.2026" in sp.ref_lbl.text() and "10\xa0000" in sp.ref_lbl.text()
     assert sp.src.item(0, 2).text() == "адреса (URL)"
     sp.src.selectRow(0)
     assert not sp.b_srcdel.isEnabled()                                  # встроенный список — только выключить

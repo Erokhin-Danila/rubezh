@@ -86,6 +86,15 @@ def clients_cell(d: dict) -> Cell:
     return Cell(text or "—", tip=tip)
 
 
+
+def ref_text(r: dict, refs=None) -> str:
+    """Подпись об эталоне известных сайтов (вкладка «Списки»)."""
+    n = r.get("count", refs) or 0
+    lid = f", список {r['list_id']}" if r.get("list_id") else ""
+    date = " от " + ".".join(reversed(str(r["date"]).split("-"))) if r.get("date") else ""
+    return (f"Эталон известных сайтов: рейтинг Tranco{lid}{date} — {fmt.fmt_num(n)} самых популярных доменов. "
+            "Используется только для поиска похожих имён: сам по себе сайт не разрешает и не запрещает.")
+
 class SourceDialog(QDialog):
     """Новый источник списка опасных сайтов: название, адрес и формат."""
 
@@ -257,6 +266,8 @@ class SitesPage(Page):
         self.b_import = button("Загрузить свой список…", on_click=self.src_import,
                                tip="Текстовый файл до 20 МБ: одна строка — одно имя сайта")
         v.addLayout(hbox(label("Выберите строку:", "small"), self.b_srcdel, None, self.b_srcadd, self.b_import))
+        self.ref_lbl = label("", "small", wrap=True)
+        v.addWidget(self.ref_lbl)
         v.addSpacing(6)
         v.addWidget(label("Защищаемые имена", "h2"))
         v.addWidget(label("Домены вашей организации. Они сами считаются обычными, а похожие на них имена (опечатки, "
@@ -417,6 +428,9 @@ class SitesPage(Page):
                         FMT_RU.get(s.get("fmt"), s.get("fmt")), Cell(fmt.fmt_num(s.get("count")), right=True),
                         fmt.fmt_dt(s.get("updated")) if s.get("updated") else "—", state, s.get("license") or "—"])
         self.src.set_rows(out, [s["id"] for s in self.sources()])
+        r = d.get("ref_list") or {}
+        self.ref_lbl.setText(ref_text(r, d.get("refs")))
+        self.ref_lbl.setToolTip(str(r.get("url") or ""))
         pr = d.get("protect") or []
         self.prot.set_rows([[Cell(p["name"], mono=True), p.get("who") or "", fmt.fmt_dt(p.get("created"))] for p in pr],
                            [p["id"] for p in pr])

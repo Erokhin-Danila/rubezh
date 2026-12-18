@@ -1,0 +1,34 @@
+эталон 10000, проверка ЛС 10000, известных подделок 30, фишинговых доменов 20000
+границы Ч1 / Ч5 / Ч4                ЛС   опеч.    фиш.  мкс/имя
+все 10 000                       9.90%  28/30    6.05%      133   не распознаны: vk-login.ru, ozon-sale.ru
+1000 / 10000 / 1000 (выбрано)    1.91%  28/30    2.64%       22   не распознаны: vk-login.ru, ozon-sale.ru
+2000 / 10000 / 3000              3.20%  28/30    4.06%       47   не распознаны: vk-login.ru, ozon-sale.ru
+3000 / 10000 / 5000              5.20%  28/30    4.68%       73   не распознаны: vk-login.ru, ozon-sale.ru
+500 / 10000 / 500                1.20%  22/30    2.31%       15   не распознаны: sberbank-online.xyz, sbrebank.ru, vk-login.ru, gosuslugi-ru.com, wildberies.ru, ozon-sale.ru, avito-dostavka.ru, gmial.com
+
+выбранные границы — примеры срабатываний на настоящих сайтах (191):
+  samsung-gamelauncher.com           содержит название samsung.com
+  mail-archive.com                   содержит название archive.ph
+  bytelb.com                         похож на byteglb.com (пропущена буква)
+  telegraf.rs                        похож на telegram.org (заменена буква)
+  gtimg.cn                           похож на ytimg.com (заменена буква)
+  archive-digger.com                 содержит название archive.ph
+  shop.dev                           то же название, что у shop.app, но в другой зоне (.dev вместо .app)
+  mediav.com                         похож на media.net (лишняя буква)
+  slatic.net                         похож на static.microsoft (заменена буква)
+  salesforce-dns.com                 содержит название salesforce.com
+  tawitter.com                       похож на twitter.com (лишняя буква)
+  beget.pro                          то же название, что у beget.ru, но в другой зоне (.pro вместо .ru)
+  becdn.net                          похож на b-cdn.net (заменена буква)
+  cloud.run                          похож на icloud.com (пропущена буква)
+  amazon.work                        то же название, что у amazon.com, но в другой зоне (.work вместо .com)
+  cdnhwc7.com                        похож на cdnhwc1.com (заменена буква)
+  teams-msedge.net                   содержит название msedge.net
+  academic.ru                        похож на academia.edu (заменена буква)
+  soundcloud.cloud                   то же название, что у soundcloud.com, но в другой зоне (.cloud вместо .com)
+  browser-intake-us3-datadoghq.com   содержит название datadoghq.com
+  ebxcdn.com                         похож на rbxcdn.com (заменена буква)
+  mail.microsoft                     похож на gmail.com (пропущена буква)
+  canva.link                         то же название, что у canva.com, но в другой зоне (.link вместо .com)
+  google.cat                         то же название, что у google.com, но в другой зоне (.cat вместо .com)
+  taboola-display.com                содержит название taboola.com

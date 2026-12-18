@@ -52,7 +52,8 @@ ACTION_RU = {"allow": "разрешить", "deny": "запретить", "ask":
 ACTION_V = {"allow": V_ACCEPT, "deny": V_DROP, "ask": V_ASK}
 SRC_KIND = {1: "dns", 2: "tls", 3: "http"}
 HOOK = {1: "input", 2: "forward", 3: "output"}
-DF_ECH, DF_TRUNC, DF_LEARN, DF_DNS, DF_NEW = 1, 2, 4, 8, 16
+DF_ECH, DF_TRUNC, DF_LEARN, DF_DNS, DF_NEW, DF_HELD = 1, 2, 4, 8, 16, 32
+KNOWN = 1 << 63           # dom_known: имя проверено службой (ядро больше не придерживает соединение)
 
 FNV_OFF = 0xcbf29ce484222325
 FNV_PRIME = 0x100000001b3
@@ -215,6 +216,8 @@ _CONF = {
     "0": "o", "1": "l", "3": "e", "5": "s", "!": "i", "|": "l",
 }
 _MULTI = (("rn", "m"), ("vv", "w"), ("cl", "d"))
+# классические общие зоны: домены в них компании обычно регистрируют сами (не признак Ч5)
+_CLASSIC_TLD = {"com", "net", "org", "edu", "gov", "mil", "int"}
 # короткие общие слова — не «бренды» (иначе postoffice.example подозревался бы из-за office.com)
 _GENERIC = {"office", "store", "cloud", "online", "music", "video", "games", "media", "global", "world",
             "radio", "money", "photo", "files", "drive", "maps", "health", "smart", "digital", "travel",
@@ -269,14 +272,31 @@ def edit_kind(a: str, b: str) -> str | None:
     return None
 
 
+REFS_RULES = 2   # версия правил признаков похожих имён (0.17.2: название отдельным словом, опечатка в зоне)
+
+
 class Refs:
     """Эталонные имена: популярные сайты (Tranco) и защищаемые имена организации."""
 
     MIN_LABEL = 5
-    BRANDS = 10000
+    # Сколько первых мест рейтинга участвует в признаке (защищаемые имена — всегда). Подмена символов (Ч2)
+    # и смешение алфавитов (Ч3) — по всему эталону. Опечатки и «содержит название» — для самых известных:
+    # их и подделывают, а в середине рейтинга совпадения на одну букву обычно случайны (hotpic2.cc / hotpic.cc).
+    # Значения подобраны замером (tests/bench/domains_fp.py, specs/18-domains.md п. 8.2).
+    TYPO_TOP = 1000      # Ч1
+    ZONE_TOP = 10000     # Ч5 (только опечатка в зоне: youtube.co, но не google.ge)
+    BRANDS = 1000        # Ч4 (название отдельным словом: sberbank-online, но не windowscentral)
 
-    def __init__(self, psl: PSL, top: list[str], protected: list[str] = ()):
+    def __init__(self, psl: PSL, top: list[str], protected: list[str] = (), typo_top: int | None = None,
+                 zone_top: int | None = None, brands: int | None = None):
         self.psl = psl
+        if typo_top is not None:
+            self.TYPO_TOP = typo_top
+        if zone_top is not None:
+            self.ZONE_TOP = zone_top
+        if brands is not None:
+            self.BRANDS = brands
+        self.rank: dict[str, int] = {}      # метка → место в эталоне (защищаемые — -1)
         self.reg: set[str] = set()          # регистрируемые эталонные имена
         self.label: dict[str, str] = {}     # метка → эталонное имя (первое по рейтингу)
         self.dels: dict[str, set[str]] = {}  # вариант без одной буквы → метки
@@ -285,9 +305,13 @@ class Refs:
         self.protected = [p for p in protected]
         for i, n in enumerate(list(protected) + list(top)):
             prot = i < len(protected)
-            self._add(n, brand=prot or i - len(protected) < self.BRANDS, prot=prot)
+            self._add(n, brand=prot or i - len(protected) < self.BRANDS, prot=prot,
+                      rank=-1 if prot else i - len(protected))
 
-    def _add(self, name: str, brand: bool, prot: bool) -> None:
+    def _top(self, lab: str, limit: int) -> bool:
+        return self.rank.get(lab, limit) < limit
+
+    def _add(self, name: str, brand: bool, prot: bool, rank: int = 0) -> None:
         n = norm(name)
         if not n:
             return
@@ -297,6 +321,7 @@ class Refs:
         if not lab or lab in self.label:
             return
         self.label[lab] = reg
+        self.rank[lab] = rank
         if len(lab) >= self.MIN_LABEL or (prot and len(lab) >= 4):
             for d in _deletions(lab):
                 self.dels.setdefault(d, set()).add(lab)
@@ -324,16 +349,17 @@ class Refs:
         sk = skeleton(u)
         if sk != u or u != lab:
             ref_lab = self.skel.get(sk) or (sk if sk in self.label else None)
-            if ref_lab and ref_lab != lab:
+            if ref_lab and ref_lab != lab and len(ref_lab) >= self.MIN_LABEL - 1:
                 return f"подмена символов: похож на {self.label[ref_lab]}", self.label[ref_lab]
         # Ч1: опечатка — одна буква пропущена, лишняя, заменена или переставлена
         if len(lab) >= self.MIN_LABEL - 1:
             cands = set(self.dels.get(lab, ()))                 # lab = эталон без буквы
             for d in _deletions(lab):
-                if d in self.label:                             # лишняя буква
+                if d in self.label and len(d) >= self.MIN_LABEL:  # лишняя буква (к короткому эталону — нет)
                     cands.add(d)
                 cands |= self.dels.get(d, set())                # замена, перестановка
             best = None
+            cands = {c for c in cands if self._top(c, self.TYPO_TOP)}
             for c in sorted(cands, key=lambda x: (self.label[x].rsplit(".", 1)[-1] != suf, x)):
                 kind = edit_kind(lab, c)
                 if kind:
@@ -341,13 +367,27 @@ class Refs:
                     break
             if best:
                 return best
-        # Ч5: то же название в другой зоне
-        if lab in self.label and len(lab) >= self.MIN_LABEL - (1 if self.label[lab] in self.protected else 0):
-            return f"то же название, что у {self.label[lab]}, но в другой зоне", self.label[lab]
-        # Ч4: чужое название внутри имени (sberbank-online.xyz, google.com.login-portal.net)
+        # Ч5: то же название в другой зоне. Для защищаемых имён — в любой. Для известных сайтов — опечатка в зоне
+        # (youtube.co вместо .com); для брендов (первая тысяча) — ещё и новая общая зона (sberbank.xyz).
+        # Национальные зоны (google.ge, pinterest.de) и классические .com/.net/.org (awsdns-16.net) — обычно
+        # собственные домены компании, не признак
+        if lab in self.label:
+            ref = self.label[lab]
+            ref_suf = self.psl.split(ref)[1]
+            if ref in self.protected and len(lab) >= self.MIN_LABEL - 1:
+                return f"то же название, что у {ref}, но в другой зоне", ref
+            if self._top(lab, self.ZONE_TOP) and len(lab) >= self.MIN_LABEL - 1:
+                cc = len(suf.rsplit(".", 1)[-1]) == 2
+                if edit_kind(suf, ref_suf) and not (cc and len(ref_suf) == 2):
+                    return f"то же название, что у {ref}, но опечатка в зоне (.{suf} вместо .{ref_suf})", ref
+                if not cc and suf.rsplit(".", 1)[-1] not in _CLASSIC_TLD and self._top(lab, self.BRANDS):
+                    return f"то же название, что у {ref}, но в другой зоне (.{suf} вместо .{ref_suf})", ref
+        # Ч4: чужое название отдельным словом (sberbank-online.xyz, google.com.login-portal.net);
+        # внутри другого слова (windowscentral.com, 9to5google.com) — не признак
         head = name[:-len(suf) - 1] if suf else name
+        words = set(re.split(r"[.\-_]+", head))
         for tok, ref in self.tokens:
-            if tok in head and tok != lab:
+            if tok in words and tok != lab:
                 return f"содержит название {ref}", ref
         return None
 
@@ -401,6 +441,7 @@ class DomainFilter:
         self.base = base
         self.psl = psl or PSL()
         self._top = top
+        self._top_meta: dict = {}
         self.fetch = fetch or self._fetch
         self.app_of = app_of                # (адрес, порт) → путь программы (учёт этапа 17)
         self.lock = threading.RLock()
@@ -477,10 +518,24 @@ class DomainFilter:
         if self._top is None:
             try:
                 with open(TOP_PATH, encoding="utf-8") as f:
-                    self._top = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
+                    lines = [ln.strip() for ln in f if ln.strip()]
             except OSError:
-                self._top = []
+                lines = []
+            self._top = [ln for ln in lines if not ln.startswith("#")]
+            meta = {}
+            for ln in lines:
+                if ln.startswith("#") and ":" in ln:
+                    k, _, v = ln[1:].partition(":")
+                    meta[k.strip()] = v.strip()
+            self._top_meta = {"source": "Tranco", "list_id": meta.get("list_id", ""), "date": meta.get("date", ""),
+                              "count": len(self._top),
+                              "url": f"https://tranco-list.eu/list/{meta['list_id']}/10000" if meta.get("list_id") else ""}
         return self._top
+
+    def ref_info(self) -> dict:
+        """Откуда эталон известных сайтов: источник, номер списка, дата, число имён."""
+        top = self.top()
+        return {"source": "Tranco", "list_id": "", "date": "", "url": "", **self._top_meta, "count": len(top)}
 
     def protected(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM dom_protect ORDER BY name")]
@@ -912,17 +967,27 @@ class DomainFilter:
             return False
         cat, reason, _ref = self.classify(name)
         self._note(name, cat, reason, ev.dsrc)
-        if cat != CAT_SUSP:
-            return False
-        h = dhash(self.psl.registrable(name))
-        v = DOM_DEC.pack(CAT_SUSP, V_ASK, 0, 0)
         try:
             with self.open_maps() as m:
-                m.need("dom_dec").update(h.to_bytes(8, "little"), v)
-                self.k_small[h] = v
+                if cat == CAT_SUSP:
+                    h = dhash(self.psl.registrable(name))
+                    v = DOM_DEC.pack(CAT_SUSP, V_ASK, 0, 0)
+                    m.need("dom_dec").update(h.to_bytes(8, "little"), v)
+                    self.k_small[h] = v
+                # имя проверено: ядро отпускает придержанное соединение (повтор ClientHello пройдёт
+                # по категории — подозрительное решит режим работы, обычное пропустит)
+                try:
+                    m.need("dom_known").update((ev.dhash or dhash(name)).to_bytes(8, "little"),
+                                               (KNOWN | time.clock_gettime_ns(time.CLOCK_BOOTTIME)).to_bytes(8, "little"))
+                except RuntimeError:
+                    pass                    # старое ядро без dom_known
+                if cat != CAT_SUSP:
+                    return False
                 mode = mode_of(m.get_config().flags)
-                # уже открытое соединение — разорвать: следующая попытка пойдёт по режиму работы
-                if ev.dsrc != "dns" and mode != "learning" and ev.proto in ("tcp", "udp"):
+                # соединение уже прошло (обучение или старое ядро) — разорвать:
+                # следующая попытка пойдёт по режиму работы
+                if not (ev.dflags & DF_HELD) and ev.dsrc != "dns" and mode != "learning" and \
+                        ev.proto in ("tcp", "udp"):
                     m.kill_mark(ct_key(ev.family, 6 if ev.proto == "tcp" else 17, ev.src, ev.sport,
                                        ev.dst, ev.dport), 10)
         except (OSError, RuntimeError):
@@ -1086,7 +1151,7 @@ class DomainFilter:
         return {"enabled": self.enabled(), "mode": mode, **self.options(),
                 "lists": {"total": len(self.listed), "updating": self.updating, "sources": srcs,
                           "updated": max([s["updated"] or 0 for s in srcs] or [0]) or None},
-                "psl": self.psl.loaded, "refs": len(self.top()),
+                "psl": self.psl.loaded, "refs": len(self.top()), "ref_list": self.ref_info(),
                 "protect": self.protected(), "exceptions": self.exceptions(), "domains": out,
                 "counters": cnt, "blocked24h": blocked24, "doh_hosts": len(DOH_HOSTS)}
 
@@ -1106,6 +1171,11 @@ class DomainFilter:
     def restore(self) -> dict:
         """Старт службы: кэш списков → память, карта dom_dec — сверка, флаги — из настроек."""
         self.load()
+        # сменился эталон или правила похожих имён (обновление пакета) — пересчитать категории учтённых имён
+        ver = f"{self.ref_info().get('list_id', '')}/{Refs.TYPO_TOP}/{Refs.ZONE_TOP}/{Refs.BRANDS}/{REFS_RULES}"
+        if self.setting("refs", "") != ver:
+            self._changed()
+            self.store.set_setting("domains.refs", ver)
         r = self.sync(full=True)
         try:
             self.apply_flags()

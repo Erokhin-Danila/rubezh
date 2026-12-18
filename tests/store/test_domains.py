@@ -138,8 +138,9 @@ def test_protected_names(env):
     assert c["verdict"] == "allow" and "защищаемое" in c["reason"]
 
 
-def ev(kind, name, flags=16, src="10.20.0.1", dst="93.184.216.34", dsrc="tls", verdict="accept", hit=0, cat=0):
-    return events.Event(datetime.now(), 0, 1, 60, "output", verdict, 4, "tcp", 41000, 443, "new", src, dst, kind,
+def ev(kind, name, flags=16, src="10.20.0.1", dst="93.184.216.34", dsrc="tls", verdict="accept", hit=0, cat=0,
+       sport=41000):
+    return events.Event(datetime.now(), 0, 1, 60, "output", verdict, 4, "tcp", sport, 443, "new", src, dst, kind,
                         domain=name, dhash=D.dhash(name), dhit=hit, dsrc=dsrc, dcat=cat, dflags=flags)
 
 
@@ -150,9 +151,15 @@ def test_new_name_event_suspicious_kills(env):
     killed = fm.need("ct_killed")
     assert D.ct_key(4, 6, "10.20.0.1", 41000, "93.184.216.34", 443) in killed
     assert st.db.execute("SELECT cat FROM domains WHERE name = 'www.gogle.com'").fetchone()[0] == D.CAT_SUSP
-    # обычное имя — ничего не пишется
+    # обычное имя — в dom_dec ничего не пишется, но ядро узнаёт, что имя проверено
     f.on_event(ev("domain", "kotiki.ru"))
     assert D.dhash("kotiki.ru") not in kmap(fm)
+    known = {int.from_bytes(k, "little"): int.from_bytes(v, "little") for k, v in fm.need("dom_known").items()}
+    assert known[D.dhash("kotiki.ru")] & D.KNOWN and known[D.dhash("www.gogle.com")] & D.KNOWN
+    # придержанное ядром соединение не разрывается: повтор ClientHello получит решение по режиму
+    fm.need("ct_killed").clear()
+    f.on_event(ev("domain", "www.gooogle.com", sport=41001, flags=16 | D.DF_HELD))
+    assert not fm.need("ct_killed")
     # блокировка и запрос — в журнал
     assert f.on_event(ev("domain", "evil.com", flags=0, verdict="reject", cat=1)) is True
     assert f.on_event(ev("domask", "gogle.com", flags=0, verdict="ask")) is True
@@ -218,3 +225,16 @@ def test_prompt_for_domain(env):
     v = fm.need("ask_dec")[bytes.fromhex(pend[0]["akey"])]
     assert struct.unpack("<QII", v)[1] == 1
     assert st.db.execute("SELECT domain FROM events").fetchone()[0] == "www.gogle.com"
+
+
+def test_bundled_reference_list(tmp_path):
+    """Эталон в пакете — Tranco top-10k с номером списка (воспроизводимость)."""
+    st = Store(str(tmp_path / "r.db"))
+    f = D.DomainFilter(st, lambda: contextlib.nullcontext(FakeMaps()), base=str(tmp_path / "dom"),
+                       psl=D.PSL(text=PSL_TEXT), fetch=lambda url: b"")
+    r = f.ref_info()
+    assert r["count"] == 10000 and r["list_id"] and r["date"] and r["url"].startswith("https://tranco-list.eu/list/")
+    top = f.top()
+    assert top[0] == "google.com" and len(set(top)) == 10000 and not any(t.startswith("#") for t in top)
+    assert "gogle.com" not in top, "опечатки не должны попадать в эталон"
+
