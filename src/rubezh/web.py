@@ -303,9 +303,26 @@ def _domains_import(app, r):
 
 @route("GET", "/api/prompts")
 def _prompts(app, r):
-    from .prompts import PROMPT_TTL
+    from .prompts import PROMPT_KEEP
     app.mgr.prompts.expire()
-    return {"prompts": app.mgr.prompts.pending(), "ttl": PROMPT_TTL}
+    return {"prompts": app.mgr.prompts.pending(), "keep": PROMPT_KEEP}
+
+
+@route("POST", "/api/prompts/decide", "operator")
+def _decide_many(app, r):
+    ids = r.body.get("ids")
+    if not isinstance(ids, list) or not ids or len(ids) > 5000:
+        raise HttpError(400, "ids — список номеров запросов")
+    try:
+        ids = [int(i) for i in ids]
+    except (TypeError, ValueError):
+        raise HttpError(400, "ids — номера запросов") from None
+    d = r.body.get("duration")
+    action = str(r.body.get("action", ""))
+    if action not in ("allow", "deny"):
+        raise HttpError(400, "решение: allow или deny")
+    return app.mgr.prompts.decide_many(ids, action, r.user.login, None if d is None else float(d),
+                                       bool(r.body.get("blacklist")))
 
 
 @route("POST", r"/api/prompts/(\d+)", "operator")

@@ -26,7 +26,7 @@ src/rubezh/gui/
   worker.py        # call(fn, on_ok, on_err) через QThreadPool + сигналы в главный поток
   login.py         # окно входа (логин, пароль, адрес; ошибки блокировки 429 и т. п.)
   main.py          # MainWindow: боковое меню из 8 разделов, заголовок, строка состояния (режим, версия правил, связь)
-  tray.py          # QSystemTrayIcon, опрос запросов, PromptDialog (Т4)
+  tray.py          # QSystemTrayIcon, опрос запросов (с 0.18.1 — без окон, число в подсказке)
   pages/           # по файлу на раздел: overview, rules, connections, apps, requests, blacklist, journal, settings
   highlight.py     # подсветка синтаксиса .rbz (ключевые слова, вердикты цветами, строки, комментарии)
 ```

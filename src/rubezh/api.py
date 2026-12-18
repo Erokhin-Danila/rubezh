@@ -50,6 +50,10 @@ def dispatch(mgr: Manager, req: dict) -> dict:
         d = req.get("duration")
         return pr.decide(int(req["id"]), req["action"], who, None if d is None else float(d),
                          bool(req.get("blacklist")))
+    if op == "decide_many":
+        d = req.get("duration")
+        return pr.decide_many(req["ids"], req["action"], who, None if d is None else float(d),
+                              bool(req.get("blacklist")))
     if op == "decisions":
         return {"decisions": pr.decisions()}
     if op == "forget":

@@ -91,6 +91,7 @@ QPushButton[variant="link"]:hover {{ color: #8EC4FF; }}
 QPushButton[variant="big"] {{ min-height: 30px; padding: 7px 16px; font-weight: 600; }}
 QPushButton:disabled[variant="ok"], QPushButton:disabled[variant="drop"] {{ color: {c['line3']};
   border-color: {c['line']}; }}
+QPushButton:disabled[variant="drop-solid"] {{ background: #3A2515; color: {c['line3']}; border-color: #3A2515; }}
 
 QPushButton#nav {{ text-align: left; border: none; background: transparent; color: {c['muted2']};
   padding: 0 12px; min-height: 40px; border-radius: 6px; font-weight: 500; }}

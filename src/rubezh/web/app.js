@@ -196,24 +196,15 @@ document.addEventListener('keydown', e => {
     }
     return;
   }
-  if (S.sec === 'requests' && /^[1-5]$/.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey
-      && !/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '')) {
-    const first = RQ.sorted()[0];
-    if (first) { e.preventDefault(); prAct(first.id, +e.key); }
-  }
 });
 
-/* Секундные часы: обратные отсчёты не пересоздают разметку */
+/* Секундные часы: обратные отсчёты (подтверждение правил) не пересоздают разметку */
 function tickClock() {
   const t = now();
   for (const el of $$('.js-left')) {
     const left = Math.max(0, Math.ceil(+el.dataset.end - t));
     const txt = el.dataset.fmt === 'mmss' ? fmtMMSS(left) : String(left);
     if (el.textContent !== txt) el.textContent = txt;
-  }
-  for (const el of $$('.js-ring')) {
-    const total = +el.dataset.total || 1, left = Math.max(0, +el.dataset.end - t);
-    el.setAttribute('stroke-dashoffset', (207.3 * (1 - Math.min(1, left / total))).toFixed(1));
   }
 }
 setInterval(tickClock, 1000);
@@ -595,7 +586,7 @@ function infoLine(p) {
   return Object.values(i).filter(v => v != null && typeof v !== 'object').slice(0, 2).join(' · ');
 }
 function ovPend() {
-  const list = asList(OV.prompts && OV.prompts.prompts).slice().sort((a, b) => a.last - b.last);
+  const list = asList(OV.prompts && OV.prompts.prompts).slice().sort((a, b) => b.last - a.last);
   const strict = S.status && S.status.mode === 'strict';
   const items = list.slice(0, 5).map(p => `<li class="pend-item"><span class="hd"><span><span style="color:#B69CFF" aria-hidden="true">◆</span> ${esc(KIND_L[p.kind] || p.kind)}</span><span>${esc(ago(p.last))}</span></span><span style="font-size:13.5px">${esc(p.title)}</span><span class="mono muted xs wrap-any">${esc(infoLine(p))}</span></li>`).join('');
   return `<div class="card-head"><h2 id="ov-pend-h" class="h2">Ожидают решения</h2><span class="count-pill" aria-label="Ожидают решения: ${list.length}">${list.length}</span></div>
@@ -1470,8 +1461,7 @@ async function forgetDecision(id, ask = 'Забыть это решение? С�
 }
 /* решения оператора по запросам: вид, объект, где видно (общее для «Запросов», «Приложений», «Сайтов» и «Чёрного списка») */
 const DEC_KIND_L = { input: 'адрес и порт', app: 'программа', domain: 'сайт' };
-const DENY_WHERE = 'Чёрный список → Запреты по запросам';
-const decWhere = d => d.verdict === 'drop' ? DENY_WHERE : (d.where || '—');
+const decWhere = d => d.where || '—';
 const decUntil = d => d.expires ? fmtDT(d.expires) : 'бессрочно';
 const decObj = d => `<span class="mono wrap-any" title="${esc(d.title || '')}">${esc(d.object || d.title || '')}</span>`;
 /* раздел «Решения оператора по …» под исключениями: Объект, Вердикт, Кто, Когда, До, «Забыть решение» */
@@ -1754,49 +1744,87 @@ ACT['si-protdel'] = async el => { await post('/api/domains/protect/delete', { id
 /* =====================================================================
    Раздел «Запросы»
    ===================================================================== */
-const RQ = {
-  prompts: null, ttl: 120, decisions: null, df: 'all', busy: new Set(),
-  sorted() { return asList(this.prompts).slice().sort((a, b) => a.last - b.last); }
+const RQ = { prompts: null, decisions: null, df: 'all', kind: 'all', q: '', sel: new Set(), busy: false };
+const RQ_KINDS = [['all', 'Все'], ['input', 'Соединения'], ['app', 'Программы'], ['domain', 'Сайты']];
+const RQ_KIND_S = { input: 'Соединение', app: 'Программа', domain: 'Сайт' };
+/* Решение сразу для всех выделенных запросов. Запрет — по порту, программе или сайту (точечный); весь адрес источника
+   в чёрный список вносит отдельная кнопка, и только для входящих соединений */
+const RQ_ACTS = {
+  once: { text: 'Разрешить один раз', cls: 'btn-ok', body: { action: 'allow' }, verb: 'Разрешить один раз', done: 'Разрешено один раз', ok: true },
+  always: { text: 'Разрешить всегда', cls: 'btn-ok-solid', body: { action: 'allow', duration: 0 }, verb: 'Разрешить всегда', done: 'Разрешено всегда', ok: true },
+  deny: { text: 'Запретить', cls: 'btn-drop', body: { action: 'deny' }, verb: 'Запретить', done: 'Запрещено' },
+  bl: { text: 'В чёрный список', cls: 'btn-drop-solid', body: { action: 'deny', blacklist: true }, verb: 'Запретить и внести в чёрный список', done: 'Внесено в чёрный список', bl: true }
 };
-/* кнопки карточки зависят от вида запроса: «input» — адрес и порт, «app» — программа, «domain» — сайт.
-   Запрет точечный (порт, программа, сайт); весь адрес источника — отдельной кнопкой «В чёрный список» и только для input */
-const RQ_SETS = (() => {
-  const once = { text: 'Разрешить один раз', cls: 'btn-ok', body: { action: 'allow' }, done: 'Разрешено один раз', ok: true };
-  const always = { text: 'Разрешить всегда', cls: 'btn-ok-solid', body: { action: 'allow', duration: 0 }, done: 'Разрешено всегда', ok: true };
-  const deny = text => ({ text, cls: 'btn-drop', body: { action: 'deny' }, done: 'Запрещено' });
-  const hour = cls => ({ text: 'Запретить на час', cls, body: { action: 'deny', duration: 3600 }, done: 'Запрещено на час' });
-  return {
-    input: [once, always, deny('Запретить порт'), hour('btn-drop'), { text: 'В чёрный список', cls: 'btn-drop-solid', body: { action: 'deny', blacklist: true }, done: 'Запрещено', bl: true }],
-    app: [once, always, deny('Запретить программу'), hour('btn-drop-solid')],
-    domain: [once, always, deny('Запретить сайт'), hour('btn-drop-solid')]
-  };
-})();
-const rqSet = p => RQ_SETS[p && p.kind] || RQ_SETS.input;
-/* сообщение после решения по ответу службы: «Запрещено; 192.168.0.35/32 — в чёрном списке» */
-function rqDone(r, b) {
-  if (r && r.blacklisted) return `${b.done}; ${r.blacklisted} — в чёрном списке`;
-  const where = b.body.action === 'deny' ? DENY_WHERE : (r && r.where);
-  return b.done + (where ? ' · видно: ' + where : '');
+const RQ_BL_TIP = 'Внести адрес источника в чёрный список: отбрасываются все его пакеты, на любой порт';
+const RQ_BL_MIXED = 'В чёрный список вносятся только адреса входящих соединений: снимите выделение с программ и сайтов';
+const plural = (n, one, few, many) => { n = Math.abs(n); return n % 10 === 1 && n % 100 !== 11 ? one : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14)) ? few : many; };
+const rqSorted = () => asList(RQ.prompts).slice().sort((a, b) => (b.last - a.last) || (+b.id - +a.id));
+function rqText(p) {
+  const i = p.info || {};
+  return [p.title, i.src, i.dst, i.dport, i.comm, i.path, i.user, i.domain, i.registrable, i.client].filter(v => v != null && v !== '').join(' ').toLowerCase();
+}
+function rqShown() {
+  const q = RQ.q.trim().toLowerCase();
+  return rqSorted().filter(p => (RQ.kind === 'all' || p.kind === RQ.kind) && (!q || rqText(p).includes(q)));
+}
+/* откуда: адрес источника (входящее, сайт) или программа и пользователь (исходящее) */
+function rqFrom(p) {
+  const i = p.info || {};
+  if (p.kind === 'app') { const u = i.user || (i.uid != null ? 'uid ' + i.uid : ''); return [(i.comm || String(i.path || '').split('/').pop() || '?') + (u ? ' (' + u + ')' : ''), i.path || '']; }
+  if (p.kind === 'domain') return [i.client || i.src || '—', i.client || ''];
+  return [i.src || '—', ''];
+}
+/* куда: адрес:порт/протокол или имя сайта */
+function rqTo(p) {
+  const i = p.info || {}, pr = i.proto ? '/' + i.proto : '';
+  if (p.kind === 'domain') return [i.domain || '—', i.dst ? addr(i.dst, i.dport) + pr : ''];
+  return [i.dst ? addr(i.dst, i.dport) + pr : 'порт ' + i.dport + pr, ''];
 }
 
 SEC.requests = {
   title: 'Запросы',
-  sub: () => 'Соединения, ожидающие решения оператора',
+  sub: () => 'Очередь соединений, ожидающих решения оператора',
   mount(root) {
     root.innerHTML = `<div class="stack">
       <div id="rq-strict"></div>
-      <p class="lead">Первый пакет соединения задержан. Клиент сам повторит попытку через 1, 3 и 7 секунд — за это время нужно принять решение. Если не ответить, сработает политика цепочки. Клавиши 1–5 действуют на кнопки первого запроса в списке.</p>
-      <section aria-labelledby="rq-ph"><h2 id="rq-ph" class="h2" style="margin-bottom:12px">Ожидают решения · <span id="rq-cnt">0</span></h2><div id="rq-list" class="grid g-pcards"></div></section>
+      <p class="lead">Сюда попадают соединения по правилам «спросить» (только в режиме «Интерактивный»). Запрос хранится, пока оператор или администратор не примет решение; повторные попытки того же источника не создают новый запрос, а увеличивают счётчик попыток. Пока решения нет, соединения не пропускаются.</p>
+      <section class="stack-sm" aria-labelledby="rq-ph"><h2 id="rq-ph" class="h2">Ожидают решения · <span id="rq-cnt">0</span></h2>
+        <div class="row"><div id="rq-kinds" class="seg" role="radiogroup" aria-label="Вид запроса"></div>
+          <label class="search"><span class="vh">Поиск по запросам</span>${SVG_SEARCH}<input type="search" id="rq-q" data-f="rq-q" placeholder="Адрес, программа, сайт" value="${esc(RQ.q)}" autocomplete="off"></label>
+          <button type="button" class="btn" id="rq-all" data-act="rq-all">Выделить все показанные</button></div>
+        <div class="card" style="padding:0"><div id="rq-queue" class="tbl-wrap"></div></div>
+        <div id="rq-bar" class="rq-bar"></div>
+        <div id="rq-detail"></div></section>
       <section id="rq-dec" class="card card-flush" aria-labelledby="rq-dh"></section></div>`;
     rqRender();
   },
   async refresh() {
     const [p, d] = await Promise.all([api('GET', '/api/prompts'), api('GET', '/api/decisions')]);
-    RQ.prompts = asList(p.prompts); RQ.ttl = +p.ttl || 120; RQ.decisions = asList(d.decisions);
+    RQ.prompts = asList(p.prompts); RQ.decisions = asList(d.decisions);
+    const ids = new Set(RQ.prompts.map(x => String(x.id)));
+    for (const id of RQ.sel) if (!ids.has(id)) RQ.sel.delete(id);          // решённые в другом месте выпадают из выделения
     rqRender();
   },
   status() { rqRender(); }
 };
+FLD['rq-q'] = el => { RQ.q = el.value; rqRender(); };
+ACT['rq-kind'] = el => { RQ.kind = el.dataset.v; rqRender(); };
+ACT['rq-all'] = () => {
+  const ids = rqShown().map(p => String(p.id)), all = ids.length && ids.every(id => RQ.sel.has(id));
+  for (const id of ids) all ? RQ.sel.delete(id) : RQ.sel.add(id);
+  rqRender();
+};
+FLD['rq-all'] = el => { for (const p of rqShown()) el.checked ? RQ.sel.add(String(p.id)) : RQ.sel.delete(String(p.id)); rqRender(); };
+FLD['rq-sel'] = el => { el.checked ? RQ.sel.add(el.dataset.id) : RQ.sel.delete(el.dataset.id); rqRender(); };
+/* щелчок по строке (не по флажку) переключает выделение; ACT здесь нельзя: он отменяет действие по умолчанию у флажка */
+document.addEventListener('click', e => {
+  const tr = e.target.closest && e.target.closest('#rq-queue tbody tr[data-id]');
+  if (!tr || e.target.closest('input,button,a')) return;
+  const id = tr.dataset.id;
+  RQ.sel.has(id) ? RQ.sel.delete(id) : RQ.sel.add(id);
+  rqRender();
+});
+ACT['rq-decide'] = el => rqDecide(el.dataset.k);
 const SI_VIA = { tls: 'TLS (SNI)', dns: 'DNS', http: 'HTTP (Host)', quic: 'QUIC (SNI)' };
 const siVia = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean).map(x => SI_VIA[x] || x).join(', ');
 /* запрос вида «сайт»: имя, основной домен, причина, кто обращается, адрес */
@@ -1814,21 +1842,34 @@ function infoDl(info, kind) {
   return `<dl class="info-dl">${rows.map(([k, v]) => `<dt>${esc(INFO_L[k] || k)}</dt><dd>${esc(Array.isArray(v) ? v.join(', ') : typeof v === 'object' ? JSON.stringify(v) : v)}</dd>`).join('')}</dl>`;
 }
 function rqRender() {
-  if (!$('#rq-list')) return;
+  if (!$('#rq-queue')) return;
   const strict = S.status && S.status.mode === 'strict';
   setHtml($('#rq-strict'), strict ? '<div role="status" class="notice notice-ok"><span style="color:#FF8A3D" aria-hidden="true">■</span><span>Строгий режим: правила с действием «спросить» работают как «запретить». Новые запросы не создаются.</span></div>' : '');
-  if (!RQ.prompts) { setHtml($('#rq-list'), '<p class="muted">Загрузка…</p>'); return; }
-  const list = RQ.sorted(), off = dis('ops');
-  $('#rq-cnt').textContent = list.length;
-  setHtml($('#rq-list'), list.map((p, idx) => {
-    const end = p.last + RQ.ttl;
-    const btns = rqSet(p).map((b, k) => `<button type="button" class="btn btn-lg ${b.cls}" data-act="pr-act" data-id="${esc(p.id)}" data-n="${k + 1}"${off}${b.bl ? ` title="${esc(`Внести ${(p.info && p.info.src) || 'адрес источника'} в чёрный список: отбрасываются все его пакеты, на любой порт`)}"` : ''}><span aria-hidden="true">${b.ok ? '●' : '■'}</span> ${esc(b.text)}${idx === 0 ? ` <span class="kbd" aria-hidden="true">${k + 1}</span>` : ''}</button>`).join('');
-    return `<article class="pcard" aria-label="Запрос: ${esc(p.title)}"><div class="pc-head">
-      <div class="ring" role="timer" aria-label="Осталось секунд до срабатывания политики"><svg width="60" height="60" viewBox="0 0 76 76" aria-hidden="true"><circle cx="38" cy="38" r="33" fill="none" stroke="#263140" stroke-width="5"></circle><circle class="js-ring" data-end="${end}" data-total="${RQ.ttl}" cx="38" cy="38" r="33" fill="none" stroke="#B69CFF" stroke-width="5" stroke-linecap="round" stroke-dasharray="207.3" stroke-dashoffset="0"></circle></svg><span class="ring-n"><span class="js-left" data-end="${end}"></span><small>сек</small></span></div>
-      <div class="pc-title"><span class="kind"><span aria-hidden="true">◆</span> ${esc(KIND_L[p.kind] || p.kind)} · ${esc(ago(p.last))}${p.hits > 1 ? ' · повторов: ' + esc(p.hits) : ''}</span><h3>${esc(p.title)}</h3></div></div>
-      ${infoDl(p.info, p.kind)}
-      <div class="pc-btns">${btns}</div></article>`;
-  }).join('') || `<p class="muted sm">${strict ? 'Запросы не создаются.' : 'Очередь пуста.'}</p>`);
+  const off = dis('ops');
+  const lst = asList(RQ.prompts);
+  $('#rq-cnt').textContent = lst.length;
+  setHtml($('#rq-kinds'), RQ_KINDS.map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${RQ.kind === k}" data-act="rq-kind" data-v="${k}">${l}<span class="n">${k === 'all' ? lst.length : lst.filter(p => p.kind === k).length}</span></button>`).join(''));
+  if (!RQ.prompts) setHtml($('#rq-queue'), '<p class="empty">Загрузка…</p>');
+  else {
+    const shown = rqShown(), allOn = shown.length > 0 && shown.every(p => RQ.sel.has(String(p.id)));
+    $('#rq-all').textContent = allOn ? 'Снять выделение' : 'Выделить все показанные';
+    $('#rq-all').disabled = !shown.length;
+    setHtml($('#rq-queue'), `<table class="tbl t-min-900"><thead><tr><th scope="col" style="width:44px"><input type="checkbox" data-f="rq-all" aria-label="Выделить все показанные запросы"${allOn ? ' checked' : ''}${shown.length ? '' : ' disabled'}></th><th scope="col">Вид</th><th scope="col">Откуда</th><th scope="col">Куда</th><th scope="col" class="right">Попыток</th><th scope="col">Первая попытка</th><th scope="col">Последняя</th></tr></thead>
+      <tbody>${shown.map(p => {
+        const id = String(p.id), on = RQ.sel.has(id), [f, ft] = rqFrom(p), [t, tt] = rqTo(p);
+        return `<tr data-id="${esc(id)}" aria-selected="${on}"><td><input type="checkbox" data-f="rq-sel" data-id="${esc(id)}" aria-label="Выделить запрос ${esc(p.id)}"${on ? ' checked' : ''}></td>
+          <td>${esc(RQ_KIND_S[p.kind] || p.kind || '—')}</td><td class="m wrap-any" title="${esc(ft)}">${esc(f)}</td><td class="m wrap-any" title="${esc(tt)}">${esc(t)}</td>
+          <td class="num">${fmtNum(p.hits || 1)}</td><td class="m muted nowrap">${esc(fmtDT(p.created))}</td><td class="m muted nowrap" title="${esc(ago(p.last))}">${esc(fmtDT(p.last))}</td></tr>`;
+      }).join('') || `<tr><td colspan="7" class="empty">${lst.length ? 'Нет запросов по фильтру.' : strict ? 'Запросы не создаются.' : 'Очередь пуста.'}</td></tr>`}</tbody></table>`);
+  }
+  const sel = lst.filter(p => RQ.sel.has(String(p.id))), n = sel.length, onlyInput = n > 0 && sel.every(p => p.kind === 'input');
+  const btn = (k, b) => {
+    const blOff = b.bl && n > 0 && !onlyInput, dsb = !can('ops') || n === 0 || RQ.busy || blOff;
+    const tip = !can('ops') ? denied() : blOff ? RQ_BL_MIXED : b.bl ? RQ_BL_TIP : '';
+    return `<button type="button" class="btn btn-lg ${b.cls}" data-act="rq-decide" data-k="${k}"${dsb ? ' disabled' : ''}${tip ? ` title="${esc(tip)}"` : ''}><span aria-hidden="true">${b.ok ? '●' : '■'}</span> ${esc(b.text)}</button>`;
+  };
+  setHtml($('#rq-bar'), `<span class="muted sm rq-sel-n">${n ? 'Выделено: ' + n : 'Выделите запросы в таблице'}</span><span class="rq-btns">${Object.entries(RQ_ACTS).map(([k, b]) => btn(k, b)).join('')}</span>`);
+  setHtml($('#rq-detail'), n === 1 ? rqDetail(sel[0]) : '');
   const all = asList(RQ.decisions), dec = all.filter(d => RQ.df === 'all' || d.verdict === RQ.df);
   const cnt = k => k === 'all' ? all.length : all.filter(d => d.verdict === k).length;
   setHtml($('#rq-dec'), `<div class="card-head"><h2 id="rq-dh" class="h2">Принятые решения · ${all.length}</h2>
@@ -1837,35 +1878,54 @@ function rqRender() {
     <tbody>${dec.map(d => `<tr><td class="m muted nowrap">${esc(fmtDT(d.created))}</td><td class="m">${esc(d.who)}</td><td>${esc(DEC_KIND_L[d.kind] || d.kind || '—')}</td><td>${decObj(d)}</td><td>${vBadge(d.verdict)}</td><td class="nowrap">${esc(decUntil(d))}</td><td class="muted sm">${esc(decWhere(d))}</td>
       <td><div class="act"><button type="button" class="btn btn-sm" data-act="dec-forget" data-id="${esc(d.id)}"${off}>Забыть решение</button></div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Принятых решений нет.</td></tr>'}</tbody></table></div>`);
 }
-ACT['rq-df'] = el => { RQ.df = el.dataset.v; rqRender(); };
-async function prAct(id, n) {
-  const p = asList(RQ.prompts).find(x => String(x.id) === String(id)), b = p && rqSet(p)[n - 1];
-  if (!b || RQ.busy.has(id) || !can('ops')) { if (!can('ops')) toast(denied(), 'err'); return; }
-  RQ.busy.add(id);
-  try {
-    const r = await post('/api/prompts/' + encodeURIComponent(id), b.body);
-    toast(rqDone(r, b), 'ok');
-    RQ.prompts = asList(RQ.prompts).filter(p => String(p.id) !== String(id));
-    rqRender();
-    await Promise.all([refreshStatus(), S.sec === 'requests' ? SEC.requests.refresh() : null]);
-  } finally { RQ.busy.delete(id); }
+/* подробности одного выделенного запроса: все сведения */
+function rqDetail(p) {
+  const head = [['Попыток', fmtNum(p.hits || 1)], ['Первая попытка', fmtDT(p.created)], ['Последняя попытка', fmtDT(p.last)]];
+  return `<article class="card card-col" aria-label="Подробности запроса ${esc(p.id)}"><span class="kind rq-kind"><span aria-hidden="true">◆</span> ${esc(KIND_L[p.kind] || p.kind)} · запрос №${esc(p.id)}</span><h3 class="rq-title">${esc(p.title)}</h3>
+    <dl class="info-dl">${head.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>${infoDl(p.info, p.kind)}</article>`;
 }
-ACT['pr-act'] = el => prAct(el.dataset.id, +el.dataset.n);
+ACT['rq-df'] = el => { RQ.df = el.dataset.v; rqRender(); };
+/* итог массового решения: «Запрещено: 35, ошибок: 2 — текст первой ошибки» */
+function rqDoneText(r, b) {
+  const done = asList(r && r.done), errs = asList(r && r.errors);
+  if (done.length === 1 && !errs.length && done[0].blacklisted) return `${b.body.action === 'deny' ? 'Запрещено' : b.done}; ${done[0].blacklisted} — в чёрном списке`;
+  return `${b.done}: ${done.length}` + (errs.length ? `, ошибок: ${errs.length} — ${errs[0].error || 'ошибка'}` : '');
+}
+async function rqDecide(k) {
+  const b = RQ_ACTS[k], ids = [...RQ.sel];
+  if (!b || !ids.length || RQ.busy) return;
+  if (!can('ops')) { toast(denied(), 'err'); return; }
+  if (b.bl && !ids.every(id => (asList(RQ.prompts).find(p => String(p.id) === id) || {}).kind === 'input')) { toast(RQ_BL_MIXED, 'err'); return; }
+  if (ids.length > 1 && !confirm(`${b.verb} ${ids.length} ${plural(ids.length, 'запрос', 'запроса', 'запросов')}?`)) return;
+  RQ.busy = true; rqRender();
+  try {
+    const r = await post('/api/prompts/decide', Object.assign({ ids: ids.map(Number) }, b.body));
+    toast(rqDoneText(r, b), asList(r.done).length || !asList(r.errors).length ? 'ok' : 'err');
+    const gone = new Set(asList(r.done).map(d => String(d.prompt)));
+    for (const id of gone) RQ.sel.delete(id);
+    RQ.prompts = asList(RQ.prompts).filter(p => !gone.has(String(p.id)));
+  } finally { RQ.busy = false; rqRender(); }
+  await Promise.all([refreshStatus(), S.sec === 'requests' ? SEC.requests.refresh() : null]);
+}
 ACT['dec-forget'] = async el => { await forgetDecision(el.dataset.id); await SEC.requests.refresh(); };
 
 /* =====================================================================
    Раздел «Чёрный список»
    ===================================================================== */
-const BL = { view: 'addr', q: '', items: null, denied: [], bad: false, msg: '' };
+const BL = { view: 'addr', q: '', items: null, ports: [], apps: [], sites: [], bad: false, msg: '' };
 const isNet = v => /^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/.test(v) || (/^[0-9a-f:]+(\/\d{1,3})?$/i.test(v) && v.includes(':'));
+const BL_TABS = [['addr', 'Адреса'], ['ports', 'Порты'], ['apps', 'Приложения'], ['sites', 'Сайты']];
+const BL_SCOPE = { path: 'программа', package: 'пакет', folder: 'папка' };
+const BL_SRC = { operator: 'решение оператора', admin: 'исключение администратора' };
+const BL_ADMIN_TIP = 'Исключение администратора снимает администратор';
 
 SEC.blacklist = {
   title: 'Чёрный список',
-  sub: () => 'Набор @blacklist — отсев на уровне XDP и цепочки input; запреты оператора по запросам',
+  sub: () => 'Всё, что запрещено: адреса, порты, программы, сайты',
   mount(root) {
     const off = !can('ops');
     root.innerHTML = `<div class="stack-sm">
-      <div class="row"><div id="bl-views" class="seg" role="radiogroup" aria-label="Вид"></div></div>
+      <div class="row"><div id="bl-views" class="seg" role="radiogroup" aria-label="Что запрещено"></div></div>
       <div id="bl-p-addr" class="stack-sm">
       <form class="card card-col" data-submit="bl-add" aria-labelledby="bl-add-h" novalidate>
         <div class="card-head"><h2 id="bl-add-h" class="h2">Добавить в чёрный список</h2></div>
@@ -1882,14 +1942,24 @@ SEC.blacklist = {
         <span class="row-end muted sm">Набор <span class="mono" style="color:#E7ECF2">@blacklist</span> · <span id="bl-total">0</span> записей</span>
         <button type="button" class="btn" data-act="bl-export">Экспорт CSV</button>
       </div>
-      <p class="muted sm">Адрес отсекается целиком, на любой порт (XDP/tc).</p>
+      <p class="muted sm">Весь трафик с адреса или подсети отбрасывается на любой порт (XDP/tc).</p>
       <div class="card" style="padding:0"><div id="bl-table" class="tbl-wrap"></div></div></div>
-      <div id="bl-p-denied" class="stack-sm" hidden>
-        <p class="muted sm">Точечные запреты оператора: порт, программа, сайт.</p>
-        <div class="card" style="padding:0"><div id="bl-denied" class="tbl-wrap"></div></div></div></div>`;
+      <div id="bl-p-ports" class="stack-sm" hidden>
+        <p class="muted sm">Устройству запрещено подключаться к указанному порту; остальные порты ему доступны. Чтобы закрыть всё — внесите адрес во вкладку «Адреса».</p>
+        <div class="card" style="padding:0"><div id="bl-ports" class="tbl-wrap"></div></div></div>
+      <div id="bl-p-apps" class="stack-sm" hidden>
+        <p class="muted sm">Программе запрещён выход в сеть.</p>
+        <div class="card" style="padding:0"><div id="bl-apps" class="tbl-wrap"></div></div></div>
+      <div id="bl-p-sites" class="stack-sm" hidden>
+        <p class="muted sm">Соединения с сайтом и его поддоменами сбрасываются.</p>
+        <div class="card" style="padding:0"><div id="bl-sites" class="tbl-wrap"></div></div></div></div>`;
     blRender();
   },
-  async refresh() { const r = await api('GET', '/api/blacklist'); BL.items = asList(r.items); BL.denied = asList(r.denied); blRender(); }
+  async refresh() {
+    const r = await api('GET', '/api/blacklist');
+    BL.items = asList(r.items); BL.ports = asList(r.ports); BL.apps = asList(r.apps); BL.sites = asList(r.sites);
+    blRender();
+  }
 };
 FLD['bl-q'] = el => { BL.q = el.value; blRender(); };
 ACT['bl-view'] = el => { BL.view = el.dataset.v; blRender(); };
@@ -1903,13 +1973,21 @@ SUB['bl-add'] = async () => {
   toast(net + ' заблокирован', 'ok');
   await SEC.blacklist.refresh();
 };
+/* строка таблицы запретов: общие столбцы «Кто», «Когда», «Действует до» */
+const blWhen = d => `<td class="m">${esc(d.who || '—')}</td><td class="m muted nowrap">${esc(fmtDT(d.created))}</td><td class="nowrap">${esc(decUntil(d))}</td>`;
+/* кнопка снятия запрета программы или сайта: исключение администратора снимает только администратор */
+function blTrustBtn(kind, d) {
+  const adm = d.src === 'admin', block = !can('ops') ? denied() : (adm && !can('rules')) ? BL_ADMIN_TIP : '';
+  return `<button type="button" class="btn btn-sm" data-act="bl-trust-del" data-kind="${kind}" data-src="${esc(d.src)}" data-id="${esc(d.id)}"${block ? ` disabled title="${esc(block)}"` : ''}>Снять запрет</button>`;
+}
 function blRender() {
   if (!$('#bl-table')) return;
   const all = BL.items || [], q = BL.q.trim().toLowerCase();
   const rows = all.filter(i => !q || String(i.net).toLowerCase().includes(q));
   $('#bl-total').textContent = all.length;
-  setHtml($('#bl-views'), [['addr', 'Адреса', all.length], ['denied', 'Запреты по запросам', BL.denied.length]].map(([k, l, n]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${BL.view === k}" data-act="bl-view" data-v="${k}">${l}<span class="n">${n}</span></button>`).join(''));
-  $('#bl-p-addr').hidden = BL.view !== 'addr'; $('#bl-p-denied').hidden = BL.view !== 'denied';
+  const cnt = { addr: all.length, ports: BL.ports.length, apps: BL.apps.length, sites: BL.sites.length };
+  setHtml($('#bl-views'), BL_TABS.map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${BL.view === k}" data-act="bl-view" data-v="${k}">${l}<span class="n">${cnt[k]}</span></button>`).join(''));
+  for (const [k] of BL_TABS) $('#bl-p-' + k).hidden = BL.view !== k;
   if (!BL.items) { setHtml($('#bl-table'), '<p class="empty">Загрузка…</p>'); return; }
   const off = dis('ops');
   setHtml($('#bl-table'), `<table class="tbl t-min-1000"><thead><tr><th scope="col">Адрес / подсеть</th><th scope="col">Откуда</th><th scope="col">Причина</th><th scope="col">Кто</th><th scope="col">Добавлен</th><th scope="col">Действует до</th><th scope="col" class="right">Отброшено пакетов</th><th scope="col" class="right">Действие</th></tr></thead>
@@ -1919,18 +1997,38 @@ function blRender() {
       <td class="nowrap">${i.expires ? esc(fmtDT(i.expires)) + ' <span class="muted xs">(ещё ' + esc(fmtDur(i.expires - now())) + ')</span>' : 'бессрочно'}</td>
       <td class="num c-drop">${fmtNum(i.hits)}</td>
       <td><div class="act"><button type="button" class="btn btn-sm" data-act="bl-del" data-net="${esc(i.net)}"${off}>Снять блокировку</button></div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Записей нет.</td></tr>'}</tbody></table>`);
-  setHtml($('#bl-denied'), `<table class="tbl t-min-820"><thead><tr><th scope="col">Вид</th><th scope="col">Объект</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col">Действует до</th><th scope="col" class="right">Действие</th></tr></thead>
-    <tbody>${BL.denied.map(d => `<tr><td>${esc(DEC_KIND_L[d.kind] || d.kind || '—')}</td><td>${decObj(d)}</td><td class="m">${esc(d.who || '')}</td><td class="m muted nowrap">${esc(fmtDT(d.created))}</td><td class="nowrap">${esc(decUntil(d))}</td>
-      <td><div class="act"><button type="button" class="btn btn-sm" data-act="bl-dcancel" data-id="${esc(d.id)}"${off}>Отменить запрет</button></div></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Запретов по запросам нет.</td></tr>'}</tbody></table>`);
+  setHtml($('#bl-ports'), `<table class="tbl t-min-1000"><thead><tr><th scope="col">Адрес устройства</th><th scope="col">Порт</th><th scope="col">Узел</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col">Действует до</th><th scope="col">Основание</th><th scope="col" class="right">Действие</th></tr></thead>
+    <tbody>${BL.ports.map(d => `<tr><td class="m nowrap">${esc(d.device || '—')}</td><td class="m nowrap">${esc(d.port)}/${esc(d.proto || 'tcp')}</td><td class="m nowrap">${esc(d.hook === 'forward' ? 'транзит → ' + (d.target || '—') : (d.target || '—'))}</td>${blWhen(d)}
+      <td class="muted">${d.prompt ? 'запрос №' + esc(d.prompt) : '—'}</td>
+      <td><div class="act"><button type="button" class="btn btn-sm" data-act="bl-port-del" data-id="${esc(d.id)}"${off}>Снять запрет</button></div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Запретов по портам нет.</td></tr>'}</tbody></table>`);
+  setHtml($('#bl-apps'), `<table class="tbl t-min-1000"><thead><tr><th scope="col">Программа</th><th scope="col">Область</th><th scope="col">Пользователь</th><th scope="col">Источник</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col">Действует до</th><th scope="col" class="right">Действие</th></tr></thead>
+    <tbody>${BL.apps.map(d => `<tr><td class="m wrap-any">${esc(d.object || '—')}</td><td>${esc(BL_SCOPE[d.scope] || d.scope || '—')}</td><td class="m${d.user ? '' : ' muted'}">${esc(d.user || '—')}</td><td>${esc(BL_SRC[d.src] || d.src || '—')}</td>${blWhen(d)}
+      <td><div class="act">${blTrustBtn('app', d)}</div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Запретов для программ нет.</td></tr>'}</tbody></table>`);
+  setHtml($('#bl-sites'), `<table class="tbl t-min-820"><thead><tr><th scope="col">Сайт</th><th scope="col">Источник</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col">Действует до</th><th scope="col" class="right">Действие</th></tr></thead>
+    <tbody>${BL.sites.map(d => `<tr><td class="m wrap-any">${esc(d.object || '—')}</td><td>${esc(BL_SRC[d.src] || d.src || '—')}</td>${blWhen(d)}
+      <td><div class="act">${blTrustBtn('site', d)}</div></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Запретов для сайтов нет.</td></tr>'}</tbody></table>`);
 }
 ACT['bl-del'] = async el => {
+  if (!confirm('Снять блокировку с ' + el.dataset.net + '? Трафик с этого адреса снова будет обрабатываться правилами.')) return;
   await api('DELETE', '/api/blacklist?net=' + encodeURIComponent(el.dataset.net));
   toast('Блокировка ' + el.dataset.net + ' снята', 'ok');
   await SEC.blacklist.refresh();
 };
-ACT['bl-dcancel'] = async el => {
-  const d = BL.denied.find(x => String(x.id) === String(el.dataset.id));
-  await forgetDecision(el.dataset.id, `Отменить запрет: ${d ? d.object || d.title : ''}? Следующее соединение снова вызовет запрос.`, 'Запрет отменён');
+ACT['bl-port-del'] = async el => {
+  const d = BL.ports.find(x => String(x.id) === String(el.dataset.id));
+  await forgetDecision(el.dataset.id, `Снять запрет: ${d ? d.device + ' → порт ' + d.port + '/' + (d.proto || 'tcp') : ''}? Следующее соединение снова вызовет запрос.`, 'Запрет снят');
+  await SEC.blacklist.refresh();
+};
+/* программы и сайты: решение оператора забывается, исключение администратора удаляется (только администратором) */
+ACT['bl-trust-del'] = async el => {
+  const app = el.dataset.kind === 'app', list = app ? BL.apps : BL.sites, d = list.find(x => x.src === el.dataset.src && String(x.id) === String(el.dataset.id));
+  if (!d) return;
+  if (d.src === 'operator') await forgetDecision(d.id, `Снять запрет: ${d.object}? Следующее соединение снова вызовет запрос.`, 'Запрет снят');
+  else {
+    if (!confirm(`Удалить исключение администратора «запретить» для ${app ? 'программы' : 'сайта'} ${d.object}?`)) return;
+    await post(app ? '/api/apps/trust/delete' : '/api/domains/trust/delete', { id: +d.id });
+    toast('Запрет снят', 'ok');
+  }
   await SEC.blacklist.refresh();
 };
 ACT['bl-export'] = () => {
@@ -2158,12 +2256,12 @@ function demoBuild(b) {
 }
 const DEMO_EXPORT = { on: false };
 const DEMO_XDP = ['enp0s3'];
-const DEMO_APPS = { cgroup: true, ex: [{ id: 1, scope: 'folder', value: '/opt/monitor/', action: 'allow', who: 'dorlov', created: Date.now() / 1000 - 7200 }], rules: [] };
+const DEMO_APPS = { cgroup: true, ex: [{ id: 1, scope: 'folder', value: '/opt/monitor/', action: 'allow', who: 'dorlov', created: Date.now() / 1000 - 7200 }, { id: 2, scope: 'folder', value: '/tmp/', action: 'deny', who: 'dorlov', created: Date.now() / 1000 - 50000 }], rules: [] };
 /* демо «Сайтов»: данные в памяти — исключения, защищаемые имена, списки и решения меняются */
 const demoNow = Date.now() / 1000;
 const DEMO_SITES = {
   on: true, noquic: true, nodoh: false, upd: 0,
-  ex: [{ id: 1, name: 'vk.com', action: 'allow', who: 'dorlov', created: demoNow - 5000 }],
+  ex: [{ id: 1, name: 'vk.com', action: 'allow', who: 'dorlov', created: demoNow - 5000 }, { id: 2, name: 'casino-bonus.top', action: 'deny', who: 'dorlov', created: demoNow - 30000 }],
   prot: [{ id: 1, name: 'zavod-rubezh.ru', who: 'dorlov', created: demoNow - 86400 * 3 }],
   dec: { 'sberbank-online.xyz': ['drop', 51] },
   src: [
@@ -2175,14 +2273,15 @@ const DEMO_SITES = {
 /* демо «Запросов»: решения, чёрный список и очередь живут в памяти — ответ оператора виден в других разделах */
 const demoObject = (kind, i, title) => kind === 'input' && i.src ? `${i.src} → порт ${i.dport}/${i.proto || 'tcp'}` : kind === 'app' ? (i.path || i.comm || title) : kind === 'domain' ? (i.registrable || i.domain || title) : title;
 const DEMO_WHERE = { input: 'Соединения', app: 'Приложения → Исключения', domain: 'Сайты → Исключения' };
-const demoDec = (id, created, who, title, verdict, expires, kind, info, prompt) => ({ id, created, who, akey: kind + ':' + id, title, verdict, expires, kind, info, object: demoObject(kind, info, title), where: DEMO_WHERE[kind] || '', prompt: prompt || 0 });
+const DEMO_WHERE_DROP = { input: 'Чёрный список → Порты', app: 'Чёрный список → Приложения', domain: 'Чёрный список → Сайты' };
+const demoDec = (id, created, who, title, verdict, expires, kind, info, prompt) => ({ id, created, who, akey: kind + ':' + id, title, verdict, expires, kind, info, object: demoObject(kind, info, title), where: (verdict === 'drop' ? DEMO_WHERE_DROP : DEMO_WHERE)[kind] || '', prompt: prompt || 0 });
 const DEMO_OPS = {
   decided: new Set(), forgot: new Set(), next: 40,
   dec: [
     demoDec(11, demoNow - 1700, 'dorlov', 'Пустить клиента к nginx?', 'accept', null, 'input', { src: '198.51.100.140', dport: 443, proto: 'tcp' }, 8),
-    demoDec(12, demoNow - 2000, 'dorlov', 'Пустить клиента к службе SSH?', 'drop', demoNow + 86400 - 2000, 'input', { src: '203.0.113.47', dport: 22, proto: 'tcp' }, 12),
+    demoDec(12, demoNow - 2000, 'dorlov', 'Пустить клиента к службе SSH?', 'drop', demoNow + 86400 - 2000, 'input', { src: '203.0.113.47', dst: '192.168.56.102', dport: 22, proto: 'tcp', hook: 'input' }, 12),
     demoDec(15, demoNow - 2600, 'kmarina', 'Пустить клиента к службе SSH?', 'accept', demoNow + 3000, 'input', { src: '192.168.56.1', dport: 22, proto: 'tcp' }, 15),
-    demoDec(16, demoNow - 3100, 'kmarina', 'Пустить клиента к PostgreSQL?', 'drop', demoNow + 7200, 'input', { src: '10.10.0.77', dport: 5432, proto: 'tcp' }, 16)],
+    demoDec(16, demoNow - 3100, 'kmarina', 'Пустить клиента к PostgreSQL?', 'drop', demoNow + 7200, 'input', { src: '10.10.0.77', dst: '10.10.0.20', dport: 5432, proto: 'tcp', hook: 'forward' }, 16)],
   bl: [
     { net: '198.51.100.0/24', expires: demoNow + 5400, hits: 2186644 },
     { net: '203.0.113.47', expires: demoNow + 80000, hits: 18422, who: 'dorlov', created: demoNow - 2000, source: 'запрос №12', reason: 'перебор паролей SSH' },
@@ -2222,6 +2321,27 @@ function demoDecide(id, b) {
   const res = { prompt: id, verdict, expires: d.expires, kind: d.kind, where: d.where, blacklisted: null };
   if (b.blacklist) { res.blacklisted = demoBlPut(pr.info.src, dur, pr.title, 'запрос №' + d.prompt); res.where = 'Чёрный список → Адреса'; }
   return res;
+}
+/* одно решение для нескольких запросов; ошибка по одному не мешает остальным (поле errors) */
+function demoDecideMany(b) {
+  demoNeedOps();
+  if (!Array.isArray(b.ids) || !b.ids.length) throw new ApiError('ids — список номеров запросов', 400);
+  if (!['allow', 'deny'].includes(b.action)) throw new ApiError('решение: allow или deny', 400);
+  const done = [], errors = [];
+  for (const id of new Set(b.ids.map(Number))) {
+    try { done.push(demoDecide(id, b)); } catch (e) { if (!(e instanceof ApiError)) throw e; errors.push({ id, error: e.message }); }
+  }
+  return { done, errors };
+}
+/* чёрный список по видам: адреса, порты («адрес → порт узла»), программы и сайты (решения оператора и исключения администратора) */
+function demoBlacklist(t) {
+  const denied = demoDecisions(t, new URLSearchParams('verdict=drop'));
+  const ports = denied.filter(d => d.kind === 'input').map(d => Object.assign({}, d, { device: d.info.src || '', port: d.info.dport, proto: d.info.proto || 'tcp', target: d.info.dst || '', hook: d.info.hook || 'input' }));
+  const apps = denied.filter(d => d.kind === 'app').map(d => ({ src: 'operator', id: d.id, object: d.object, scope: 'path', user: d.info.user || '', who: d.who, created: d.created, expires: d.expires, prompt: d.prompt || null }))
+    .concat(DEMO_APPS.ex.filter(e => e.action === 'deny').map(e => ({ src: 'admin', id: e.id, object: e.value, scope: e.scope, user: '', who: e.who, created: e.created, expires: null, prompt: null })));
+  const sites = denied.filter(d => d.kind === 'domain').map(d => ({ src: 'operator', id: d.id, object: d.object, who: d.who, created: d.created, expires: d.expires, prompt: d.prompt || null }))
+    .concat(DEMO_SITES.ex.filter(e => e.action === 'deny').map(e => ({ src: 'admin', id: e.id, object: e.name, who: e.who, created: e.created, expires: null, prompt: null })));
+  return { items: DEMO_OPS.bl.map(i => Object.assign({}, i)), ports, apps, sites, denied };
 }
 function demoForget(did) {
   demoNeedOps();
@@ -2355,6 +2475,7 @@ function demoHandle(method, p, q, body) {
     if (p === '/api/apps/trust/delete') { DEMO_APPS.ex = DEMO_APPS.ex.filter(e => e.id !== body.id); return {}; }
     if (p === '/api/apps/rules') { asList(body.items).forEach(i => { if (i.path) DEMO_APPS.rules.push(i.path); }); toast('демо: правила не применяются', 'info'); return { status: 'pending' }; }
     if (p.startsWith('/api/domains')) return demoSitePost(p, body || {});
+    if (method === 'POST' && p === '/api/prompts/decide') return demoDecideMany(body || {});
     const mp = /^\/api\/prompts\/(.+)$/.exec(p);
     if (method === 'POST' && mp) return demoDecide(decodeURIComponent(mp[1]), body || {});
     const md = /^\/api\/decisions\/(\d+)$/.exec(p);
@@ -2393,9 +2514,9 @@ function demoHandle(method, p, q, body) {
     case '/api/apps': return demoApps(t);
     case '/api/domains': return demoSites(t);
     case '/api/domains/check': return demoSiteCheck(q.get('name'));
-    case '/api/prompts': return { ttl: 120, prompts: QS.get('mode') === 'strict' ? [] : demoPrompts(t) };
+    case '/api/prompts': return { keep: 604800, prompts: QS.get('mode') === 'strict' ? [] : demoPrompts(t) };
     case '/api/decisions': return { decisions: demoDecisions(t, q) };
-    case '/api/blacklist': return { items: DEMO_OPS.bl.map(i => Object.assign({}, i)), denied: demoDecisions(t, new URLSearchParams('verdict=drop')) };
+    case '/api/blacklist': return demoBlacklist(t);
     case '/api/journal': return demoJournal(t, q);
     case '/api/audit': return { audit: [
       { id: 6, ts: t - 120, who: 'dorlov', action: 'rules.apply', details: 'v42, подтверждение 60 с' },
@@ -2561,11 +2682,18 @@ function demoApps(t) {
   };
 }
 function demoPrompts(t) {
+  /* рассылка ботнета: подбор SSH с разных адресов (id 4–12); у каждого свои число попыток и время */
+  const ssh = (id, ip, hits, first, last) => ({ id, created: t - first, last: t - last, hits, kind: 'input', title: 'Пустить клиента к службе SSH?', info: { src: ip, sport: 40000 + id * 713, dst: '192.168.56.102', dport: 22, proto: 'tcp', hook: 'input', comm: 'sshd', pid: 812, ifname: 'enp0s3', rule: 'input №6' } });
   return [
-    { id: 'p1', created: t - 6, last: t - 6, hits: 3, kind: 'input', title: 'Пустить клиента к службе SSH?', info: { src: '203.0.113.47', sport: 51822, dst: '192.168.56.102', dport: 22, proto: 'tcp', comm: 'sshd', pid: 812, ifname: 'enp0s3', rule: 'input №6' } },
-    { id: 'p2', created: t - 9, last: t - 9, hits: 1, kind: 'app', title: '/usr/bin/curl (danila) выходит в сеть', info: { path: '/usr/bin/curl', user: 'danila', pid: 5127, dst: '93.184.216.34', dport: 443, proto: 'tcp', sha256: '9c1e7b…d2a04f', rule: 'output №5' } },
-    { id: 'p3', created: t - 41, last: t - 41, hits: 2, kind: 'input', title: 'Пустить клиента к PostgreSQL?', info: { src: '10.10.0.31', sport: 60114, dst: '192.168.56.102', dport: 5432, proto: 'tcp', comm: 'postgres', ifname: 'enp0s9' } }
-  ].filter(p => !DEMO_OPS.decided.has(String(p.id)));
+    { id: 1, created: t - 640, last: t - 6, hits: 9, kind: 'input', title: 'Пустить клиента к службе SSH?', info: { src: '203.0.113.47', sport: 51822, dst: '192.168.56.102', dport: 22, proto: 'tcp', hook: 'input', comm: 'sshd', pid: 812, ifname: 'enp0s3', rule: 'input №6' } },
+    { id: 2, created: t - 9, last: t - 9, hits: 1, kind: 'app', title: '/usr/bin/curl (danila) выходит в сеть', info: { path: '/usr/bin/curl', comm: 'curl', user: 'danila', pid: 5127, dst: '93.184.216.34', dport: 443, proto: 'tcp', sha256: '9c1e7b…d2a04f', rule: 'output №5' } },
+    { id: 3, created: t - 3600, last: t - 41, hits: 2, kind: 'input', title: 'Пустить клиента к PostgreSQL?', info: { src: '10.10.0.31', sport: 60114, dst: '192.168.56.102', dport: 5432, proto: 'tcp', hook: 'input', comm: 'postgres', ifname: 'enp0s9' } },
+    ssh(4, '198.51.100.14', 5, 900, 25), ssh(5, '198.51.100.77', 3, 760, 60), ssh(6, '203.0.113.101', 12, 1500, 12), ssh(7, '203.0.113.102', 2, 300, 95),
+    ssh(8, '192.0.2.19', 7, 2100, 33), ssh(9, '192.0.2.64', 1, 140, 140), ssh(10, '198.18.0.5', 4, 480, 71), ssh(11, '198.18.0.6', 4, 470, 72), ssh(12, '203.0.113.230', 15, 3200, 18),
+    { id: 13, created: t - 1800, last: t - 120, hits: 3, kind: 'app', title: '/usr/bin/python3.12 (danila) выходит в сеть', info: { path: '/usr/bin/python3.12', comm: 'python3.12', user: 'danila', pid: 6044, dst: '151.101.0.223', dport: 443, proto: 'tcp', rule: 'output №5' } },
+    { id: 14, created: t - 2400, last: t - 18, hits: 6, kind: 'domain', title: '/usr/bin/firefox открывает www.gogle.com — похож на google.com (пропущена буква)', info: { domain: 'www.gogle.com', registrable: 'gogle.com', reason: 'похож на google.com (пропущена буква)', client: '/usr/bin/firefox', src: '192.168.56.102', dst: '93.184.216.34', dport: 443, proto: 'tcp', hook: 'connect', via: 'tls,dns' } },
+    { id: 15, created: t - 300, last: t - 47, hits: 2, kind: 'domain', title: '10.10.0.22 открывает free-vpn-gift.top — подозрительное имя', info: { domain: 'free-vpn-gift.top', registrable: 'free-vpn-gift.top', reason: 'подозрительное имя', client: '10.10.0.22', src: '10.10.0.22', dst: '203.0.113.90', dport: 443, proto: 'tcp', hook: 'forward', via: 'tls' } }
+  ].filter(p => !DEMO_OPS.decided.has(String(p.id))).sort((a, b) => b.last - a.last);
 }
 
 /* =====================================================================

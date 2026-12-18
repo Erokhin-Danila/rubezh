@@ -239,7 +239,7 @@ def test_prompts_and_users(env):
                   (now, now, "01" + "00" * 31))
     c = login(srv, "oper", "oper-pass-1")
     p = c.prompts()
-    assert p["ttl"] == 120 and len(p["prompts"]) == 1
+    assert p["keep"] == 7 * 86400 and "ttl" not in p and len(p["prompts"]) == 1
     r = c.decide(p["prompts"][0]["id"], "allow", 0)
     assert r["verdict"] == "accept" and r["expires"] is None
     with pytest.raises(ApiError) as e:
@@ -288,6 +288,41 @@ def test_decide_blacklist_and_decisions_filter(env):
     with pytest.raises(ApiError) as e:
         v.forget(c.decisions()["decisions"][0]["id"])
     assert e.value.status == 403
+
+
+def test_decide_many_and_blacklist_tabs(env):
+    """POST /api/prompts/decide: одно решение для нескольких запросов, ошибки по отдельным номерам; чёрный список по видам
+    (адреса и запреты «адрес → порт»); права наблюдателя."""
+    srv, fm, st = env
+    now = time.time()
+    for n, ip in ((2, "192.168.0.35"), (3, "192.168.0.36"), (4, "192.168.0.37")):
+        info = json.dumps({"src": ip, "dst": "10.0.0.1", "dport": 22, "proto": "tcp", "hook": "input"})
+        st.db.execute("INSERT INTO prompts (created, last, akey, kind, title, info, status) "
+                      "VALUES (?, ?, ?, 'input', ?, ?, 'pending')", (now, now + n, f"0{n}" + "00" * 31, f"ssh {ip}", info))
+    c = login(srv, "oper", "oper-pass-1")
+    p = c.prompts()
+    assert "ttl" not in p and p["keep"] == 7 * 86400
+    ids = [x["id"] for x in p["prompts"]]
+    assert [x["last"] for x in p["prompts"]] == sorted((x["last"] for x in p["prompts"]), reverse=True)   # новые — первыми
+    r = c.decide_many(ids + [9999], "deny", None, blacklist=True)
+    assert len(r["done"]) == 3 and [e["id"] for e in r["errors"]] == [9999] and r["errors"][0]["error"]
+    assert c.prompts()["prompts"] == []
+    bl = c.blacklist()
+    assert {i["net"] for i in bl["items"]} == {"192.168.0.35/32", "192.168.0.36/32", "192.168.0.37/32"}
+    assert len(bl["ports"]) == 3 and bl["apps"] == [] and bl["sites"] == []
+    port = bl["ports"][0]
+    assert (port["device"], port["port"], port["proto"], port["target"], port["hook"]) == (
+        "192.168.0.37", 22, "tcp", "10.0.0.1", "input")
+    assert port["where"] == "Чёрный список → Порты"
+    c.forget(port["id"])
+    assert len(c.blacklist()["ports"]) == 2
+    v = login(srv, "view", "view-pass-1")
+    with pytest.raises(ApiError) as e:
+        v.decide_many([ids[0]], "deny")
+    assert e.value.status == 403
+    with pytest.raises(ApiError) as e:
+        c.decide_many([], "deny")                                 # пустой список — ошибка запроса
+    assert e.value.status == 400
 
 
 # ---------- сайты (этап 18) ----------

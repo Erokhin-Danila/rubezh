@@ -118,9 +118,10 @@ def main() -> int:
         blocked = not connect()
         check("порт закрыт для клиента, а пинг узла проходит (адрес не в чёрном списке)", blocked and ping()
               and f"{CLIENT}/32" not in {e["net"] for e in mgr.blacklist_items()})
-        den = pnl.blacklist()["denied"]
-        check("запрет виден в «Чёрный список → Запреты по запросам»",
-              any(x.get("prompt") == p["id"] for x in den), f"запретов: {len(den)}")
+        den = pnl.blacklist()["ports"]
+        check("запрет виден в «Чёрный список → Порты» с адресом устройства",
+              any(x.get("prompt") == p["id"] and x["device"] == CLIENT and x["port"] == PORT for x in den),
+              f"запретов: {len(den)}")
         mgr.prompts.forget([x for x in mgr.prompts.decisions() if x.get("prompt") == p["id"]][0]["id"], WHO)
 
         print("3. «В чёрный список»")

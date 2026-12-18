@@ -451,8 +451,41 @@ class Panel:
 
     # ---------- чёрный список ----------
     def blacklist(self) -> dict:
-        """Адреса (карта ядра + кто/откуда/почему) и запреты по запросам (порт, программа, сайт)."""
-        return {"items": self.mgr.blacklist_items(), "denied": self.mgr.prompts.decisions(verdict="drop")}
+        """Всё, что запрещено, по видам:
+        items — адреса и подсети (карта ядра + кто/откуда/почему), весь трафик адреса;
+        ports — запреты оператора «адрес → порт узла»;
+        apps  — программы: запреты оператора и исключения администратора «запретить»;
+        sites — сайты: то же.
+        У строки apps/sites поле src: operator (снимается отменой решения) или admin (удалением исключения)."""
+        denied = self.mgr.prompts.decisions(verdict="drop")
+        ports, apps, sites = [], [], []
+        for d in denied:
+            i = d.get("info") or {}
+            if d.get("kind") == "input":
+                ports.append({**d, "device": i.get("src", ""), "port": i.get("dport"), "proto": i.get("proto", "tcp"),
+                              "target": i.get("dst", ""), "hook": i.get("hook", "input")})
+            elif d.get("kind") == "app":
+                apps.append({"src": "operator", "id": d["id"], "object": d["object"], "scope": "path",
+                             "user": i.get("user", ""), "who": d.get("who"), "created": d.get("created"),
+                             "expires": d.get("expires"), "prompt": d.get("prompt")})
+            elif d.get("kind") == "domain":
+                sites.append({"src": "operator", "id": d["id"], "object": d["object"], "who": d.get("who"),
+                              "created": d.get("created"), "expires": d.get("expires"), "prompt": d.get("prompt")})
+        try:
+            for e in self._trust().exceptions():
+                if e["action"] == "deny":
+                    apps.append({"src": "admin", "id": e["id"], "object": e["value"], "scope": e["scope"], "user": "",
+                                 "who": e["who"], "created": e["created"], "expires": None, "prompt": None})
+        except Exception:                   # noqa: BLE001 — фильтр программ недоступен: только решения оператора
+            pass
+        try:
+            for e in self._domains().exceptions():
+                if e["action"] == "deny":
+                    sites.append({"src": "admin", "id": e["id"], "object": e["name"], "who": e["who"],
+                                  "created": e["created"], "expires": None, "prompt": None})
+        except Exception:                   # noqa: BLE001
+            pass
+        return {"items": self.mgr.blacklist_items(), "ports": ports, "apps": apps, "sites": sites, "denied": denied}
 
     def blacklist_add(self, net: str, ttl: float, reason: str, who: str) -> dict:
         return self.mgr.blacklist_add(net, ttl, reason, who, "вручную")

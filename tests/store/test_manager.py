@@ -246,7 +246,23 @@ def test_prompt_expiry(env):
     mgr, st, _ = env
     mgr.prompts.on_event(ev())
     st.db.execute("UPDATE prompts SET last = last - 1000")
+    assert mgr.prompts.expire() == 0 and len(mgr.prompts.pending()) == 1     # запрос ждёт решения, а не 2 мин
+    st.db.execute("UPDATE prompts SET last = last - 8 * 86400")
     assert mgr.prompts.expire() == 1 and mgr.prompts.pending() == []
+
+
+def test_decide_many(env):
+    mgr, st, fm = env
+    pr = mgr.prompts
+    pr.blacklist = lambda net, ttl, reason, who, source: {"net": net + "/32"}
+    for i in range(5):
+        pr.on_event(ev(src=f"203.0.113.{i + 1}"))
+    ids = [p["id"] for p in pr.pending()]
+    assert len(ids) == 5 and pr.pending()[0]["info"]["src"] == "203.0.113.5"     # последние — первыми
+    r = pr.decide_many(ids[:3] + [999], "deny", "danila", None, True)
+    assert len(r["done"]) == 3 and r["errors"][0]["id"] == 999
+    assert all(x["blacklisted"] for x in r["done"]) and len(pr.pending()) == 2
+    assert pr.decide_many(ids[:1], "allow", "danila")["errors"][0]["id"] == ids[0]  # уже решён
 
 
 def test_restore_with_missing_interface(tmp_path):
@@ -289,7 +305,7 @@ def test_deny_to_blacklist_and_restore(env):
     items = mgr.blacklist_items()
     assert items[0]["source"] == f"запрос №{p['id']}" and items[0]["who"] == "oper" and "порт 22" in items[0]["reason"]
     d = pr.decisions()[0]
-    assert d["kind"] == "input" and d["object"] == "192.168.0.35 → порт 22/tcp" and d["where"] == "Чёрный список → Запреты по запросам"
+    assert d["kind"] == "input" and d["object"] == "192.168.0.35 → порт 22/tcp" and d["where"] == "Чёрный список → Порты"
     assert pr.decisions(verdict="drop") and not pr.decisions(verdict="accept")
     fm.bl.clear()                                                   # перезагрузка: карта пуста
     assert mgr.blacklist_restore() == 1 and [str(n) for n, _ in fm.bl] == ["192.168.0.35/32"]
@@ -310,7 +326,7 @@ def test_blacklist_only_for_denied_address(env):
     with pytest.raises(ValueError):
         pr.decide(app["id"], "deny", "oper", blacklist=True)       # программа запрещается своим решением
     r = pr.decide(app["id"], "deny", "oper")
-    assert r["blacklisted"] is None and r["where"] == "Чёрный список → Запреты по запросам" and not fm.bl
+    assert r["blacklisted"] is None and r["where"] == "Чёрный список → Приложения" and not fm.bl
     mgr.blacklist_add("203.0.113.0/24", 0, "скан портов", "admin")
     assert mgr.blacklist_items()[0]["source"] == "вручную"
     mgr.blacklist_del("203.0.113.0/24", "admin")

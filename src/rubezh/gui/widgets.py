@@ -1,15 +1,13 @@
-"""Общие виджеты разделов: подписи, карточки, таблица данных, переключатель, плашка сообщения, карточка запроса."""
+"""Общие виджеты разделов: подписи, карточки, таблица данных, переключатель, плашка сообщения, сведения о запросе."""
 from __future__ import annotations
 
 import html
-import time
 from dataclasses import dataclass
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QItemSelection, QItemSelectionModel, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor
-from PyQt6.QtWidgets import (QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout,
-                             QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
-                             QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QLayout, QPushButton,
+                             QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import fmt
 from .theme import COLORS, mono_font, verdict_color
@@ -206,11 +204,12 @@ def verdict_cell(v, as_action: bool = False) -> Cell:
 
 
 class DataTable(QTableWidget):
-    """Таблица только для просмотра: ширины колонок, пустое сообщение, сохранение прокрутки и выделенной
-    строки (по ключу) при обновлении; если данные не изменились, таблица не перерисовывается."""
+    """Таблица только для просмотра: ширины колонок, пустое сообщение, сохранение прокрутки и выделенных
+    строк (по ключу) при обновлении; если данные не изменились, таблица не перерисовывается.
+    multi=True — выделение нескольких строк (Ctrl, Shift), ключи выделенных даёт selected_keys()."""
 
     def __init__(self, headers: list[str], widths: list[int | None], empty: str = "Записей нет.",
-                 mono: tuple[int, ...] = (), right: tuple[int, ...] = ()):
+                 mono: tuple[int, ...] = (), right: tuple[int, ...] = (), multi: bool = False):
         super().__init__(0, len(headers))
         self.empty, self.mono_cols, self.right_cols = empty, mono, right
         self.keys: list = []
@@ -224,7 +223,8 @@ class DataTable(QTableWidget):
         self.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection if multi
+                              else QAbstractItemView.SelectionMode.SingleSelection)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setFrameShape(QFrame.Shape.NoFrame)
@@ -239,18 +239,39 @@ class DataTable(QTableWidget):
                 self.setColumnWidth(i, w)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
+    def set_empty(self, text: str) -> None:
+        """Сообщение для пустой таблицы (меняется по состоянию: «Загрузка…», «Очередь пуста.»)."""
+        if text != self.empty:
+            self.empty = text
+            self._sig = None
+
+    def selected_keys(self) -> list:
+        """Ключи выделенных строк в порядке строк таблицы."""
+        sm = self.selectionModel()
+        rows = sorted({i.row() for i in sm.selectedRows()}) if sm else []
+        return [self.keys[r] for r in rows if r < len(self.keys)]
+
     def selected_key(self):
-        rows = self.selectionModel().selectedRows() if self.selectionModel() else []
-        if rows and rows[0].row() < len(self.keys):
-            return self.keys[rows[0].row()]
-        return None
+        keys = self.selected_keys()
+        return keys[0] if keys else None
+
+    def select_keys(self, keys) -> None:
+        """Выделить строки с этими ключами (остальное выделение снимается)."""
+        want = set(keys)
+        sel = QItemSelection()
+        last = self.columnCount() - 1
+        for r, k in enumerate(self.keys):
+            if k in want:
+                sel.select(self.model().index(r, 0), self.model().index(r, last))
+        self.selectionModel().select(sel, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                                     | QItemSelectionModel.SelectionFlag.Rows)
 
     def set_rows(self, rows: list[list], keys: list | None = None) -> None:
         sig = repr((rows, keys))
         if sig == self._sig:
             return
         self._sig = sig
-        old = self.selected_key()
+        old = self.selected_keys()
         scroll = self.verticalScrollBar().value()
         self.setUpdatesEnabled(False)
         self.blockSignals(True)
@@ -271,8 +292,10 @@ class DataTable(QTableWidget):
             for r, row in enumerate(rows):
                 for c, cell in enumerate(row):
                     self.setItem(r, c, self._item(c, cell))
-        if old is not None and old in self.keys:
-            self.selectRow(self.keys.index(old))
+        if len(old) == 1 and old[0] in self.keys:
+            self.selectRow(self.keys.index(old[0]))
+        elif old:
+            self.select_keys(old)
         self.blockSignals(False)
         self.verticalScrollBar().setValue(scroll)
         self.setUpdatesEnabled(True)
@@ -293,37 +316,7 @@ class DataTable(QTableWidget):
         return it
 
 
-# ---------- карточка запроса «разрешить / запретить» ----------
-# Кнопка: (подпись, action, duration, стиль, blacklist). Набор зависит от вида запроса (prompt.kind):
-# «input» — адрес и порт, «app» — программа, «domain» — сайт. Запрет всегда точечный (порт, программа, сайт);
-# весь адрес источника в чёрный список вносится отдельной кнопкой и только для входящих/транзитных.
-BL_TIP = "Внести {src} в чёрный список: отбрасываются все его пакеты, на любой порт"
-PROMPT_BUTTONS_PAGE = {
-    "input": [("Разрешить один раз", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
-              ("Запретить порт", "deny", None, "drop", False), ("Запретить на час", "deny", 3600, "drop", False),
-              ("В чёрный список", "deny", None, "drop-solid", True)],
-    "app": [("Разрешить один раз", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
-            ("Запретить программу", "deny", None, "drop", False), ("Запретить на час", "deny", 3600, "drop-solid", False)],
-    "domain": [("Разрешить один раз", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
-               ("Запретить сайт", "deny", None, "drop", False), ("Запретить на час", "deny", 3600, "drop-solid", False)],
-}
-PROMPT_BUTTONS_DIALOG = {
-    "input": [("Разрешить однократно", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
-              ("Запретить порт", "deny", None, "drop", False), ("В чёрный список", "deny", None, "drop-solid", True)],
-    "app": [("Разрешить однократно", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
-            ("Запретить программу", "deny", None, "drop-solid", False)],
-    "domain": [("Разрешить однократно", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
-               ("Запретить сайт", "deny", None, "drop-solid", False)],
-}
-
-
-def prompt_buttons(buttons, kind) -> list:
-    """Набор кнопок для вида запроса; список (без разбивки по видам) возвращается как есть."""
-    if isinstance(buttons, dict):
-        return buttons.get(kind) or buttons["input"]
-    return buttons
-
-
+# ---------- сведения о запросе ----------
 def prompt_rows(p: dict) -> list[tuple[str, str]]:
     """Строки «подпись — значение» запроса: программа, PID, пользователь, направление, адрес, протокол."""
     i = p.get("info") or {}
@@ -363,80 +356,13 @@ def prompt_rows(p: dict) -> list[tuple[str, str]]:
     return rows
 
 
-class PromptCard(QFrame):
-    """Запрос оператору: заголовок, сведения, обратный отсчёт до ttl и кнопки решения."""
-
-    decided = pyqtSignal(int, str, object, bool)      # id запроса, allow/deny, duration, в чёрный список
-
-    def __init__(self, prompt: dict, ttl: float, buttons, now=time.time, enabled: bool = True,
-                 tip: str = ""):
-        super().__init__()
-        self.setObjectName("pcard")
-        self.prompt, self.ttl, self.now = prompt, ttl, now
-        self.end = prompt["last"] + ttl
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(8)
-        kind = fmt.KIND.get(prompt.get("kind"), prompt.get("kind") or "Запрос")
-        hits = prompt.get("hits") or 1
-        head = f"◆ {kind}" + (f" · повторов: {hits}" if hits > 1 else "")
-        lay.addWidget(label(head, "small", color=COLORS["ask"]))
-        lay.addWidget(label(prompt.get("title") or "Запрос соединения", "h3", wrap=True))
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(3)
-        for n, (k, v) in enumerate(prompt_rows(prompt)):
-            grid.addWidget(label(k, "small"), n, 0, Qt.AlignmentFlag.AlignTop)
-            grid.addWidget(label(v, mono=True, wrap=True, selectable=True), n, 1)
-        grid.setColumnStretch(1, 1)
-        lay.addLayout(grid)
-        self.left = label("", "muted")
-        self.bar = QProgressBar()
-        self.bar.setRange(0, int(ttl))
-        self.bar.setTextVisible(False)
-        lay.addWidget(self.left)
-        lay.addWidget(self.bar)
-        self.buttons: list[QPushButton] = []
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        src = (prompt.get("info") or {}).get("src") or "адрес источника"
-        for text, action, duration, variant, bl in prompt_buttons(buttons, prompt.get("kind")):
-            b = button(text, variant, BL_TIP.format(src=src) if bl else "")
-            b.setEnabled(enabled)
-            if tip and not enabled:
-                b.setToolTip(tip)
-            b.clicked.connect(lambda _=False, a=action, d=duration, k=bl:
-                              self.decided.emit(int(self.prompt["id"]), a, d, k))
-            row.addWidget(b)
-            self.buttons.append(b)
-        row.addStretch(1)
-        lay.addLayout(row)
-        self.tick()
-
-    def remaining(self) -> int:
-        return max(0, int(self.end - self.now() + 0.999))
-
-    def tick(self) -> int:
-        left = self.remaining()
-        self.left.setText(f"Осталось {left} с до срабатывания политики")
-        self.bar.setValue(min(left, self.bar.maximum()))
-        return left
-
-    def set_busy(self, busy: bool) -> None:
-        for b in self.buttons:
-            b.setEnabled(not busy)
-
-
 # ---------- решения оператора (вид, срок) и блок «решения по программам / сайтам» ----------
 DEC_KIND = {"input": "адрес и порт", "app": "программа", "domain": "сайт"}
 
 
-DENY_WHERE = "Чёрный список → Запреты по запросам"          # запрет по порту, программе или сайту — вкладка раздела
-
-
 def dec_where(d: dict) -> str:
-    """Где видно решение: разрешённое — по полю where службы, запрещённое — в «Чёрный список → Запреты по запросам»."""
-    return DENY_WHERE if d.get("verdict") == "drop" else (d.get("where") or "—")
+    """Где видно решение (поле where службы): «Чёрный список → Порты / Приложения / Сайты», «Соединения» и т. д."""
+    return d.get("where") or "—"
 
 
 def dec_until(d: dict) -> str:
@@ -450,14 +376,22 @@ def dec_object(d: dict) -> Cell:
 
 def dec_done_text(res: dict, action: str, duration) -> str:
     """Сообщение после решения по ответу службы: «Запрещено; 192.168.0.35/32 — в чёрном списке»."""
-    if action == "allow":
-        text = "Разрешено всегда" if duration == 0 else "Разрешено один раз"
-    else:
-        text = "Запрещено на час" if duration == 3600 else "Запрещено"
+    text = ("Разрешено всегда" if duration == 0 else "Разрешено один раз") if action == "allow" else "Запрещено"
     if res.get("blacklisted"):
         return f"{text}; {res['blacklisted']} — в чёрном списке"
-    where = DENY_WHERE if action == "deny" else res.get("where")
+    where = res.get("where")
     return text + (f" · видно: {where}" if where else "")
+
+
+def decide_many_text(res: dict, action: str, duration, blacklist: bool = False) -> tuple[str, str]:
+    """Итог массового решения: («Запрещено: 35, ошибок: 2 — текст первой ошибки», вид уведомления ok/err)."""
+    done, errors = res.get("done") or [], res.get("errors") or []
+    word = ("Разрешено всегда" if duration == 0 else "Разрешено один раз") if action == "allow" else (
+        "Внесено в чёрный список" if blacklist else "Запрещено")
+    text = f"{word}: {len(done)}"
+    if errors:
+        text += f", ошибок: {len(errors)} — {errors[0].get('error') or 'ошибка'}"
+    return text, ("err" if errors and not done else "ok")
 
 
 class DecisionsBox(QWidget):

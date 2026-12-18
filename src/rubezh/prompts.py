@@ -19,7 +19,8 @@ from .store import Store
 ASK_KEY = struct.Struct("<BBHIQ16s")       # struct rz_ask_key
 ASK_DEC = struct.Struct("<QII")            # struct rz_ask_dec
 V_ACCEPT, V_DROP = 1, 2
-PROMPT_TTL = 120                           # запрос без ответа «истекает» (пакеты и так отброшены)
+PROMPT_KEEP = 7 * 86400                    # запрос ждёт решения, пока соединения повторяются; после недели
+                                           # тишины он удаляется из очереди (событие остаётся в журнале)
 ONCE = 60                                  # «разрешить один раз» — окно для повторной попытки
 KEEP_EVENTS = 200_000
 
@@ -52,7 +53,8 @@ def where_of(kind: str, verdict: str = "accept") -> str:
     """Где ещё видно действующее решение (кроме «Запросов»): запреты всех видов — в чёрном списке,
     разрешения — в разделе, к которому относятся."""
     if verdict == "drop":
-        return "Чёрный список → Запреты по запросам"
+        return {"input": "Чёрный список → Порты", "app": "Чёрный список → Приложения",
+                "domain": "Чёрный список → Сайты"}.get(kind, "Чёрный список")
     return {"input": "Соединения", "app": "Приложения → Исключения", "domain": "Сайты → Исключения"}.get(kind, "")
 
 
@@ -149,12 +151,25 @@ class Prompts:
     def expire(self) -> int:
         with self.store.lock:
             cur = self.store.db.execute("UPDATE prompts SET status = 'expired' WHERE status = 'pending' "
-                                        "AND last < ?", (time.time() - PROMPT_TTL,))
+                                        "AND last < ?", (time.time() - PROMPT_KEEP,))
             return cur.rowcount
 
     def pending(self) -> list[dict]:
-        rows = self.store.db.execute("SELECT * FROM prompts WHERE status = 'pending' ORDER BY id")
+        """Очередь запросов «спросить»: последние попытки — первыми."""
+        rows = self.store.db.execute("SELECT * FROM prompts WHERE status = 'pending' ORDER BY last DESC, id DESC")
         return [dict(r, info=json.loads(r["info"])) for r in rows]
+
+    def decide_many(self, ids, action: str, who: str, duration: float | None = None,
+                    blacklist: bool = False) -> dict:
+        """Одно решение сразу для нескольких запросов (например, для сотни адресов при рассылке ботнета).
+        Ошибка по одному запросу не мешает остальным: она возвращается в errors."""
+        done, errors = [], []
+        for pid in dict.fromkeys(int(i) for i in ids):
+            try:
+                done.append(self.decide(pid, action, who, duration, blacklist))
+            except (KeyError, ValueError) as e:
+                errors.append({"id": pid, "error": str(e.args[0] if e.args else e)})
+        return {"done": done, "errors": errors}
 
     def decide(self, pid: int, action: str, who: str, duration: float | None = None,
                blacklist: bool = False) -> dict:

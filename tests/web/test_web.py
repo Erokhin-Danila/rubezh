@@ -415,12 +415,15 @@ def test_prompts_blacklist_users(env):
     c = Client(srv)
     c.login("oper", "oper-pass-1")
     st_, r = c.req("GET", "/api/prompts")
-    assert st_ == 200 and r["ttl"] == 120 and len(r["prompts"]) == 1
+    assert st_ == 200 and r["keep"] == 7 * 86400 and len(r["prompts"]) == 1
     pid = r["prompts"][0]["id"]
     assert c.req("POST", f"/api/prompts/{pid}", {"action": "allow", "blacklist": True})[0] == 400
     st_, r = c.req("POST", f"/api/prompts/{pid}", {"action": "allow", "duration": 0})
     assert st_ == 200 and r["verdict"] == "accept" and r["expires"] is None
     assert c.req("POST", f"/api/prompts/{pid}", {"action": "deny"})[0] == 400   # уже решён
+    st_, r = c.req("POST", "/api/prompts/decide", {"ids": [pid, 777], "action": "deny"})
+    assert st_ == 200 and r["done"] == [] and {e["id"] for e in r["errors"]} == {pid, 777}
+    assert c.req("POST", "/api/prompts/decide", {"ids": "x", "action": "deny"})[0] == 400
     st_, r = c.req("GET", "/api/decisions")
     did = r["decisions"][0]["id"]
     assert c.req("DELETE", f"/api/decisions/{did}")[0] == 200
@@ -430,6 +433,7 @@ def test_prompts_blacklist_users(env):
     assert c.req("POST", "/api/blacklist", {"net": "не-адрес"})[0] == 400
     bl = c.req("GET", "/api/blacklist")[1]
     assert bl["items"][0]["net"] == "198.51.100.0/24" and bl["items"][0]["who"] == "oper" and "denied" in bl
+    assert bl["ports"] == [] and bl["apps"] == [] and bl["sites"] == []
     assert c.req("DELETE", "/api/blacklist?net=198.51.100.0%2F24")[0] == 200
     assert c.req("DELETE", "/api/blacklist?net=198.51.100.0%2F24")[0] == 400
     # пользователи (admin)

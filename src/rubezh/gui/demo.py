@@ -14,7 +14,7 @@ import zlib
 from .client import ApiError
 
 HOOKS = ("input", "forward", "output", "connect")
-PROMPT_TTL = 120
+PROMPT_KEEP = 7 * 86400                      # запрос ждёт решения (как на службе), без истечения за минуты
 VERDICT_WORD = re.compile(r"\b(accept|drop|reject|ask)\b")
 
 # цепочка → (заголовок, [(условие, вердикт, пакетов, комментарий)])
@@ -182,6 +182,8 @@ MAX_IMPORT = 20 * 1024 * 1024
 
 
 KIND_WHERE = {"input": "Соединения", "app": "Приложения → Исключения", "domain": "Сайты → Исключения"}
+KIND_WHERE_DROP = {"input": "Чёрный список → Порты", "app": "Чёрный список → Приложения",
+                   "domain": "Чёрный список → Сайты"}
 
 
 def dec_object(kind: str, info: dict, title: str = "") -> str:
@@ -267,36 +269,65 @@ class DemoClient:
         self.xdp_on = ["enp0s3"]
         self.cgroup_on = True
         self.app_ex = [{"id": 1, "scope": "folder", "value": "/opt/monitor/", "action": "allow", "who": "dorlov",
-                        "created": t - 7200}]
+                        "created": t - 7200},
+                       {"id": 2, "scope": "folder", "value": "/tmp/", "action": "deny", "who": "dorlov",
+                        "created": t - 50000}]
         self.prompts_ = [
-            {"id": 1, "created": t - 6, "last": t - 6, "hits": 3, "kind": "input",
+            {"id": 1, "created": t - 640, "last": t - 6, "hits": 9, "kind": "input",
              "title": "Пустить клиента к службе SSH?",
              "info": {"src": "203.0.113.47", "sport": 51822, "dst": "192.168.56.102", "dport": 22, "proto": "tcp",
-                      "comm": "sshd", "pid": 812, "ifname": "enp0s3", "rule": "input №6"}},
+                      "hook": "input", "comm": "sshd", "pid": 812, "ifname": "enp0s3", "rule": "input №6"}},
             {"id": 2, "created": t - 9, "last": t - 9, "hits": 1, "kind": "app",
              "title": "/usr/bin/curl (danila) выходит в сеть",
              "info": {"path": "/usr/bin/curl", "comm": "curl", "user": "danila", "uid": 1000, "pid": 5127,
                       "dst": "93.184.216.34", "dport": 443, "proto": "tcp", "sha256": "9c1e7b…d2a04f",
                       "rule": "output №5"}},
-            {"id": 3, "created": t - 41, "last": t - 41, "hits": 2, "kind": "input",
+            {"id": 3, "created": t - 3600, "last": t - 41, "hits": 2, "kind": "input",
              "title": "Пустить клиента к PostgreSQL?",
              "info": {"src": "10.10.0.31", "sport": 60114, "dst": "192.168.56.102", "dport": 5432, "proto": "tcp",
-                      "comm": "postgres", "ifname": "enp0s9"}}]
-        self.next_prompt = 4
+                      "hook": "input", "comm": "postgres", "ifname": "enp0s9"}}]
+        # рассылка ботнета: подбор SSH с разных адресов (id 4–12), для каждого — свой запрос и своё число попыток
+        for n, (ip, hits, first, last) in enumerate((
+                ("198.51.100.14", 5, 900, 25), ("198.51.100.77", 3, 760, 60), ("203.0.113.101", 12, 1500, 12),
+                ("203.0.113.102", 2, 300, 95), ("192.0.2.19", 7, 2100, 33), ("192.0.2.64", 1, 140, 140),
+                ("198.18.0.5", 4, 480, 71), ("198.18.0.6", 4, 470, 72), ("203.0.113.230", 15, 3200, 18))):
+            self.prompts_.append(
+                {"id": 4 + n, "created": t - first, "last": t - last, "hits": hits, "kind": "input",
+                 "title": "Пустить клиента к службе SSH?",
+                 "info": {"src": ip, "sport": 40000 + n * 713, "dst": "192.168.56.102", "dport": 22, "proto": "tcp",
+                          "hook": "input", "comm": "sshd", "pid": 812, "ifname": "enp0s3", "rule": "input №6"}})
+        self.prompts_ += [
+            {"id": 13, "created": t - 1800, "last": t - 120, "hits": 3, "kind": "app",
+             "title": "/usr/bin/python3.12 (danila) выходит в сеть",
+             "info": {"path": "/usr/bin/python3.12", "comm": "python3.12", "user": "danila", "uid": 1000, "pid": 6044,
+                      "dst": "151.101.0.223", "dport": 443, "proto": "tcp", "rule": "output №5"}},
+            {"id": 14, "created": t - 2400, "last": t - 18, "hits": 6, "kind": "domain",
+             "title": "/usr/bin/firefox открывает www.gogle.com — похож на google.com (пропущена буква)",
+             "info": {"domain": "www.gogle.com", "registrable": "gogle.com",
+                      "reason": "похож на google.com (пропущена буква)", "client": "/usr/bin/firefox",
+                      "src": "192.168.56.102", "dst": "93.184.216.34", "dport": 443, "proto": "tcp",
+                      "hook": "connect", "via": "tls,dns"}},
+            {"id": 15, "created": t - 300, "last": t - 47, "hits": 2, "kind": "domain",
+             "title": "10.10.0.22 открывает free-vpn-gift.top — содержит слово «free»",
+             "info": {"domain": "free-vpn-gift.top", "registrable": "free-vpn-gift.top",
+                      "reason": "подозрительное имя", "client": "10.10.0.22", "src": "10.10.0.22",
+                      "dst": "203.0.113.90", "dport": 443, "proto": "tcp", "hook": "forward", "via": "tls"}}]
+        self.next_prompt = 16
         self.decisions_ = [
             self._dec(11, t - 1700, "dorlov", "Пустить клиента к nginx?", "accept", None, "input",
                       {"src": "198.51.100.140", "dport": 443, "proto": "tcp"}, 8),
             self._dec(12, t - 2000, "dorlov", "Пустить клиента к службе SSH?", "drop", t + 86400 - 2000, "input",
-                      {"src": "203.0.113.47", "dport": 22, "proto": "tcp"}, 12),
+                      {"src": "203.0.113.47", "dst": "192.168.56.102", "dport": 22, "proto": "tcp", "hook": "input"}, 12),
             self._dec(15, t - 2600, "kmarina", "Пустить клиента к службе SSH?", "accept", t + 3000, "input",
                       {"src": "192.168.56.1", "dport": 22, "proto": "tcp"}, 15),
             self._dec(16, t - 3100, "kmarina", "Пустить клиента к PostgreSQL?", "drop", t + 7200, "input",
-                      {"src": "10.10.0.77", "dport": 5432, "proto": "tcp"}, 16)]
+                      {"src": "10.10.0.77", "dst": "10.10.0.20", "dport": 5432, "proto": "tcp", "hook": "forward"}, 16)]
         self.next_decision = 40
         self.forgotten: set[int] = set()
         # сайты (этап 18)
         self.sites_on, self.noquic, self.nodoh = True, True, False
-        self.site_ex = [{"id": 1, "name": "vk.com", "action": "allow", "who": "dorlov", "created": t - 5000}]
+        self.site_ex = [{"id": 1, "name": "vk.com", "action": "allow", "who": "dorlov", "created": t - 5000},
+                        {"id": 2, "name": "casino-bonus.top", "action": "deny", "who": "dorlov", "created": t - 30000}]
         self.site_prot = [{"id": 1, "name": "zavod-rubezh.ru", "who": "dorlov", "created": t - 86400 * 3}]
         self.site_src = [dict(s, updated=t - s["age"] if s["age"] else None) for s in SITE_SOURCES]
         self.site_dec = {s[1]: (s[11], s[12]) for s in SITES if s[11]}      # основной домен → (решение, id)
@@ -341,7 +372,7 @@ class DemoClient:
         """Решение оператора в форме /api/decisions: вид, подробности, объект и «где видно»."""
         return {"id": did, "created": created, "who": who, "akey": f"{kind}:{did}", "title": title, "verdict": verdict,
                 "expires": expires, "kind": kind, "info": info, "object": dec_object(kind, info, title),
-                "where": KIND_WHERE.get(kind, ""), "prompt": prompt}
+                "where": (KIND_WHERE_DROP if verdict == "drop" else KIND_WHERE).get(kind, ""), "prompt": prompt}
 
     @staticmethod
     def _rules_text(listing: bool = False) -> str:
@@ -772,10 +803,9 @@ class DemoClient:
     def prompts(self) -> dict:
         t = time.time()
         with self.lock:
-            for p in self.prompts_:                    # в демо запросы не истекают
-                if t - p["last"] > PROMPT_TTL - 15:
-                    p["last"] = t - 6
-            return {"ttl": PROMPT_TTL, "prompts": [] if self.mode == "strict" else [dict(p) for p in self.prompts_]}
+            self.prompts_ = [p for p in self.prompts_ if t - p["last"] < PROMPT_KEEP]
+            lst = sorted(self.prompts_, key=lambda p: (-p["last"], -p["id"]))      # последние попытки — первыми
+            return {"keep": PROMPT_KEEP, "prompts": [] if self.mode == "strict" else [dict(p) for p in lst]}
 
     def _all_decisions(self) -> list[dict]:
         """Все действующие решения: принятые в демо, а также решения, привязанные к программам и сайтам из примеров."""
@@ -797,8 +827,27 @@ class DemoClient:
 
     def blacklist(self) -> dict:
         with self.lock:
-            return {"items": [dict(i) for i in self.bl],
-                    "denied": [dict(d) for d in self._all_decisions() if d["verdict"] == "drop"]}
+            denied = [dict(d) for d in self._all_decisions() if d["verdict"] == "drop"]
+            ports, apps, sites = [], [], []
+            for d in denied:
+                i = d["info"]
+                if d["kind"] == "input":
+                    ports.append(dict(d, device=i.get("src", ""), port=i.get("dport"), proto=i.get("proto", "tcp"),
+                                      target=i.get("dst", ""), hook=i.get("hook", "input")))
+                elif d["kind"] == "app":
+                    apps.append({"src": "operator", "id": d["id"], "object": d["object"], "scope": "path",
+                                 "user": i.get("user", ""), "who": d["who"], "created": d["created"],
+                                 "expires": d["expires"], "prompt": d["prompt"] or None})
+                elif d["kind"] == "domain":
+                    sites.append({"src": "operator", "id": d["id"], "object": d["object"], "who": d["who"],
+                                  "created": d["created"], "expires": d["expires"], "prompt": d["prompt"] or None})
+            apps += [{"src": "admin", "id": e["id"], "object": e["value"], "scope": e["scope"], "user": "",
+                      "who": e["who"], "created": e["created"], "expires": None, "prompt": None}
+                     for e in self.app_ex if e["action"] == "deny"]
+            sites += [{"src": "admin", "id": e["id"], "object": e["name"], "who": e["who"], "created": e["created"],
+                       "expires": None, "prompt": None} for e in self.site_ex if e["action"] == "deny"]
+            return {"items": [dict(i) for i in self.bl], "ports": ports, "apps": apps, "sites": sites,
+                    "denied": denied}
 
     def journal(self, kind: str | None = None, verdict: str | None = None, q: str | None = None,
                 hook: str | None = None, limit: int = 200, after: int = 0) -> dict:
@@ -1011,6 +1060,19 @@ class DemoClient:
                 self._bl_put(net, duration, p["title"], f"запрос №{pid}")
                 res["blacklisted"], res["where"] = net, "Чёрный список → Адреса"
             return res
+
+    def decide_many(self, ids, action: str, duration: float | None = None, blacklist: bool = False) -> dict:
+        """Одно решение для нескольких запросов; ошибка по одному не мешает остальным (поле errors)."""
+        self._need("operator")
+        if action not in ("allow", "deny"):
+            raise ApiError(400, "решение: allow или deny")
+        done, errors = [], []
+        for pid in dict.fromkeys(int(i) for i in ids):
+            try:
+                done.append(self.decide(pid, action, duration, blacklist))
+            except ApiError as e:
+                errors.append({"id": pid, "error": e.message})
+        return {"done": done, "errors": errors}
 
     def _bl_put(self, net: str, ttl: float, reason: str, source: str) -> None:
         """Запись чёрного списка с автором, временем и источником (вызывать под self.lock)."""

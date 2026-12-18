@@ -375,6 +375,15 @@ class ApiClient:
     def forget(self, did: int) -> dict:
         return self.delete(f"/api/decisions/{int(did)}")
 
+    def decide_many(self, ids, action: str, duration: float | None = None, blacklist: bool = False) -> dict:
+        """Одно решение для нескольких запросов: {done: [...], errors: [{id, error}]}."""
+        body: dict = {"ids": [int(i) for i in ids], "action": action}
+        if duration is not None:
+            body["duration"] = duration
+        if blacklist:
+            body["blacklist"] = True
+        return self.post("/api/prompts/decide", body)
+
     def blacklist(self) -> dict:
         return self.get("/api/blacklist")
 

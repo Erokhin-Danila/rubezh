@@ -1,59 +1,20 @@
-"""Значок в трее и всплывающие запросы «Разрешить / Запретить» (Т4).
+"""Значок в трее: режим работы и число запросов, ожидающих решения.
 
-Пока приложение запущено, раз в 2 с опрашивается /api/prompts; на каждый новый запрос поверх всех
-окон показывается немодальное окно с обратным отсчётом до ttl. Без системного трея (isSystemTrayAvailable()
-ложно) значка нет, но окна запросов показываются всё равно.
+Пока приложение запущено, раз в 2 с опрашивается /api/prompts; число запросов показывается в подсказке значка
+(«Рубеж — ожидают решения: N»). Всплывающих окон и уведомлений на каждый запрос нет: запросы копятся в разделе
+«Запросы» главного окна, где оператор разбирает их спокойно и сразу для нескольких адресов.
 """
 from __future__ import annotations
 
-import time
-
-from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QActionGroup, QGuiApplication
-from PyQt6.QtWidgets import QDialog, QMenu, QSystemTrayIcon, QVBoxLayout
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+from PyQt6.QtGui import QActionGroup
+from PyQt6.QtWidgets import QMenu, QSystemTrayIcon
 
 from . import fmt, worker
 from .client import ApiError
 from .theme import app_icon
-from .widgets import PROMPT_BUTTONS_DIALOG, PromptCard, label
 
 POLL_MS = 2000
-
-
-class PromptDialog(QDialog):
-    """Немодальное окно запроса: программа, PID, пользователь, направление, адрес, протокол, отсчёт до ttl."""
-
-    decided = pyqtSignal(int, str, object, bool)      # id запроса, allow/deny, duration, в чёрный список
-
-    def __init__(self, prompt: dict, ttl: float, now=time.time):
-        super().__init__(None, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint
-                         | Qt.WindowType.WindowCloseButtonHint)
-        self.prompt_id = int(prompt["id"])
-        self.setWindowTitle("Рубеж — запрос соединения")
-        self.setWindowIcon(app_icon())
-        self.setModal(False)
-        self.setMinimumWidth(520)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 14, 14, 14)
-        lay.setSpacing(8)
-        self.card = PromptCard(prompt, ttl, PROMPT_BUTTONS_DIALOG, now)
-        self.card.decided.connect(self.decided)
-        lay.addWidget(self.card)
-        self.error = label("", "error", wrap=True)
-        self.error.hide()
-        lay.addWidget(self.error)
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self._tick)
-        self.timer.start(1000)
-
-    def _tick(self) -> None:
-        if self.card.tick() <= 0:                      # время вышло: сработала политика цепочки
-            self.close()
-
-    def show_error(self, text: str) -> None:
-        self.card.set_busy(False)
-        self.error.setText(text)
-        self.error.show()
 
 
 class TrayService(QObject):
@@ -65,8 +26,7 @@ class TrayService(QObject):
         self.client = None
         self.role = "viewer"
         self.mode = None
-        self.seen: set[int] = set()
-        self.dialogs: dict[int, PromptDialog] = {}
+        self.pending = 0
         self.polling = False
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
@@ -109,17 +69,15 @@ class TrayService(QObject):
     # ---------- сеанс ----------
     def attach(self, client, role: str) -> None:
         self.client, self.role = client, role
-        self.seen.clear()
         self._update_menu()
         self.timer.start(POLL_MS)
         self.poll()
 
     def detach(self) -> None:
         self.timer.stop()
-        self.client, self.mode = None, None
-        for d in list(self.dialogs.values()):
-            d.close()
-        self.dialogs.clear()
+        self.client, self.mode, self.pending = None, None, 0
+        if self.tray:
+            self.tray.setToolTip("Рубеж")
         self._update_menu()
 
     def stop(self) -> None:
@@ -156,53 +114,10 @@ class TrayService(QObject):
 
     def on_data(self, prompts: dict, status: dict) -> None:
         self.mode = status.get("mode")
-        ttl = float(prompts.get("ttl") or 120)
-        pending = {int(p["id"]): p for p in prompts.get("prompts") or []}
-        n = len(pending)
+        self.pending = len(prompts.get("prompts") or [])
         if self.tray:
-            self.tray.setToolTip("Рубеж" + (f" — ожидают решения: {n}" if n else ""))
+            self.tray.setToolTip("Рубеж" + (f" — ожидают решения: {self.pending}" if self.pending else ""))
         self._update_menu()
-        for pid, d in list(self.dialogs.items()):      # решено в другом месте или истекло
-            if pid not in pending:
-                d.close()
-        if not fmt.can(self.role, "ops") or self.mode == "strict":
-            return
-        for pid, p in pending.items():
-            if pid not in self.seen:
-                self.seen.add(pid)
-                self.show_prompt(p, ttl)
-
-    def show_prompt(self, p: dict, ttl: float) -> None:
-        d = PromptDialog(p, ttl, self.client.now)
-        d.decided.connect(lambda pid, action, duration, bl, dlg=d: self.decide(pid, action, duration, dlg, bl))
-        d.finished.connect(lambda _=0, pid=d.prompt_id, dlg=d: self._closed(pid, dlg))
-        self.dialogs[d.prompt_id] = d
-        d.adjustSize()
-        screen = QGuiApplication.primaryScreen()
-        if screen:
-            g, n = screen.availableGeometry(), len(self.dialogs) - 1
-            d.move(g.right() - d.width() - 24 - 28 * n, g.top() + 48 + 28 * n)
-        d.show()
-        d.raise_()
-        d.activateWindow()
-
-    def _closed(self, pid: int, dlg: PromptDialog) -> None:
-        if self.dialogs.get(pid) is dlg:
-            del self.dialogs[pid]
-        dlg.timer.stop()
-        dlg.deleteLater()
-
-    def decide(self, pid: int, action: str, duration, dlg: PromptDialog, blacklist: bool = False) -> None:
-        c = self.client
-        dlg.card.set_busy(True)
-
-        def err(e):
-            if isinstance(e, ApiError) and e.status == 400:
-                dlg.close()                            # уже решён или истёк
-            else:
-                dlg.show_error(e.message if isinstance(e, ApiError) else str(e))
-
-        worker.call(lambda: c.decide(pid, action, duration, blacklist), lambda _: dlg.close(), err)
 
     # ---------- режим работы из меню ----------
     def set_mode(self, mode: str) -> None:

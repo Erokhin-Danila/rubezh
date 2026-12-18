@@ -360,7 +360,7 @@ class OverviewPage(Page):
 
     def render_pending(self) -> None:
         clear_layout(self.pend_lay)
-        lst = sorted((self.prompts or {}).get("prompts") or [], key=lambda p: p["last"])
+        lst = sorted((self.prompts or {}).get("prompts") or [], key=lambda p: -p["last"])
         head = QHBoxLayout()
         head.addWidget(label("Ожидают решения", "h2"))
         head.addStretch(1)
