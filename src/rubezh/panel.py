@@ -208,18 +208,50 @@ class Panel:
         now = maps.boot_now_ns()
         with self.open_maps() as m:
             conns = self._conns(m)
+        allowed = self._allowed_index()
         out = []
         for c in sorted(conns, key=lambda c: -c.last):
             proto = ct.PROTOS.get(c.proto, str(c.proto))
             path = events.exe_of(c.pid) if c.pid else ""
+            site = self._domains().name_of(str(c.dst)) if c.hook != 1 else ""
             out.append({"proto": proto, "hook": ct.HOOKS.get(c.hook, "?"),
                         "src": hostport(c.src, c.sport, proto), "dst": hostport(c.dst, c.dport, proto),
                         "state": c.state, "tcp": ct.TCP_STATES.get(c.tcp_state, "-") if c.proto == 6 else "",
                         "pkts": sum(c.pkts), "bytes": sum(c.bytes),
                         "age": round((now - c.created) / 1e9), "idle": round((now - c.last) / 1e9),
                         "pid": c.pid, "prog": os.path.basename(path) if path else "",
-                        "site": self._domains().name_of(str(c.dst)) if c.hook != 1 else ""})
+                        "site": site, "decision": self._allowed_by(allowed, c, proto, path, site)})
         return {"conns": out}
+
+    def _allowed_index(self) -> dict:
+        """Действующие разрешения оператора: (адрес источника, порт) / путь программы / имя сайта → решение."""
+        idx: dict = {"input": {}, "app": {}, "domain": {}}
+        for d in self.mgr.prompts.decisions(verdict="accept"):
+            i, k = d["info"], d.get("kind")
+            short = {"id": d["id"], "who": d["who"], "expires": d["expires"], "object": d["object"]}
+            if k == "input" and i.get("src"):
+                idx["input"][(str(i["src"]), int(i.get("dport") or 0))] = short
+            elif k == "app" and i.get("path"):
+                idx["app"][i["path"]] = short
+            elif k == "domain" and (i.get("registrable") or i.get("domain")):
+                idx["domain"][i.get("registrable") or i.get("domain")] = short
+        return idx
+
+    @staticmethod
+    def _allowed_by(idx: dict, c, proto: str, path: str, site: str) -> dict | None:
+        """Соединение пропущено по решению оператора? (входящее/транзитное — по адресу и порту,
+        исходящее — по программе или сайту)."""
+        if c.hook in (1, 2):
+            d = idx["input"].get((str(c.src), int(c.dport)))
+            if d:
+                return d
+        if path and path in idx["app"]:
+            return idx["app"][path]
+        if site:
+            for name, d in idx["domain"].items():
+                if site == name or site.endswith("." + name):
+                    return d
+        return None
 
     # сколько держится отметка «разорвано» (этап 12): за это время стороны получат сброс или бросят попытки
     KILL_TTL = {6: 120, 17: 30}
@@ -258,8 +290,8 @@ class Panel:
                     n += 1
             if not n:
                 raise OpError("соединение не найдено (уже закрыто?)")
-            if block and victim:
-                m.blacklist_add(victim, 0)
+        if block and victim:
+            self.mgr.blacklist_add(victim, 0, f"{proto} {src} → {dst}", who, "разрыв соединения")
         self.mgr.store.audit(who, "разрыв соединения", f"{proto} {src} → {dst}"
                              + (f"; {victim} в чёрный список" if block else ""))
         return {"killed": n, "blocked": victim if block else None}
@@ -419,30 +451,14 @@ class Panel:
 
     # ---------- чёрный список ----------
     def blacklist(self) -> dict:
-        with self.open_maps() as m:
-            items = m.blacklist_list()
-        return {"items": [{"net": str(e.prefix), "expires": e.expires.timestamp() if e.expires else None,
-                           "hits": e.hits} for e in items]}
+        """Адреса (карта ядра + кто/откуда/почему) и запреты по запросам (порт, программа, сайт)."""
+        return {"items": self.mgr.blacklist_items(), "denied": self.mgr.prompts.decisions(verdict="drop")}
 
     def blacklist_add(self, net: str, ttl: float, reason: str, who: str) -> dict:
-        n = ipaddress.ip_network(net, strict=False)
-        if ttl < 0:
-            raise ValueError("срок не может быть отрицательным")
-        with self.open_maps() as m:
-            m.blacklist_add(n, ttl)
-        self.mgr.store.audit(who, "чёрный список: добавлен", f"{n}" + (f" на {ttl:g} с" if ttl else " бессрочно")
-                             + (f" — {reason}" if reason else ""))
-        return {"net": str(n)}
+        return self.mgr.blacklist_add(net, ttl, reason, who, "вручную")
 
     def blacklist_del(self, net: str, who: str) -> dict:
-        n = ipaddress.ip_network(net, strict=False)
-        with self.open_maps() as m:
-            try:
-                m.blacklist_del(n)
-            except OSError:
-                raise OpError(f"{n} нет в чёрном списке") from None
-        self.mgr.store.audit(who, "чёрный список: удалён", str(n))
-        return {"net": str(n)}
+        return self.mgr.blacklist_del(net, who)
 
     # ---------- журнал ----------
     def journal(self, kind: str = "", verdict: str = "", q: str = "", limit: int = 200, after: int = 0,

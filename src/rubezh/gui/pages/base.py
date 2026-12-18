@@ -1,7 +1,7 @@
 """Основа раздела: загрузка данных в рабочем потоке, действия с сообщением об итоге, проверка прав."""
 from __future__ import annotations
 
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QMessageBox, QWidget
 
 from .. import worker
 from ..fmt import ROLE, can
@@ -71,3 +71,11 @@ class Page(QWidget):
             self.win.on_error(e, show=True)
 
         worker.call(fn, ok, err)
+
+    def forget_decision(self, did, title: str, text: str, done: str, then=None) -> None:
+        """Отменить решение по запросу (DELETE /api/decisions/N) после подтверждения."""
+        if did is None:
+            return
+        if QMessageBox.question(self, title, text) != QMessageBox.StandardButton.Yes:
+            return
+        self.act(lambda: self.client.forget(did), done, then)

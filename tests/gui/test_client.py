@@ -257,6 +257,39 @@ def test_prompts_and_users(env):
     ad.userdel("new")
 
 
+def test_decide_blacklist_and_decisions_filter(env):
+    """Этап 19: decide(..., blacklist=True) — тело запроса и ответ службы; decisions(kind, verdict); чёрный список
+    с источником и списком запретов; права наблюдателя."""
+    srv, fm, st = env
+    now = time.time()
+    info = json.dumps({"src": "192.168.0.35", "dport": 22, "proto": "tcp"})
+    for n, title in ((2, "ssh 192.168.0.35"), (3, "ssh 192.168.0.36")):
+        st.db.execute("INSERT INTO prompts (created, last, akey, kind, title, info, status) "
+                      "VALUES (?, ?, ?, 'input', ?, ?, 'pending')", (now, now, f"0{n}" + "00" * 31, title, info))
+    c = login(srv, "oper", "oper-pass-1")
+    p1, p2 = [p["id"] for p in c.prompts()["prompts"]]
+    with pytest.raises(ApiError) as e:
+        c.decide(p1, "allow", 0, blacklist=True)                  # разрешение — не в чёрный список
+    assert e.value.status == 400
+    r = c.decide(p1, "deny", None, blacklist=True)
+    assert r["verdict"] == "drop" and r["blacklisted"] == "192.168.0.35/32" and r["kind"] == "input"
+    assert "192.168.0.35/32" in fm.bl
+    bl = c.blacklist()
+    assert bl["items"][0]["source"] == f"запрос №{p1}" and bl["items"][0]["who"] == "oper"
+    assert [d["id"] for d in bl["denied"]] == [d["id"] for d in c.decisions(verdict="drop")["decisions"]] != []
+    r = c.decide(p2, "allow", 0)                                  # без blacklist — поле не отправляется
+    assert r["blacklisted"] is None and r["where"] == "Соединения"
+    assert [d["verdict"] for d in c.decisions(kind="input")["decisions"]] == ["drop", "accept"]
+    assert [d["verdict"] for d in c.decisions(verdict="accept")["decisions"]] == ["accept"]
+    assert c.decisions(kind="app")["decisions"] == []
+    assert c.decisions()["decisions"][0]["object"] == "192.168.0.35 → порт 22/tcp"
+    v = login(srv, "view", "view-pass-1")
+    v.decisions(kind="input")                                     # просмотр — всем
+    with pytest.raises(ApiError) as e:
+        v.forget(c.decisions()["decisions"][0]["id"])
+    assert e.value.status == 403
+
+
 # ---------- сайты (этап 18) ----------
 def test_sites_client_requests(monkeypatch):
     """Методы «Сайтов» обращаются к нужным адресам с нужным телом (служба подменена записью вызовов)."""

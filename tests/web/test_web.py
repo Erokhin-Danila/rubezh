@@ -417,6 +417,7 @@ def test_prompts_blacklist_users(env):
     st_, r = c.req("GET", "/api/prompts")
     assert st_ == 200 and r["ttl"] == 120 and len(r["prompts"]) == 1
     pid = r["prompts"][0]["id"]
+    assert c.req("POST", f"/api/prompts/{pid}", {"action": "allow", "blacklist": True})[0] == 400
     st_, r = c.req("POST", f"/api/prompts/{pid}", {"action": "allow", "duration": 0})
     assert st_ == 200 and r["verdict"] == "accept" and r["expires"] is None
     assert c.req("POST", f"/api/prompts/{pid}", {"action": "deny"})[0] == 400   # уже решён
@@ -427,7 +428,8 @@ def test_prompts_blacklist_users(env):
     # чёрный список
     assert c.req("POST", "/api/blacklist", {"net": "198.51.100.0/24", "ttl": 0})[0] == 200
     assert c.req("POST", "/api/blacklist", {"net": "не-адрес"})[0] == 400
-    assert c.req("GET", "/api/blacklist")[1]["items"][0]["net"] == "198.51.100.0/24"
+    bl = c.req("GET", "/api/blacklist")[1]
+    assert bl["items"][0]["net"] == "198.51.100.0/24" and bl["items"][0]["who"] == "oper" and "denied" in bl
     assert c.req("DELETE", "/api/blacklist?net=198.51.100.0%2F24")[0] == 200
     assert c.req("DELETE", "/api/blacklist?net=198.51.100.0%2F24")[0] == 400
     # пользователи (admin)

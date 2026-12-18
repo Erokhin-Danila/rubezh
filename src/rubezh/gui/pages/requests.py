@@ -5,12 +5,10 @@ from PyQt6.QtWidgets import QMessageBox, QVBoxLayout, QWidget
 
 from .. import fmt
 from ..theme import COLORS
-from ..widgets import (PROMPT_BUTTONS_PAGE, Cell, DataTable, Notice, PromptCard, button, card, clear_layout, hbox, label,
-                       scrollable, verdict_cell)
+from ..widgets import (DEC_KIND, PROMPT_BUTTONS_PAGE, Cell, DataTable, Notice, PromptCard, Segmented, button, card,
+                       clear_layout, dec_done_text, dec_object, dec_until, dec_where, hbox, label, scrollable,
+                       verdict_cell)
 from .base import Page
-
-DONE = {("allow", None): "Разрешено один раз", ("allow", 0): "Разрешено всегда", ("deny", None): "Запрещено",
-        ("deny", 3600): "Запрещено на час"}
 
 
 class RequestsPage(Page):
@@ -37,9 +35,11 @@ class RequestsPage(Page):
         self.cards_lay = QVBoxLayout()
         self.cards_lay.setSpacing(12)
         col.addLayout(self.cards_lay)
-        col.addWidget(label("Принятые решения", "h2"))
-        self.table = DataTable(["Время", "Кто", "Решение", "Вердикт", "Действует до"],
-                               [140, 120, None, 130, 150], "Принятых решений нет.")
+        self.filter = Segmented([("all", "Все"), ("accept", "Разрешено"), ("drop", "Запрещено")])
+        self.filter.changed.connect(lambda _: self.render())
+        col.addLayout(hbox(label("Принятые решения", "h2"), None, self.filter))
+        self.table = DataTable(["Время", "Кто", "Вид", "Объект", "Вердикт", "Действует до", "Где видно"],
+                               [130, 110, 110, None, 120, 140, 190], "Принятых решений нет.")
         self.table.setMinimumHeight(220)
         self.table.itemSelectionChanged.connect(self.update_buttons)
         box = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
@@ -95,22 +95,27 @@ class RequestsPage(Page):
             for p in lst or []:
                 c = PromptCard(p, self.ttl, PROMPT_BUTTONS_PAGE, self.client.now, self.allowed("ops"),
                                self.denied_tip())
-                c.decided.connect(lambda pid, a, d, card_=c: self.decide(pid, a, d, card_))
+                c.decided.connect(lambda pid, a, d, bl, card_=c: self.decide(pid, a, d, card_, bl))
                 self.cards_lay.addWidget(c)
                 self.cards.append(c)
+        allv = self.decisions
+        self.filter.set_counts({k: sum(k == "all" or d.get("verdict") == k for d in allv)
+                                for k in ("all", "accept", "drop")})
+        shown = [d for d in allv if self.filter.value == "all" or d.get("verdict") == self.filter.value]
         rows = [[Cell(fmt.fmt_dt(d.get("created")), color=COLORS["muted"], mono=True), Cell(d.get("who") or "", mono=True),
-                 Cell(d.get("title") or "", mono=True), verdict_cell(d.get("verdict")),
-                 fmt.fmt_dt(d["expires"]) if d.get("expires") else "бессрочно"] for d in self.decisions]
-        self.table.set_rows(rows, [d["id"] for d in self.decisions])
+                 DEC_KIND.get(d.get("kind"), d.get("kind") or "—"), dec_object(d), verdict_cell(d.get("verdict")),
+                 dec_until(d), Cell(dec_where(d), color=COLORS["muted"])] for d in shown]
+        self.table.set_rows(rows, [d["id"] for d in shown])
         self.update_buttons()
 
-    def decide(self, pid: int, action: str, duration, card_: PromptCard) -> None:
+    def decide(self, pid: int, action: str, duration, card_: PromptCard, blacklist: bool = False) -> None:
         card_.set_busy(True)
 
-        def done(_):
+        def done(res):
             self.sig = None                       # перестроить список запросов
+            self.win.notify(dec_done_text(res or {}, action, duration), "ok")
 
-        self.act(lambda: self.client.decide(pid, action, duration), DONE[(action, duration)], done,
+        self.act(lambda: self.client.decide(pid, action, duration, blacklist), "", done,
                  lambda: card_.set_busy(False))
 
     def update_buttons(self) -> None:

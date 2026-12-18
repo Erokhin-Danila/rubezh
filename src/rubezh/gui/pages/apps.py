@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QDialogButtonBox,
 
 from .. import fmt
 from ..theme import COLORS
-from ..widgets import Cell, DataTable, Segmented, button, card, hbox, label, set_variant
+from ..widgets import Cell, DataTable, DecisionsBox, Segmented, button, card, hbox, label, set_variant
 from .base import Page
 from .settings import confirm_cgroup
 
@@ -120,6 +120,7 @@ class AppsPage(Page):
     def __init__(self, win):
         super().__init__(win)
         self.data: dict | None = None
+        self.decs: list[dict] = []                   # решения оператора по программам (kind=app)
         self.learn_on: dict[str, bool] = {}
         self.learn_act: dict[str, str] = {}
         lay = QVBoxLayout(self)
@@ -203,6 +204,11 @@ class AppsPage(Page):
         v.addWidget(box, 1)
         self.b_exdel = button("Удалить исключение", "drop", on_click=self.ex_del)
         v.addLayout(hbox(label("Выберите строку:", "small"), self.b_exdel, None))
+        self.dec = DecisionsBox("Решения оператора по программам", "Ответы на запросы; исключения выше — политика "
+                                "администратора.", "Программа", "Решений оператора по программам нет.",
+                                self.dec_forget)
+        self.dec.table.itemSelectionChanged.connect(self.update_buttons)
+        v.addWidget(self.dec, 1)
         self.stack.addWidget(w)
         self.render()
 
@@ -210,10 +216,13 @@ class AppsPage(Page):
         return "Программы этого компьютера, которые выходят в сеть, их происхождение и доверие"
 
     def refresh(self) -> None:
-        self.load(self.client.apps, self.on_data)
+        c = self.client
+        self.load(lambda: (c.apps(), c.decisions(kind="app")), self.on_data)
 
-    def on_data(self, r: dict) -> None:
+    def on_data(self, res) -> None:
+        r, d = res
         self.data = r
+        self.decs = d.get("decisions") or []
         self.render()
 
     # ---------- отрисовка ----------
@@ -247,6 +256,7 @@ class AppsPage(Page):
         self.render_apps()
         self.render_learn()
         self.render_ex()
+        self.dec.set_items(self.decs)
         self.update_buttons()
 
     def render_apps(self) -> None:
@@ -307,6 +317,8 @@ class AppsPage(Page):
             b.setToolTip("" if admin else self.denied_tip())
         self.b_forget.setEnabled(self.allowed("ops") and bool(a and a.get("decision_id")))
         self.b_exdel.setEnabled(admin and self.ex.selected_key() is not None)
+        self.dec.btn.setEnabled(self.allowed("ops") and self.dec.selected_key() is not None)
+        self.dec.btn.setToolTip("" if self.allowed("ops") else self.denied_tip())
 
     # ---------- действия ----------
     def toggle_cgroup(self) -> None:
@@ -350,6 +362,10 @@ class AppsPage(Page):
                                 "происхождение, исключения и режим работы.") != QMessageBox.StandardButton.Yes:
             return
         self.act(lambda: self.client.forget(did), "Решение забыто")
+
+    def dec_forget(self) -> None:
+        self.forget_decision(self.dec.selected_key(), "Забыть решение", "Забыть решение оператора по программе? "
+                             "Дальше действуют происхождение, исключения и режим работы.", "Решение забыто")
 
     def learn_click(self, row: int, col: int) -> None:
         if row >= len(self.learn.keys):

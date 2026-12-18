@@ -17,7 +17,8 @@
     rbz status                          состояние службы
     rbz prompts                         запросы ask, ждущие решения
     rbz allow N [--for 10m|--always]    разрешить (по умолчанию — один раз, на 60 с)
-    rbz deny N [--for 10m]              запретить (по умолчанию — всегда)
+    rbz deny N [--for 10m] [--blacklist]  запретить (по умолчанию — всегда; --blacklist — адрес источника
+                                        в чёрный список: все его пакеты, на любой порт)
     rbz decisions                       действующие решения
     rbz forget N                        отменить решение
     rbz monitor                         события (log и ask)
@@ -176,7 +177,7 @@ def cmd_prompts() -> None:
         print(f"[{p['id']}] {datetime.fromtimestamp(p['created']):%H:%M:%S}  {p['title']}"
               + (f"  (попыток: {p['hits']})" if p["hits"] > 1 else ""))
     if ps:
-        print("решение: rbz allow N [--always | --for 10m] | rbz deny N")
+        print("решение: rbz allow N [--always | --for 10m] | rbz deny N [--blacklist]")
 
 
 def cmd_decide(action: str, args: list[str]) -> None:
@@ -184,15 +185,22 @@ def cmd_decide(action: str, args: list[str]) -> None:
         die(f"{action}: укажите номер запроса (rbz prompts)")
     dur = None
     rest = args[1:]
+    bl = "--blacklist" in rest
+    if bl:
+        if action != "deny":
+            die("--blacklist — только для rbz deny")
+        rest = [x for x in rest if x != "--blacklist"]
     if rest[:1] == ["--always"]:
         dur = 0
     elif rest[:1] == ["--for"] and len(rest) > 1:
         dur = parse_dur(rest[1])
     elif rest:
         die(f"{action}: непонятно «{' '.join(rest)}»")
-    r = run({"op": "decide", "id": int(args[0]), "action": action, "duration": dur})
+    r = run({"op": "decide", "id": int(args[0]), "action": action, "duration": dur, "blacklist": bl})
     till = f"до {datetime.fromtimestamp(r['expires']):%H:%M:%S}" if r["expires"] else "бессрочно"
-    print(f"запрос {r['prompt']}: {'разрешено' if r['verdict'] == 'accept' else 'запрещено'} {till}")
+    print(f"запрос {r['prompt']}: {'разрешено' if r['verdict'] == 'accept' else 'запрещено'} {till}"
+          + (f"; {r['blacklisted']} — в чёрном списке" if r.get("blacklisted") else "")
+          + (f" (видно: {r['where']})" if r.get("where") else ""))
 
 
 def cmd_decisions() -> None:

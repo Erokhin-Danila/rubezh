@@ -294,10 +294,34 @@ class DataTable(QTableWidget):
 
 
 # ---------- карточка запроса «разрешить / запретить» ----------
-PROMPT_BUTTONS_DIALOG = [("Разрешить однократно", "allow", None, "ok"), ("Разрешить всегда", "allow", 0, "primary"),
-                         ("Запретить", "deny", None, "drop-solid")]
-PROMPT_BUTTONS_PAGE = [("Разрешить один раз", "allow", None, "ok"), ("Разрешить всегда", "allow", 0, "primary"),
-                       ("Запретить", "deny", None, "drop"), ("Запретить на час", "deny", 3600, "drop-solid")]
+# Кнопка: (подпись, action, duration, стиль, blacklist). Набор зависит от вида запроса (prompt.kind):
+# «input» — адрес и порт, «app» — программа, «domain» — сайт. Запрет всегда точечный (порт, программа, сайт);
+# весь адрес источника в чёрный список вносится отдельной кнопкой и только для входящих/транзитных.
+BL_TIP = "Внести {src} в чёрный список: отбрасываются все его пакеты, на любой порт"
+PROMPT_BUTTONS_PAGE = {
+    "input": [("Разрешить один раз", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
+              ("Запретить порт", "deny", None, "drop", False), ("Запретить на час", "deny", 3600, "drop", False),
+              ("В чёрный список", "deny", None, "drop-solid", True)],
+    "app": [("Разрешить один раз", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
+            ("Запретить программу", "deny", None, "drop", False), ("Запретить на час", "deny", 3600, "drop-solid", False)],
+    "domain": [("Разрешить один раз", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
+               ("Запретить сайт", "deny", None, "drop", False), ("Запретить на час", "deny", 3600, "drop-solid", False)],
+}
+PROMPT_BUTTONS_DIALOG = {
+    "input": [("Разрешить однократно", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
+              ("Запретить порт", "deny", None, "drop", False), ("В чёрный список", "deny", None, "drop-solid", True)],
+    "app": [("Разрешить однократно", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
+            ("Запретить программу", "deny", None, "drop-solid", False)],
+    "domain": [("Разрешить однократно", "allow", None, "ok", False), ("Разрешить всегда", "allow", 0, "primary", False),
+               ("Запретить сайт", "deny", None, "drop-solid", False)],
+}
+
+
+def prompt_buttons(buttons, kind) -> list:
+    """Набор кнопок для вида запроса; список (без разбивки по видам) возвращается как есть."""
+    if isinstance(buttons, dict):
+        return buttons.get(kind) or buttons["input"]
+    return buttons
 
 
 def prompt_rows(p: dict) -> list[tuple[str, str]]:
@@ -342,9 +366,9 @@ def prompt_rows(p: dict) -> list[tuple[str, str]]:
 class PromptCard(QFrame):
     """Запрос оператору: заголовок, сведения, обратный отсчёт до ttl и кнопки решения."""
 
-    decided = pyqtSignal(int, str, object)            # id запроса, allow/deny, duration
+    decided = pyqtSignal(int, str, object, bool)      # id запроса, allow/deny, duration, в чёрный список
 
-    def __init__(self, prompt: dict, ttl: float, buttons: list, now=time.time, enabled: bool = True,
+    def __init__(self, prompt: dict, ttl: float, buttons, now=time.time, enabled: bool = True,
                  tip: str = ""):
         super().__init__()
         self.setObjectName("pcard")
@@ -375,12 +399,14 @@ class PromptCard(QFrame):
         self.buttons: list[QPushButton] = []
         row = QHBoxLayout()
         row.setSpacing(8)
-        for text, action, duration, variant in buttons:
-            b = button(text, variant)
+        src = (prompt.get("info") or {}).get("src") or "адрес источника"
+        for text, action, duration, variant, bl in prompt_buttons(buttons, prompt.get("kind")):
+            b = button(text, variant, BL_TIP.format(src=src) if bl else "")
             b.setEnabled(enabled)
             if tip and not enabled:
                 b.setToolTip(tip)
-            b.clicked.connect(lambda _=False, a=action, d=duration: self.decided.emit(int(self.prompt["id"]), a, d))
+            b.clicked.connect(lambda _=False, a=action, d=duration, k=bl:
+                              self.decided.emit(int(self.prompt["id"]), a, d, k))
             row.addWidget(b)
             self.buttons.append(b)
         row.addStretch(1)
@@ -399,3 +425,64 @@ class PromptCard(QFrame):
     def set_busy(self, busy: bool) -> None:
         for b in self.buttons:
             b.setEnabled(not busy)
+
+
+# ---------- решения оператора (вид, срок) и блок «решения по программам / сайтам» ----------
+DEC_KIND = {"input": "адрес и порт", "app": "программа", "domain": "сайт"}
+
+
+DENY_WHERE = "Чёрный список → Запреты по запросам"          # запрет по порту, программе или сайту — вкладка раздела
+
+
+def dec_where(d: dict) -> str:
+    """Где видно решение: разрешённое — по полю where службы, запрещённое — в «Чёрный список → Запреты по запросам»."""
+    return DENY_WHERE if d.get("verdict") == "drop" else (d.get("where") or "—")
+
+
+def dec_until(d: dict) -> str:
+    return fmt.fmt_dt(d["expires"]) if d.get("expires") else "бессрочно"
+
+
+def dec_object(d: dict) -> Cell:
+    """Объект решения: короткое описание, а в подсказке — полный заголовок запроса."""
+    return Cell(d.get("object") or d.get("title") or "", mono=True, tip=d.get("title") or "")
+
+
+def dec_done_text(res: dict, action: str, duration) -> str:
+    """Сообщение после решения по ответу службы: «Запрещено; 192.168.0.35/32 — в чёрном списке»."""
+    if action == "allow":
+        text = "Разрешено всегда" if duration == 0 else "Разрешено один раз"
+    else:
+        text = "Запрещено на час" if duration == 3600 else "Запрещено"
+    if res.get("blacklisted"):
+        return f"{text}; {res['blacklisted']} — в чёрном списке"
+    where = DENY_WHERE if action == "deny" else res.get("where")
+    return text + (f" · видно: {where}" if where else "")
+
+
+class DecisionsBox(QWidget):
+    """Решения оператора одного вида (программы или сайты): таблица и кнопка «Забыть решение»."""
+
+    def __init__(self, title: str, hint: str, obj_title: str, empty: str, on_forget=None):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        lay.addWidget(label(title, "h2"))
+        lay.addWidget(label(hint, "small", wrap=True))
+        self.table = DataTable([obj_title, "Вердикт", "Кто", "Когда", "До"], [None, 130, 130, 140, 150], empty,
+                               mono=(0,))
+        self.table.setMinimumHeight(150)
+        box = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
+        box.layout().addWidget(self.table)
+        lay.addWidget(box, 1)
+        self.btn = button("Забыть решение", on_click=on_forget)
+        lay.addLayout(hbox(label("Выберите строку:", "small"), self.btn, None))
+
+    def set_items(self, items: list[dict]) -> None:
+        self.table.set_rows([[dec_object(d), verdict_cell(d.get("verdict")), Cell(d.get("who") or "", mono=True),
+                              Cell(fmt.fmt_dt(d.get("created")), color=COLORS["muted"], mono=True), dec_until(d)]
+                             for d in items], [d["id"] for d in items])
+
+    def selected_key(self):
+        return self.table.selected_key()

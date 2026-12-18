@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import threading
 import time
 from typing import Callable
@@ -60,7 +61,75 @@ class Manager:
         self.store, self.open_maps, self.meta_dir, self.ifindex = store, open_maps, meta_dir, ifindex
         self.lock = threading.RLock()
         self.prompts = Prompts(store, open_maps)
+        self.prompts.blacklist = self.blacklist_add
         self.missing_ifaces: set[str] = set()   # интерфейсы из действующих правил, которых пока нет
+
+    # ---------- чёрный список адресов (этап 12, 19) ----------
+    # Карта ядра — действующий список; таблица blacklist — кто, когда, откуда и почему. Записи без строки
+    # в таблице внесены правилами раннего отсева (цепочка early) или командой rubezhd blacklist.
+    def blacklist_add(self, net, ttl: float, reason: str, who: str, source: str = "вручную") -> dict:
+        n = ipaddress.ip_network(str(net), strict=False)
+        if ttl < 0:
+            raise ValueError("срок не может быть отрицательным")
+        with self.open_maps() as m:
+            m.blacklist_add(n, ttl)
+        now = time.time()
+        with self.store.lock:
+            self.store.db.execute(
+                "INSERT INTO blacklist (net, created, who, source, reason, expires) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(net) DO UPDATE SET created=excluded.created, who=excluded.who, source=excluded.source, "
+                "reason=excluded.reason, expires=excluded.expires",
+                (str(n), now, who, source, reason[:200], now + ttl if ttl else None))
+        self.store.audit(who, "чёрный список: добавлен", f"{n}" + (f" на {ttl:g} с" if ttl else " бессрочно")
+                         + (f" — {source}" if source else "") + (f": {reason}" if reason else ""))
+        return {"net": str(n), "source": source}
+
+    def blacklist_del(self, net, who: str) -> dict:
+        n = ipaddress.ip_network(str(net), strict=False)
+        found = False
+        with self.open_maps() as m:
+            try:
+                m.blacklist_del(n)
+                found = True
+            except OSError:
+                pass
+        with self.store.lock:
+            found = self.store.db.execute("DELETE FROM blacklist WHERE net = ?", (str(n),)).rowcount > 0 or found
+        if not found:
+            raise OpError(f"{n} нет в чёрном списке")
+        self.store.audit(who, "чёрный список: удалён", str(n))
+        return {"net": str(n)}
+
+    def blacklist_items(self) -> list[dict]:
+        meta = {r["net"]: dict(r) for r in self.store.db.execute("SELECT * FROM blacklist")}
+        with self.open_maps() as m:
+            items = m.blacklist_list()
+        out = []
+        for e in items:
+            net = str(e.prefix)
+            d = meta.get(net) or {}
+            out.append({"net": net, "expires": e.expires.timestamp() if e.expires else None, "hits": e.hits,
+                        "who": d.get("who", ""), "created": d.get("created"),
+                        "source": d.get("source") or ("правила / командная строка" if not d else ""),
+                        "reason": d.get("reason", "")})
+        return out
+
+    def blacklist_restore(self) -> int:
+        """Старт службы: записи таблицы → карта ядра (после перезагрузки карта пуста); истёкшие — удалить."""
+        now, n = time.time(), 0
+        rows = self.store.db.execute("SELECT * FROM blacklist").fetchall()
+        with self.open_maps() as m:
+            for r in rows:
+                if r["expires"] and r["expires"] <= now:
+                    with self.store.lock:
+                        self.store.db.execute("DELETE FROM blacklist WHERE net = ?", (r["net"],))
+                    continue
+                try:
+                    m.blacklist_add(r["net"], r["expires"] - now if r["expires"] else 0)
+                    n += 1
+                except (OSError, ValueError):
+                    pass
+        return n
 
     # ---------- компиляция ----------
     def _lenient(self, name: str) -> int:

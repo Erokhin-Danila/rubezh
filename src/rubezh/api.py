@@ -48,7 +48,8 @@ def dispatch(mgr: Manager, req: dict) -> dict:
         return {"prompts": pr.pending()}
     if op == "decide":
         d = req.get("duration")
-        return pr.decide(int(req["id"]), req["action"], who, None if d is None else float(d))
+        return pr.decide(int(req["id"]), req["action"], who, None if d is None else float(d),
+                         bool(req.get("blacklist")))
     if op == "decisions":
         return {"decisions": pr.decisions()}
     if op == "forget":

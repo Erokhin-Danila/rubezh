@@ -414,6 +414,9 @@ def cmd_run(a) -> None:
     n_dec = mgr.prompts.restore()
     if n_dec:
         log(f"восстановлено решений по запросам: {n_dec}")
+    n_bl = mgr.blacklist_restore()
+    if n_bl:
+        log(f"восстановлено адресов чёрного списка: {n_bl}")
     from . import apptrust
     trust = apptrust.AppTrust(st, loader.open_pinned, cgroup_on=lambda: bool(loader.attached()["cgroup"]))
     mgr.prompts.auto = trust.on_ask

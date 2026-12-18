@@ -23,7 +23,7 @@ POLL_MS = 2000
 class PromptDialog(QDialog):
     """Немодальное окно запроса: программа, PID, пользователь, направление, адрес, протокол, отсчёт до ttl."""
 
-    decided = pyqtSignal(int, str, object)            # id запроса, allow/deny, duration
+    decided = pyqtSignal(int, str, object, bool)      # id запроса, allow/deny, duration, в чёрный список
 
     def __init__(self, prompt: dict, ttl: float, now=time.time):
         super().__init__(None, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint
@@ -174,7 +174,7 @@ class TrayService(QObject):
 
     def show_prompt(self, p: dict, ttl: float) -> None:
         d = PromptDialog(p, ttl, self.client.now)
-        d.decided.connect(lambda pid, action, duration, dlg=d: self.decide(pid, action, duration, dlg))
+        d.decided.connect(lambda pid, action, duration, bl, dlg=d: self.decide(pid, action, duration, dlg, bl))
         d.finished.connect(lambda _=0, pid=d.prompt_id, dlg=d: self._closed(pid, dlg))
         self.dialogs[d.prompt_id] = d
         d.adjustSize()
@@ -192,7 +192,7 @@ class TrayService(QObject):
         dlg.timer.stop()
         dlg.deleteLater()
 
-    def decide(self, pid: int, action: str, duration, dlg: PromptDialog) -> None:
+    def decide(self, pid: int, action: str, duration, dlg: PromptDialog, blacklist: bool = False) -> None:
         c = self.client
         dlg.card.set_busy(True)
 
@@ -202,7 +202,7 @@ class TrayService(QObject):
             else:
                 dlg.show_error(e.message if isinstance(e, ApiError) else str(e))
 
-        worker.call(lambda: c.decide(pid, action, duration), lambda _: dlg.close(), err)
+        worker.call(lambda: c.decide(pid, action, duration, blacklist), lambda _: dlg.close(), err)
 
     # ---------- режим работы из меню ----------
     def set_mode(self, mode: str) -> None:

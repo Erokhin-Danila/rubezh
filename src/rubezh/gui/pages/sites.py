@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QF
 
 from .. import fmt, worker
 from ..theme import COLORS
-from ..widgets import Cell, DataTable, Segmented, button, card, hbox, label, scrollable, set_variant
+from ..widgets import Cell, DataTable, DecisionsBox, Segmented, button, card, hbox, label, scrollable, set_variant
 from .base import Page
 
 MAX_IMPORT = 20 * 1024 * 1024                    # предел размера своего списка (как на сервере)
@@ -137,6 +137,7 @@ class SitesPage(Page):
     def __init__(self, win):
         super().__init__(win)
         self.data: dict | None = None
+        self.decs: list[dict] = []                   # решения оператора по сайтам (kind=domain)
         self.check_result: dict | None = None
         body = QWidget()
         col = QVBoxLayout(body)
@@ -244,6 +245,10 @@ class SitesPage(Page):
         self.ex_name.returnPressed.connect(self.ex_do_add)
         self.b_exdel = button("Удалить исключение", "drop", on_click=self.ex_del)
         v.addLayout(hbox(self.ex_name, self.ex_act, self.ex_add, None, self.b_exdel))
+        self.dec = DecisionsBox("Решения оператора по сайтам", "Ответы на запросы; исключения выше — политика "
+                                "администратора.", "Сайт", "Решений оператора по сайтам нет.", self.dec_forget)
+        self.dec.table.itemSelectionChanged.connect(self.update_buttons)
+        v.addWidget(self.dec)
         self.stack.addWidget(w)
 
         # списки и защищаемые имена
@@ -292,10 +297,13 @@ class SitesPage(Page):
         return "Фильтр сайтов по доменным именам: DNS, TLS SNI, HTTP Host"
 
     def refresh(self) -> None:
-        self.load(self.client.sites, self.on_data)
+        c = self.client
+        self.load(lambda: (c.sites(), c.decisions(kind="domain")), self.on_data)
 
-    def on_data(self, r: dict) -> None:
+    def on_data(self, res) -> None:
+        r, d = res
         self.data = r
+        self.decs = d.get("decisions") or []
         self.render()
 
     # ---------- данные ----------
@@ -357,6 +365,7 @@ class SitesPage(Page):
         self.search.setVisible(self.view.value == "visits")
         self.render_visits()
         self.render_ex()
+        self.dec.set_items(self.decs)
         self.render_lists()
         self.update_buttons()
 
@@ -446,6 +455,8 @@ class SitesPage(Page):
         self.b_forget.setEnabled(self.allowed("ops") and bool(x and x.get("decision_id")))
         self.b_forget.setToolTip("" if self.allowed("ops") else tip)
         self.b_exdel.setEnabled(admin and self.ex.selected_key() is not None)
+        self.dec.btn.setEnabled(self.allowed("ops") and self.dec.selected_key() is not None)
+        self.dec.btn.setToolTip("" if self.allowed("ops") else tip)
         self.ex_add.setEnabled(admin)
         self.ex_name.setEnabled(admin)
         self.ex_act.setEnabled(admin)
@@ -520,6 +531,10 @@ class SitesPage(Page):
                                 "исключения и режим работы.") != QMessageBox.StandardButton.Yes:
             return
         self.act(lambda: self.client.forget(did), "Решение забыто")
+
+    def dec_forget(self) -> None:
+        self.forget_decision(self.dec.selected_key(), "Забыть решение", "Забыть решение оператора по сайту? "
+                             "Дальше действуют списки, исключения и режим работы.", "Решение забыто")
 
     def ex_do_add(self) -> None:
         name, action = self.ex_name.text().strip(), self.ex_act.currentData()

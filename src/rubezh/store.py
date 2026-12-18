@@ -198,6 +198,24 @@ MIGRATIONS = [
     );
     ALTER TABLE events ADD COLUMN domain TEXT NOT NULL DEFAULT '';
     """,
+    # 7 — этап 19: решения по запросам знают свой вид и объект; чёрный список адресов с причиной
+    # (переживает перезагрузку: карта ядра восстанавливается из этой таблицы)
+    """
+    ALTER TABLE decisions ADD COLUMN kind TEXT NOT NULL DEFAULT '';
+    ALTER TABLE decisions ADD COLUMN info TEXT NOT NULL DEFAULT '{}';
+    ALTER TABLE decisions ADD COLUMN prompt INTEGER;
+    UPDATE decisions SET
+        kind = COALESCE((SELECT p.kind FROM prompts p WHERE p.akey = decisions.akey ORDER BY p.id DESC LIMIT 1), ''),
+        info = COALESCE((SELECT p.info FROM prompts p WHERE p.akey = decisions.akey ORDER BY p.id DESC LIMIT 1), '{}');
+    CREATE TABLE blacklist (
+        net     TEXT PRIMARY KEY,           -- адрес или подсеть (каноническая запись)
+        created REAL NOT NULL,
+        who     TEXT NOT NULL,
+        source  TEXT NOT NULL DEFAULT '',   -- вручную / разрыв соединения / запрос №N
+        reason  TEXT NOT NULL DEFAULT '',
+        expires REAL                        -- время Unix; NULL — бессрочно
+    );
+    """,
 ]
 
 

@@ -63,6 +63,19 @@ class FakeMaps:
     def blacklist_add(self, net, ttl=0):
         self.bl.append((net, ttl))
 
+    def blacklist_del(self, net):
+        import ipaddress
+        n = ipaddress.ip_network(str(net), strict=False)
+        keep = [(x, t) for x, t in self.bl if ipaddress.ip_network(str(x), strict=False) != n]
+        if len(keep) == len(self.bl):
+            raise OSError("нет")
+        self.bl = keep
+
+    def blacklist_list(self):
+        import ipaddress
+        from rubezh import maps
+        return [maps.BLEntry(ipaddress.ip_network(str(n), strict=False), None, 0) for n, _ in self.bl]
+
     def kill_mark(self, key, ttl):
         self.need("ct_killed")[bytes(key)] = ttl
 
@@ -85,7 +98,7 @@ def test_migration(tmp_path):
     p = str(tmp_path / "x.db")
     Store(p).close()
     st = Store(p)
-    assert st.db.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert st.db.execute("PRAGMA user_version").fetchone()[0] == 7
     assert {r[0] for r in st.db.execute("SELECT name FROM sqlite_master WHERE type='table'")} >= \
         {"ruleset_versions", "audit", "events", "prompts", "decisions", "users"}
     with pytest.raises(sqlite3.IntegrityError):
@@ -261,3 +274,46 @@ def test_restore_with_missing_interface(tmp_path):
     assert mgr2.reload_if_ifaces_appeared() is None
     assert len(st.history()) == 1                       # новых версий не создано
     st.close()
+
+
+def test_deny_to_blacklist_and_restore(env):
+    """Этап 19: «запретить и в чёрный список» — адрес источника в карте ядра и в таблице (с причиной),
+    решение знает свой вид и объект; после перезагрузки чёрный список восстанавливается."""
+    mgr, st, fm = env
+    pr = mgr.prompts
+    pr.on_event(ev(src="192.168.0.35", dport=22))
+    p = pr.pending()[0]
+    r = pr.decide(p["id"], "deny", "oper", blacklist=True)
+    assert r["verdict"] == "drop" and r["blacklisted"] == "192.168.0.35/32" and "Чёрный список" in r["where"]
+    assert [str(n) for n, _ in fm.bl] == ["192.168.0.35/32"]
+    items = mgr.blacklist_items()
+    assert items[0]["source"] == f"запрос №{p['id']}" and items[0]["who"] == "oper" and "порт 22" in items[0]["reason"]
+    d = pr.decisions()[0]
+    assert d["kind"] == "input" and d["object"] == "192.168.0.35 → порт 22/tcp" and d["where"] == "Чёрный список → Запреты по запросам"
+    assert pr.decisions(verdict="drop") and not pr.decisions(verdict="accept")
+    fm.bl.clear()                                                   # перезагрузка: карта пуста
+    assert mgr.blacklist_restore() == 1 and [str(n) for n, _ in fm.bl] == ["192.168.0.35/32"]
+    st.db.execute("UPDATE blacklist SET expires = ?", (time.time() - 1,))   # срок вышел — не восстанавливать
+    fm.bl.clear()
+    assert mgr.blacklist_restore() == 0 and not st.db.execute("SELECT * FROM blacklist").fetchall()
+
+
+def test_blacklist_only_for_denied_address(env):
+    mgr, st, fm = env
+    pr = mgr.prompts
+    pr.on_event(ev(src="10.20.0.9"))
+    pid = pr.pending()[0]["id"]
+    with pytest.raises(ValueError):
+        pr.decide(pid, "allow", "oper", blacklist=True)            # разрешение — не в чёрный список
+    pr.on_event(ev(hook="connect", pid=0, uid=0, app_dev=1, app_ino=7, comm="curl", dst="1.2.3.4", dport=443))
+    app = [p for p in pr.pending() if p["kind"] == "app"][0]
+    with pytest.raises(ValueError):
+        pr.decide(app["id"], "deny", "oper", blacklist=True)       # программа запрещается своим решением
+    r = pr.decide(app["id"], "deny", "oper")
+    assert r["blacklisted"] is None and r["where"] == "Чёрный список → Запреты по запросам" and not fm.bl
+    mgr.blacklist_add("203.0.113.0/24", 0, "скан портов", "admin")
+    assert mgr.blacklist_items()[0]["source"] == "вручную"
+    mgr.blacklist_del("203.0.113.0/24", "admin")
+    with pytest.raises(OpError):
+        mgr.blacklist_del("203.0.113.0/24", "admin")
+

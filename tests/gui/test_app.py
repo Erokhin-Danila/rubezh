@@ -147,6 +147,19 @@ def test_viewer_cannot_change_anything(app):
     win = open_window("viewer")
     bl = open_section(win, "blacklist")
     assert not bl.add_btn.isEnabled() and not bl.del_btn.isEnabled()
+    bl.view.set_value("denied", True)                   # запреты по запросам видны, отменить нельзя
+    assert bl.denied_table.keys
+    bl.denied_table.selectRow(0)
+    assert not bl.b_cancel.isEnabled()
+    ap = open_section(win, "apps")
+    ap.view.set_value("ex", True)
+    ap.dec.table.selectRow(0)
+    assert ap.dec.table.keys and not ap.dec.btn.isEnabled()
+    sp = open_section(win, "sites")
+    wait_until(lambda: len(sp.table.keys) == 10)
+    sp.view.set_value("ex", True)
+    sp.dec.table.selectRow(0)
+    assert sp.dec.table.keys and not sp.dec.btn.isEnabled()
     cn = open_section(win, "connections")
     cn.table.selectRow(0)
     assert not cn.btn_kill.isEnabled() and not cn.btn_block.isEnabled()
@@ -325,6 +338,194 @@ def test_decide_request_and_forget(app):
     close(win)
 
 
+# ---------- этап 19: решения по запросам, чёрный список, отражение в разделах ----------
+def test_prompt_buttons_by_kind(app):
+    """Кнопки карточки зависят от вида запроса; у входящего есть «В чёрный список» с подсказкой."""
+    import time as _t
+    from rubezh.gui.widgets import PROMPT_BUTTONS_PAGE, PromptCard
+    win = open_window()
+    rq = open_section(win, "requests")
+    cards = {c.prompt["id"]: c for c in rq.cards}
+    texts = lambda c: [b.text() for b in c.buttons]                    # noqa: E731
+    assert texts(cards[1]) == ["Разрешить один раз", "Разрешить всегда", "Запретить порт", "Запретить на час",
+                               "В чёрный список"]
+    assert cards[1].buttons[4].toolTip() == ("Внести 203.0.113.47 в чёрный список: отбрасываются все его пакеты, "
+                                             "на любой порт")
+    assert texts(cards[2]) == ["Разрешить один раз", "Разрешить всегда", "Запретить программу", "Запретить на час"]
+    p = {"id": 7, "created": _t.time(), "last": _t.time(), "hits": 1, "kind": "domain", "title": "сайт",
+         "info": {"domain": "www.gogle.com", "registrable": "gogle.com"}}
+    card = PromptCard(p, 120, PROMPT_BUTTONS_PAGE, _t.time, True)
+    assert texts(card) == ["Разрешить один раз", "Разрешить всегда", "Запретить сайт", "Запретить на час"]
+    got = []
+    card.decided.connect(lambda *a: got.append(a))
+    card.buttons[3].click()
+    assert got == [(7, "deny", 3600, False)]
+    card.close()
+    close(win)
+
+
+def test_decision_messages():
+    from rubezh.gui.widgets import dec_done_text
+    assert dec_done_text({"blacklisted": "192.168.0.35/32"}, "deny", None) == \
+        "Запрещено; 192.168.0.35/32 — в чёрном списке"
+    assert dec_done_text({"where": "Соединения"}, "allow", 0) == "Разрешено всегда · видно: Соединения"
+    assert dec_done_text({"where": "Соединения"}, "allow", None) == "Разрешено один раз · видно: Соединения"
+    assert dec_done_text({"where": "Сайты → Исключения"}, "deny", 3600) == \
+        "Запрещено на час · видно: Чёрный список → Запреты по запросам"
+
+
+def test_deny_to_blacklist_from_card(app):
+    """«В чёрный список»: решение «запретить» с blacklist=true — адрес в чёрном списке, запрет виден на второй вкладке."""
+    win = open_window()
+    c = win.client
+    rq = open_section(win, "requests")
+    card = next(x for x in rq.cards if x.prompt["id"] == 3)
+    card.buttons[4].click()
+    wait_until(lambda: any(i["net"] == "10.10.0.31/32" for i in c.blacklist()["items"]))
+    item = next(i for i in c.blacklist()["items"] if i["net"] == "10.10.0.31/32")
+    assert item["source"] == "запрос №3" and item["who"] == "dorlov"
+    wait_until(lambda: all(x.prompt["id"] != 3 for x in rq.cards))
+    bl = open_section(win, "blacklist")
+    assert "10.10.0.31/32" in bl.table.keys
+    bl.view.set_value("denied", True)
+    assert bl.stack.currentIndex() == 1
+    objs = [bl.denied_table.item(r, 1).text() for r in range(bl.denied_table.rowCount())]
+    assert "10.10.0.31 → порт 5432/tcp" in objs
+    close(win)
+
+
+def test_requests_decisions_table_and_filter(app):
+    win = open_window()
+    rq = open_section(win, "requests")
+    heads = [rq.table.horizontalHeaderItem(i).text() for i in range(rq.table.columnCount())]
+    assert heads == ["Время", "Кто", "Вид", "Объект", "Вердикт", "Действует до", "Где видно"]
+    n_all = len(rq.table.keys)
+    row = rq.table.keys.index(11)
+    cell = lambda r, c: rq.table.item(r, c).text()                      # noqa: E731
+    assert (cell(row, 2), cell(row, 3), cell(row, 5), cell(row, 6)) == (
+        "адрес и порт", "198.51.100.140 → порт 443/tcp", "бессрочно", "Соединения")
+    assert rq.table.item(row, 3).toolTip() == "Пустить клиента к nginx?"
+    rq.filter.set_value("drop", True)
+    assert 0 < len(rq.table.keys) < n_all
+    assert all(cell(r, 4) == "■ отброшено" and cell(r, 6) == "Чёрный список → Запреты по запросам"
+               for r in range(rq.table.rowCount()))
+    assert {cell(r, 2) for r in range(rq.table.rowCount())} == {"адрес и порт", "программа", "сайт"}
+    rq.filter.set_value("accept", True)
+    assert all(cell(r, 4) == "● разрешено" for r in range(rq.table.rowCount()))
+    assert "Разрешено" in rq.filter.buttons["accept"].text()
+    close(win)
+
+
+def test_blacklist_tabs_metadata_and_cancel(app, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.StandardButton.Yes)
+    win = open_window()
+    bl = open_section(win, "blacklist")
+    heads = [bl.table.horizontalHeaderItem(i).text() for i in range(bl.table.columnCount())]
+    assert heads[:5] == ["Адрес / подсеть", "Откуда", "Причина", "Кто", "Добавлен"]
+    rows = {k: i for i, k in enumerate(bl.table.keys)}
+    src = lambda net: bl.table.item(rows[net], 1).text()                  # noqa: E731
+    assert src("203.0.113.47") == "запрос №12" and src("192.0.2.88") == "разрыв соединения"
+    assert src("203.0.113.9") == "вручную" and src("198.51.100.71") == "правила / командная строка"
+    assert bl.table.item(rows["203.0.113.47"], 2).text() == "перебор паролей SSH"
+    assert bl.table.item(rows["203.0.113.47"], 3).text() == "dorlov"
+    assert bl.table.item(rows["198.51.100.71"], 3).text() == "—"
+    assert bl.stack.currentIndex() == 0 and "Запреты по запросам" in bl.view.buttons["denied"].text()
+    bl.view.set_value("denied", True)
+    assert bl.stack.currentIndex() == 1
+    n = len(bl.denied_table.keys)
+    assert n >= 3 and not bl.b_cancel.isEnabled()
+    heads = [bl.denied_table.horizontalHeaderItem(i).text() for i in range(bl.denied_table.columnCount())]
+    assert heads == ["Вид", "Объект", "Кто", "Когда", "Действует до"]
+    kinds = {bl.denied_table.item(r, 0).text() for r in range(n)}
+    assert kinds == {"адрес и порт", "программа", "сайт"}
+    bl.denied_table.selectRow(0)
+    assert bl.b_cancel.isEnabled()
+    did = bl.denied_table.keys[0]
+    bl.b_cancel.click()
+    wait_until(lambda: len(bl.denied_table.keys) == n - 1)
+    assert asked and asked[-1][1] == "Отменить запрет" and did not in bl.denied_table.keys
+    close(win)
+
+
+def test_apps_and_sites_operator_decisions(app, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    win = open_window()
+    c = win.client
+    ap = open_section(win, "apps")
+    wait_until(lambda: len(ap.table.keys) == 10)
+    ap.view.set_value("ex", True)
+    wait_until(lambda: len(ap.dec.table.keys) == 3)
+    assert ap.dec.table.keys == [31, 32, 33]
+    assert ap.dec.table.item(2, 0).text() == "/usr/bin/nc.openbsd" and ap.dec.table.item(2, 1).text() == "■ отброшено"
+    assert ap.dec.table.item(0, 1).text() == "● разрешено" and ap.dec.table.item(0, 4).text() == "бессрочно"
+    assert not ap.dec.btn.isEnabled()
+    ap.dec.table.selectRow(2)
+    assert ap.dec.btn.isEnabled()
+    ap.dec.btn.click()
+    wait_until(lambda: 33 in c.forgotten)
+    wait_until(lambda: len(ap.dec.table.keys) == 2)
+    sp = open_section(win, "sites")
+    wait_until(lambda: len(sp.table.keys) == 10)
+    sp.view.set_value("ex", True)
+    wait_until(lambda: sp.dec.table.keys == [51])
+    assert sp.dec.table.item(0, 0).text() == "sberbank-online.xyz" and sp.dec.table.item(0, 1).text() == "■ отброшено"
+    sp.dec.table.selectRow(0)
+    sp.dec.btn.click()
+    wait_until(lambda: not c.site_dec)
+    wait_until(lambda: not sp.dec.table.keys)
+    close(win)
+
+
+def test_connections_basis_column(app):
+    win = open_window()
+    cn = open_section(win, "connections")
+    heads = [cn.table.horizontalHeaderItem(i).text() for i in range(cn.table.columnCount())]
+    col = heads.index("Основание")
+    assert col == len(heads) - 1
+    rows = {k: i for i, k in enumerate(cn.table.keys)}
+    it = cn.table.item(rows[("tcp", "198.51.100.140:52011", "192.168.56.102:443")], col)
+    assert it.text() == "◆ решение оператора"
+    assert it.toolTip() == "Разрешено по запросу: 198.51.100.140 → порт 443/tcp; кто: dorlov; до: бессрочно"
+    it = cn.table.item(rows[("tcp", "192.168.56.1:50214", "192.168.56.102:22")], col)
+    tip = it.toolTip()
+    assert it.text() == "◆ решение оператора" and "кто: kmarina; до: " in tip and "бессрочно" not in tip
+    assert cn.table.item(rows[("tcp", "203.0.113.15:61800", "192.168.56.102:443")], col).text() == ""
+    close(win)
+
+
+def test_demo_decisions_blacklist_and_roles():
+    c = DemoClient()
+    dec = c.decisions()["decisions"]
+    assert {d["kind"] for d in dec} == {"input", "app", "domain"} and all(d["object"] and d["where"] for d in dec)
+    assert [d["id"] for d in c.decisions(kind="app")["decisions"]] == [31, 32, 33]
+    assert all(d["verdict"] == "drop" for d in c.decisions(verdict="drop")["decisions"])
+    bl = c.blacklist()
+    assert {i["source"] for i in bl["items"] if i.get("source")} == {"запрос №12", "разрыв соединения", "вручную"}
+    assert any(not i.get("source") for i in bl["items"]) and bl["denied"] and all(d["verdict"] == "drop"
+                                                                                for d in bl["denied"])
+    with pytest.raises(ApiError) as e:
+        c.decide(2, "deny", None, True)                           # программа — в чёрный список нельзя
+    assert e.value.status == 400
+    with pytest.raises(ApiError):
+        c.decide(3, "allow", None, True)                          # разрешение — тоже
+    r = c.decide(1, "deny", None, True)
+    assert r["blacklisted"] == "203.0.113.47/32" and r["where"] == "Чёрный список → Адреса" and r["kind"] == "input"
+    assert [i["net"] for i in c.blacklist()["items"]].count("203.0.113.47/32") == 1
+    assert c.blacklist()["items"][0]["source"] == "запрос №1"
+    r = c.decide(3, "allow", 0)
+    assert r["where"] == "Соединения" and r["blacklisted"] is None
+    conns = {(x["src"], x["dst"]): x["decision"] for x in c.connections()["conns"]}
+    assert conns[("198.51.100.140:52011", "192.168.56.102:443")]["object"] == "198.51.100.140 → порт 443/tcp"
+    assert conns[("203.0.113.15:61800", "192.168.56.102:443")] is None
+    viewer = DemoClient(role="viewer")
+    with pytest.raises(ApiError) as e:
+        viewer.decide(1, "deny", None, True)
+    assert e.value.status == 403
+
+
 def test_rules_check_apply_rollback(app):
     win = open_window()
     rl = open_section(win, "rules")
@@ -374,10 +575,10 @@ def test_prompt_dialog(app):
     d.decided.connect(lambda *a: got.append(a))
     assert d.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
     texts = [b.text() for b in d.card.buttons]
-    assert texts == ["Разрешить однократно", "Разрешить всегда", "Запретить"]
+    assert texts == ["Разрешить однократно", "Разрешить всегда", "Запретить программу"]      # вид «программа»
     for b in d.card.buttons:
         b.click()
-    assert got == [(2, "allow", None), (2, "allow", 0), (2, "deny", None)]
+    assert got == [(2, "allow", None, False), (2, "allow", 0, False), (2, "deny", None, False)]
     assert "Осталось" in d.card.left.text() and 0 < d.card.remaining() <= 120
     from rubezh.gui.widgets import prompt_rows
     rows = dict(prompt_rows(p))
@@ -397,6 +598,13 @@ def test_tray_service_without_tray_shows_prompts(app):
     wait_until(lambda: 2 not in svc.dialogs)
     assert all(p["id"] != 2 for p in client.prompts()["prompts"])
     assert any(d["verdict"] == "drop" and "curl" in d["title"] for d in client.decisions()["decisions"])
+    # входящий запрос: в окне есть «В чёрный список» — адрес источника попадает в чёрный список вместе с решением
+    dlg = svc.dialogs[3]
+    assert [b.text() for b in dlg.card.buttons] == ["Разрешить однократно", "Разрешить всегда", "Запретить порт",
+                                                    "В чёрный список"]
+    dlg.card.buttons[3].click()
+    wait_until(lambda: 3 not in svc.dialogs)
+    assert any(i["net"] == "10.10.0.31/32" and i["source"] == "запрос №3" for i in client.blacklist()["items"])
     svc.mode_actions["strict"].trigger()
     wait_until(lambda: svc.mode == "strict" and svc.mode_menu.title() == "Режим: Строгий")
     svc.stop()

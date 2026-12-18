@@ -312,12 +312,12 @@ def _prompts(app, r):
 def _decide(app, r, pid):
     d = r.body.get("duration")
     return app.mgr.prompts.decide(int(pid), str(r.body.get("action", "")), r.user.login,
-                                  None if d is None else float(d))
+                                  None if d is None else float(d), bool(r.body.get("blacklist")))
 
 
 @route("GET", "/api/decisions")
 def _decisions(app, r):
-    return {"decisions": app.mgr.prompts.decisions()}
+    return {"decisions": app.mgr.prompts.decisions(r.q("kind"), r.q("verdict"))}
 
 
 @route("DELETE", r"/api/decisions/(\d+)", "operator")

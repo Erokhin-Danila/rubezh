@@ -24,6 +24,16 @@ def default_victim(c: dict) -> str:
     return host_of(c["src"] if c.get("hook") == "input" else c["dst"])
 
 
+def basis_cell(c: dict) -> Cell:
+    """Основание пропуска: соединение пропущено по разрешению оператора на запрос (поле decision)."""
+    d = c.get("decision")
+    if not d:
+        return Cell("")
+    until = fmt.fmt_dt(d["expires"]) if d.get("expires") else "бессрочно"
+    return Cell("◆ решение оператора", color=COLORS["ask"],
+                tip=f"Разрешено по запросу: {d.get('object') or ''}; кто: {d.get('who') or '—'}; до: {until}")
+
+
 class KillDialog(QDialog):
     """Подтверждение разрыва; при блокировке — выбор адреса для чёрного списка."""
 
@@ -85,8 +95,8 @@ class ConnectionsPage(Page):
         self.count = label("", "small")
         lay.addLayout(hbox(self.filter, self.search, None, self.count))
         self.table = DataTable(["Программа", "Направление", "Источник", "Назначение", "Сайт", "Протокол", "Состояние",
-                                "Пакеты / байты", "Возраст / простой"],
-                               [150, 95, 160, 160, 150, 65, 100, 110, None],
+                                "Пакеты / байты", "Возраст / простой", "Основание"],
+                               [150, 95, 160, 160, 150, 65, 100, 110, None, 160],
                                "Ничего не найдено. Измените фильтр или запрос.")
         self.table.itemSelectionChanged.connect(self.update_buttons)
         tbl = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
@@ -132,7 +142,8 @@ class ConnectionsPage(Page):
                         Cell(c["proto"], mono=True),
                         Cell(fmt.TCP_STATE.get(low, state or "—"), color=color),
                         Cell(f"{fmt.fmt_num(c.get('pkts'))} / {fmt.fmt_bytes(c.get('bytes'))}", right=True),
-                        Cell(f"{fmt.fmt_dur(c.get('age'))} / {fmt.fmt_dur(c.get('idle'))}", color=COLORS["muted"])])
+                        Cell(f"{fmt.fmt_dur(c.get('age'))} / {fmt.fmt_dur(c.get('idle'))}", color=COLORS["muted"]),
+                        basis_cell(c)])
         self.table.set_rows(out, [(c["proto"], c["src"], c["dst"]) for c in rows])
         self.by_key = {(c["proto"], c["src"], c["dst"]): c for c in rows}
         self.update_buttons()

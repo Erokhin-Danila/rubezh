@@ -358,16 +358,19 @@ class ApiClient:
     def prompts(self) -> dict:
         return self.get("/api/prompts")
 
-    def decide(self, pid: int, action: str, duration: float | None = None) -> dict:
+    def decide(self, pid: int, action: str, duration: float | None = None, blacklist: bool = False) -> dict:
         """action: allow / deny. duration: None — по умолчанию (allow — один раз, deny — всегда);
-        0 — бессрочно; N — секунд."""
+        0 — бессрочно; N — секунд. blacklist — внести адрес источника в чёрный список (только deny, вид input)."""
         body: dict = {"action": action}
         if duration is not None:
             body["duration"] = duration
+        if blacklist:
+            body["blacklist"] = True
         return self.post(f"/api/prompts/{int(pid)}", body)
 
-    def decisions(self) -> dict:
-        return self.get("/api/decisions")
+    def decisions(self, kind: str = "", verdict: str = "") -> dict:
+        """Действующие решения; kind: input / app / domain, verdict: accept / drop (пусто — все)."""
+        return self.get("/api/decisions", kind=kind, verdict=verdict)
 
     def forget(self, did: int) -> dict:
         return self.delete(f"/api/decisions/{int(did)}")

@@ -181,6 +181,20 @@ VERDICT_TEXT = {"block": "соединение будет сброшено", "al
 MAX_IMPORT = 20 * 1024 * 1024
 
 
+KIND_WHERE = {"input": "Соединения", "app": "Приложения → Исключения", "domain": "Сайты → Исключения"}
+
+
+def dec_object(kind: str, info: dict, title: str = "") -> str:
+    """Что разрешено или запрещено решением — коротко (как object_of на службе)."""
+    if kind == "input" and info.get("src"):
+        return f"{info['src']} → порт {info.get('dport')}/{info.get('proto', 'tcp')}"
+    if kind == "app":
+        return info.get("path") or info.get("comm") or title
+    if kind == "domain":
+        return info.get("registrable") or info.get("domain") or title
+    return title
+
+
 def site_parents(name: str) -> list[str]:
     """Имя и его родительские домены: a.b.example.com → [a.b.example.com, b.example.com, example.com]."""
     parts = name.split(".")
@@ -270,14 +284,14 @@ class DemoClient:
                       "comm": "postgres", "ifname": "enp0s9"}}]
         self.next_prompt = 4
         self.decisions_ = [
-            {"id": 11, "created": t - 1700, "who": "dorlov", "title": "10.10.0.15 → :8080/tcp",
-             "verdict": "accept", "expires": None},
-            {"id": 12, "created": t - 2000, "who": "dorlov", "title": "198.51.100.23 → :443/tcp",
-             "verdict": "drop", "expires": t + 86400 - 2000},
-            {"id": 13, "created": t - 3400, "who": "kmarina", "title": "/usr/bin/apt → deb.debian.org:80",
-             "verdict": "accept", "expires": None},
-            {"id": 14, "created": t - 4800, "who": "dorlov", "title": "/usr/bin/nc → 203.0.113.9:4444",
-             "verdict": "drop", "expires": t + 3600}]
+            self._dec(11, t - 1700, "dorlov", "Пустить клиента к nginx?", "accept", None, "input",
+                      {"src": "198.51.100.140", "dport": 443, "proto": "tcp"}, 8),
+            self._dec(12, t - 2000, "dorlov", "Пустить клиента к службе SSH?", "drop", t + 86400 - 2000, "input",
+                      {"src": "203.0.113.47", "dport": 22, "proto": "tcp"}, 12),
+            self._dec(15, t - 2600, "kmarina", "Пустить клиента к службе SSH?", "accept", t + 3000, "input",
+                      {"src": "192.168.56.1", "dport": 22, "proto": "tcp"}, 15),
+            self._dec(16, t - 3100, "kmarina", "Пустить клиента к PostgreSQL?", "drop", t + 7200, "input",
+                      {"src": "10.10.0.77", "dport": 5432, "proto": "tcp"}, 16)]
         self.next_decision = 40
         self.forgotten: set[int] = set()
         # сайты (этап 18)
@@ -289,13 +303,18 @@ class DemoClient:
         self.site_updating = 0.0                                          # время окончания обновления списков
         self.bl = [
             {"net": "198.51.100.0/24", "expires": t + 5400, "hits": 2186644},
-            {"net": "203.0.113.47", "expires": t + 80000, "hits": 18422},
-            {"net": "192.0.2.88", "expires": None, "hits": 3210},
-            {"net": "203.0.113.9", "expires": t + 540000, "hits": 412},
+            {"net": "203.0.113.47", "expires": t + 80000, "hits": 18422, "who": "dorlov", "created": t - 2000,
+             "source": "запрос №12", "reason": "перебор паролей SSH"},
+            {"net": "192.0.2.88", "expires": None, "hits": 3210, "who": "kmarina", "created": t - 36000,
+             "source": "разрыв соединения", "reason": "tcp 192.0.2.88:61002 → 10.10.0.20:3389"},
+            {"net": "203.0.113.9", "expires": t + 540000, "hits": 412, "who": "dorlov", "created": t - 90000,
+             "source": "вручную", "reason": "сервер управления майнера (цель nc)"},
             {"net": "198.51.100.71", "expires": t + 6000, "hits": 902114},
-            {"net": "2001:db8:4f::/48", "expires": None, "hits": 1077},
+            {"net": "2001:db8:4f::/48", "expires": None, "hits": 1077, "who": "kmarina", "created": t - 172800,
+             "source": "вручную", "reason": "сканирование портов"},
             {"net": "192.0.2.0/26", "expires": None, "hits": 644},
-            {"net": "203.0.113.128/25", "expires": t + 400000, "hits": 5903}]
+            {"net": "203.0.113.128/25", "expires": t + 400000, "hits": 5903, "who": "kmarina", "created": t - 4100,
+             "source": "вручную", "reason": "источник спама на 25/tcp"}]
         rows = sorted([(r[0], r) for r in EVENTS] + [(r[0], r) for r in DOMAIN_EVENTS], key=lambda x: x[0])
         self.events = [(self._devent if len(r) > 12 else self._event)(1000 - i, t - r[0], r)
                        for i, (_, r) in enumerate(rows)]
@@ -316,6 +335,14 @@ class DemoClient:
             {"login": "audit", "role": "viewer", "created": t - 86400 * 5, "locked_until": t + 540}]
 
     # ---------- построение данных ----------
+    @staticmethod
+    def _dec(did: int, created: float, who: str, title: str, verdict: str, expires, kind: str, info: dict,
+             prompt: int = 0) -> dict:
+        """Решение оператора в форме /api/decisions: вид, подробности, объект и «где видно»."""
+        return {"id": did, "created": created, "who": who, "akey": f"{kind}:{did}", "title": title, "verdict": verdict,
+                "expires": expires, "kind": kind, "info": info, "object": dec_object(kind, info, title),
+                "where": KIND_WHERE.get(kind, ""), "prompt": prompt}
+
     @staticmethod
     def _rules_text(listing: bool = False) -> str:
         out = ["table inet rubezh {\n\tset blacklist {\n\t\ttype ipv4_addr\n\t\tflags interval,timeout\n"
@@ -458,7 +485,19 @@ class DemoClient:
     def connections(self) -> dict:
         with self.lock:
             return {"conns": [dict(c, idle=(c["idle"] + int(time.time() - self.t0)) % 60,
-                                   age=c["age"] + int(time.time() - self.t0)) for c in self.conns]}
+                                   age=c["age"] + int(time.time() - self.t0), decision=self._conn_decision(c))
+                              for c in self.conns]}
+
+    def _conn_decision(self, c: dict) -> dict | None:
+        """Решение оператора, по которому пропущено соединение (разрешение «адрес и порт»), иначе None."""
+        src, dst = c["src"].rsplit(":", 1)[0], c["dst"].rsplit(":", 1)[-1]
+        t = time.time()
+        for d in self.decisions_:
+            i = d["info"]
+            if (d["kind"] == "input" and d["verdict"] == "accept" and (not d["expires"] or d["expires"] > t)
+                    and i.get("src") == src and str(i.get("dport")) == dst):
+                return {"id": d["id"], "who": d["who"], "expires": d["expires"], "object": d["object"]}
+        return None
 
     def _resolve(self, path: str, origin: str, pkg: str) -> tuple[str | None, str]:
         ex = {(e["scope"], e["value"]): e["action"] for e in self.app_ex}
@@ -738,14 +777,28 @@ class DemoClient:
                     p["last"] = t - 6
             return {"ttl": PROMPT_TTL, "prompts": [] if self.mode == "strict" else [dict(p) for p in self.prompts_]}
 
-    def decisions(self) -> dict:
+    def _all_decisions(self) -> list[dict]:
+        """Все действующие решения: принятые в демо, а также решения, привязанные к программам и сайтам из примеров."""
+        t = time.time()
+        out = [d for d in self.decisions_ if not d["expires"] or d["expires"] > t]
+        for k, a in enumerate(APPS):
+            if a[5] is not None and a[5] not in self.forgotten:
+                out.append(self._dec(a[5], self.t0 - 3600 * (k + 2), "dorlov" if k % 2 else "kmarina",
+                                     f"{a[1]} выходит в сеть", a[4], None, "app", {"path": a[1], "comm": a[0]}))
+        for k, (reg, (verdict, did)) in enumerate(self.site_dec.items()):
+            out.append(self._dec(did, self.t0 - 1800 * (k + 1), "kmarina", f"Сайт {reg}", verdict, None, "domain",
+                                 {"domain": reg, "registrable": reg}))
+        return sorted(out, key=lambda d: d["id"])
+
+    def decisions(self, kind: str = "", verdict: str = "") -> dict:
         with self.lock:
-            t = time.time()
-            return {"decisions": [dict(d) for d in self.decisions_ if not d["expires"] or d["expires"] > t]}
+            return {"decisions": [dict(d) for d in self._all_decisions()
+                                  if (not kind or d["kind"] == kind) and (not verdict or d["verdict"] == verdict)]}
 
     def blacklist(self) -> dict:
         with self.lock:
-            return {"items": [dict(i) for i in self.bl]}
+            return {"items": [dict(i) for i in self.bl],
+                    "denied": [dict(d) for d in self._all_decisions() if d["verdict"] == "drop"]}
 
     def journal(self, kind: str | None = None, verdict: str | None = None, q: str | None = None,
                 hook: str | None = None, limit: int = 200, after: int = 0) -> dict:
@@ -921,13 +974,15 @@ class DemoClient:
                     self.conns.remove(c)
                     victim = block_addr or host(src if c["hook"] == "input" else dst)
                     if block:
-                        self.bl.insert(0, {"net": victim, "expires": None, "hits": 0})
+                        self.bl.insert(0, {"net": victim, "expires": None, "hits": 0, "who": self.me_login,
+                                           "created": time.time(), "source": "разрыв соединения",
+                                           "reason": f"{proto} {src} → {dst}"})
                     self._audit(self.me_login, "разрыв соединения", f"{proto} {src} → {dst}"
                                 + (f"; {victim} в чёрный список" if block else ""))
                     return {"killed": 1, "blocked": victim if block else None}
         raise ApiError(400, "соединение не найдено (уже закрыто?)")
 
-    def decide(self, pid: int, action: str, duration: float | None = None) -> dict:
+    def decide(self, pid: int, action: str, duration: float | None = None, blacklist: bool = False) -> dict:
         self._need("operator")
         if action not in ("allow", "deny"):
             raise ApiError(400, "решение: allow или deny")
@@ -935,17 +990,35 @@ class DemoClient:
             p = next((p for p in self.prompts_ if p["id"] == int(pid)), None)
             if p is None:
                 raise ApiError(400, f"запрос {pid} уже решён")
+            if blacklist and (action != "deny" or p["kind"] != "input"):
+                raise ApiError(400, "в чёрный список вносится только адрес источника запрещённого входящего запроса")
             if duration is None:
                 duration = 60 if action == "allow" else 0
             verdict = "accept" if action == "allow" else "drop"
             exp = time.time() + duration if duration else None
             self.prompts_.remove(p)
-            self.decisions_.append({"id": self.next_decision, "created": time.time(), "who": self.me_login,
-                                    "title": p["title"], "verdict": verdict, "expires": exp})
+            d = self._dec(self.next_decision, time.time(), self.me_login, p["title"], verdict, exp, p["kind"],
+                          dict(p["info"]), int(pid))
+            self.decisions_ = [x for x in self.decisions_ if (x["kind"], x["object"]) != (d["kind"], d["object"])]
+            self.decisions_.append(d)
             self.next_decision += 1
             self._audit(self.me_login, "решение по запросу", f"{p['title']}: {verdict}"
                         + (f" на {duration:g} с" if duration else " бессрочно"))
-            return {"prompt": int(pid), "verdict": verdict, "expires": exp}
+            res = {"prompt": int(pid), "verdict": verdict, "expires": exp, "kind": d["kind"], "where": d["where"],
+                   "blacklisted": None}
+            if blacklist:
+                net = str(ipaddress.ip_network(p["info"]["src"], strict=False))
+                self._bl_put(net, duration, p["title"], f"запрос №{pid}")
+                res["blacklisted"], res["where"] = net, "Чёрный список → Адреса"
+            return res
+
+    def _bl_put(self, net: str, ttl: float, reason: str, source: str) -> None:
+        """Запись чёрного списка с автором, временем и источником (вызывать под self.lock)."""
+        self.bl = [i for i in self.bl if str(ipaddress.ip_network(i["net"], strict=False)) != net]
+        self.bl.insert(0, {"net": net, "expires": time.time() + ttl if ttl else None, "hits": 0,
+                           "who": self.me_login, "created": time.time(), "source": source, "reason": reason})
+        self._audit(self.me_login, "чёрный список: добавлен", f"{net}" + (f" на {ttl:g} с" if ttl else " бессрочно")
+                    + (f" — {reason}" if reason else ""))
 
     def forget(self, did: int) -> dict:
         self._need("operator")
@@ -972,10 +1045,7 @@ class DemoClient:
         except ValueError as e:
             raise ApiError(400, str(e)) from None
         with self.lock:
-            self.bl = [i for i in self.bl if i["net"] != str(n)]
-            self.bl.insert(0, {"net": str(n), "expires": time.time() + ttl if ttl else None, "hits": 0})
-            self._audit(self.me_login, "чёрный список: добавлен", f"{n}" + (f" на {ttl:g} с" if ttl else " бессрочно")
-                        + (f" — {reason}" if reason else ""))
+            self._bl_put(str(n), ttl, reason, "вручную")
         return {"net": str(n)}
 
     def blacklist_del(self, net: str) -> dict:
