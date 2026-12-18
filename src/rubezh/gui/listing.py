@@ -123,3 +123,21 @@ def parse_listing(text: str) -> list[dict]:
             continue
         cur["rules"].append(parse_rule(line))
     return chains
+
+
+def early_text(r: dict) -> tuple[str, str]:
+    """Правило раннего отсева (XDP) → (понятное описание, вид: synlimit / block / ""). Порт earlyText из app.js."""
+    src = " ".join(r.get("chips") or [])
+    m = re.search(r"limit\s+rate\s+over\s+(\d+)/second(?:\s+burst\s+(\d+)\s+packets)?", src)
+    if src.startswith("tcp flags syn") and m:
+        burst = m.group(2) or m.group(1)
+        return f"SYN: больше {m.group(1)}/с с одного адреса (запас {burst})", "synlimit"
+    m = re.match(r"^ip6?\s+saddr\s+(.+)$", src)
+    if m:
+        v = m.group(1).strip()
+        if v.startswith("{") and v.endswith("}"):
+            v = v[1:-1].strip()
+        if v.startswith("@"):
+            return f"источник из набора {v}", "block"
+        return f"источник: {v}", "block"
+    return src, ""

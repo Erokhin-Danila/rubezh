@@ -33,6 +33,9 @@ enum {
 	/* программа (только хук connect, cgroup): inode и устройство исполняемого файла,
 	 * пользователь, группа, процесс, «известна ли» (разрешена оператором), имя команды (16 байт) */
 	RZ_F_APPINO, RZ_F_APPDEV, RZ_F_UID, RZ_F_GID, RZ_F_PID, RZ_F_APPKNOWN, RZ_F_COMM,
+	/* сайт (этап 18, хуки output/forward): есть ли имя, категория (1 опасный, 2 подозрительный,
+	 * 3 DoH, 4 исключение, 5 обычный) */
+	RZ_F_DOMHAS, RZ_F_DOMCAT,
 };
 
 enum { RZ_CMP_EQ = 0, RZ_CMP_NE, RZ_CMP_LT, RZ_CMP_LE, RZ_CMP_GT, RZ_CMP_GE };
@@ -48,6 +51,8 @@ enum {
 
 #define RZ_LK_INV      1
 #define RZ_LK_PORT     2
+#define RZ_LK_DOM      4    /* набор имён: хэши полного имени и суффиксов, ключ — хэш в addr[0..7] */
+#define RZ_DOM_HASHES  9
 #define RZ_LIM_OVER    1
 #define RZ_LIM_PERSRC  2
 #define RZ_LIM_MINUTE  4    /* единица rate: 0 — секунда, 4 — минута, 8 — час */
@@ -218,6 +223,9 @@ struct rz_vm {
 	__u32 pad;
 	char  comm[16];
 	struct rz_ask_key ak;   /* рабочая область (стек eBPF мал) */
+	__u64 dh[RZ_DOM_HASHES];/* имя сайта: [0] — полное, далее суффиксы (этап 18) */
+	__u32 ndom;
+	__u32 domcat;
 };
 
 struct {
@@ -287,6 +295,8 @@ static __always_inline void rz_vm_load(struct rz_vm *vm, __u32 d, __u32 field)
 		break;
 	}
 	case RZ_F_COMM:     __builtin_memcpy(r, vm->comm, 16); break;
+	case RZ_F_DOMHAS:   r[0] = vm->ndom > 0; break;
+	case RZ_F_DOMCAT:   r[0] = vm->domcat; break;
 	}
 }
 
@@ -427,7 +437,24 @@ static long rz_vm_step(__u64 i, void *data)
 		__u32 set = (__u32)in->imm;
 		int hit;
 
-		if (in->flags & RZ_LK_PORT) {
+		if (in->flags & RZ_LK_DOM) {
+			struct rz_set_addr_key ak = { .prefixlen = 32 + 128 };
+
+			ak.set[0] = set >> 24;
+			ak.set[1] = set >> 16;
+			ak.set[2] = set >> 8;
+			ak.set[3] = set;
+			v = NULL;
+#pragma unroll
+			for (int j = 0; j < RZ_DOM_HASHES; j++) {
+				if (j >= vm->ndom)
+					break;
+				__builtin_memcpy(ak.addr, &vm->dh[j], 8);
+				v = bpf_map_lookup_elem(&set_addr, &ak);
+				if (v)
+					break;
+			}
+		} else if (in->flags & RZ_LK_PORT) {
 			struct rz_set_port_key pk = { .set = set, .port = (__u32)vm->r[s][0] };
 
 			v = bpf_map_lookup_elem(&set_port, &pk);
@@ -600,6 +627,8 @@ static __always_inline struct rz_vm *rz_vm_prepare(const struct rz_pkt *p, __u8 
 	vm->app_dev = vm->uid = vm->gid = vm->pid = 0;
 	vm->app_ino = 0;
 	__builtin_memset(vm->comm, 0, sizeof(vm->comm));
+	vm->ndom = 0;
+	vm->domcat = 0;
 	return vm;
 }
 

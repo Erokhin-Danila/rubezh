@@ -9,8 +9,8 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QGridLayout,
                              QWidget)
 
 from . import worker
-from .rulegen import (HOOKS, PROTOS, VERDICTS, WHERE, DuplicateRule, RuleSpec, build_rules, domains_of, insert_rule,
-                      notes_of, resolve_all, validate)
+from .rulegen import (EARLY_KINDS, HOOKS, PROTOS, VERDICTS, WHERE, DuplicateRule, RuleSpec, build_rules, chain_name,
+                      domains_of, insert_rule, notes_of, resolve_all, validate)
 from .theme import COLORS, mono_font, verdict_color
 from .widgets import button, hbox, label
 
@@ -23,7 +23,11 @@ LABELS = {
     "dport": "Порт назначения — номер, диапазон через «-» или имя службы",
     "iif": "Входной интерфейс — откуда пакет пришёл",
     "oif": "Выходной интерфейс — куда пакет уйдёт",
+    "saddr_early": "Адреса источника — IP, подсеть, диапазон через «-» или домен",
 }
+# ранний отсев (XDP): какие ячейки формы показываются
+EARLY_SHOW = {"block": {"hook", "early_kind", "saddr"}, "synlimit": {"hook", "early_kind", "syn_rate", "syn_burst"}}
+EARLY_ONLY = {"early_kind", "syn_rate", "syn_burst"}
 WHY_OFF = {
     "iif": {"output": "у исходящих пакетов нет входного интерфейса — они рождаются на этом узле"},
     "oif": {"input": "у входящих пакетов нет выходного интерфейса — они остаются на этом узле"},
@@ -69,6 +73,10 @@ class RuleBuilderDialog(QDialog):
 
         self.hook, self.proto = _combo(HOOKS), _combo(PROTOS)
         self.verdict, self.where = _combo(VERDICTS), _combo(WHERE)
+        self.early_kind = _combo(EARLY_KINDS)
+        self.syn_rate, self.syn_burst = QLineEdit(), QLineEdit()
+        self.syn_rate.setPlaceholderText("например, 200")
+        self.syn_burst.setPlaceholderText("не меньше предела")
         self.saddr, self.daddr = QLineEdit(), QLineEdit()
         self.sport, self.dport = QLineEdit(), QLineEdit()
         self.iif, self.oif = QLineEdit(), QLineEdit()
@@ -89,23 +97,31 @@ class RuleBuilderDialog(QDialog):
         self.err: dict[str, QLabel] = {}
         self.lbl: dict[str, QLabel] = {}
         rows = [("Направление (цепочка)", "hook", self.hook, "Действие", "verdict", self.verdict),
+                ("Что отсеивать", "early_kind", self.early_kind, None, None, QWidget()),
+                ("Предел — SYN в секунду с одного адреса", "syn_rate", self.syn_rate,
+                 "Запас — сколько SYN пропустить разом, прежде чем ограничивать", "syn_burst", self.syn_burst),
                 ("Протокол", "proto", self.proto, "Состояние соединения", None, self.new_only),
                 (LABELS["saddr"], "saddr", self.saddr, LABELS["daddr"], "daddr", self.daddr),
                 (LABELS["sport"], "sport", self.sport, LABELS["dport"], "dport", self.dport),
                 (LABELS["iif"], "iif", self.iif, LABELS["oif"], "oif", self.oif),
                 (None, None, self.log, "Метка в журнале", "log_prefix", self.log_prefix)]
         r = 0
+        self.cells: dict[str, list[QWidget]] = {}          # ячейка формы → подпись, поле, ошибка (скрываются вместе)
         for t1, k1, w1, t2, k2, w2 in rows:
             for col, t, k, w in ((0, t1, k1, w1), (1, t2, k2, w2)):
                 lb = label(t or "", "small", wrap=True)
                 g.addWidget(lb, r, col)
                 g.addWidget(w, r + 1, col)
+                name = k or {id(self.new_only): "new_only", id(self.log): "log"}.get(id(w), "")
+                if name:
+                    self.cells[name] = [lb, w]
                 if k:
                     self.lbl[k] = lb
                     self.w[k] = w
                     e = label("", "small", color=COLORS["drop"], wrap=True)
                     e.hide()
                     self.err[k] = e
+                    self.cells[k].append(e)
                     g.addWidget(e, r + 2, col)
             r += 3
         g.addWidget(label("Комментарий (попадёт в текст правил после #)", "small"), r, 0, 1, 2)
@@ -145,9 +161,10 @@ class RuleBuilderDialog(QDialog):
         self.dns_timer.timeout.connect(self.resolve_domains)
 
         self.load_spec(self.spec)
-        for c in (self.hook, self.proto, self.verdict, self.where):
+        for c in (self.hook, self.proto, self.verdict, self.where, self.early_kind):
             c.currentIndexChanged.connect(lambda _=0: self.update_view())
-        for e in (self.sport, self.dport, self.iif, self.oif, self.log_prefix, self.comment):
+        for e in (self.sport, self.dport, self.iif, self.oif, self.log_prefix, self.comment, self.syn_rate,
+                  self.syn_burst):
             e.textChanged.connect(lambda _="": self.update_view())
         for e in (self.saddr, self.daddr):
             e.textChanged.connect(lambda _="": (self.update_view(), self.dns_timer.start()))
@@ -163,7 +180,8 @@ class RuleBuilderDialog(QDialog):
         _set_combo(self.proto, s.proto)
         _set_combo(self.verdict, s.verdict)
         _set_combo(self.where, s.where)
-        for f in ("saddr", "daddr", "sport", "dport", "iif", "oif", "log_prefix", "comment"):
+        _set_combo(self.early_kind, s.early_kind)
+        for f in ("saddr", "daddr", "sport", "dport", "iif", "oif", "log_prefix", "comment", "syn_rate", "syn_burst"):
             getattr(self, f).setText(getattr(s, f))
         self.new_only.setChecked(s.new_only)
         self.log.setChecked(s.log)
@@ -171,6 +189,12 @@ class RuleBuilderDialog(QDialog):
     def current(self) -> RuleSpec:
         """Поля, которые к выбранной цепочке / протоколу не применяются, не учитываются (они выключены)."""
         hook, proto = self.hook.currentData(), self.proto.currentData()
+        if hook == "ingress":
+            kind = self.early_kind.currentData()
+            return RuleSpec(hook=hook, verdict="drop", early_kind=kind,
+                            saddr=self.saddr.text() if kind == "block" else "",
+                            syn_rate=self.syn_rate.text().strip(), syn_burst=self.syn_burst.text().strip(),
+                            comment=self.comment.text(), where=self.where.currentData())
         ports = proto in ("tcp", "udp", "tcp+udp")
         return RuleSpec(hook=hook, proto=proto, saddr=self.saddr.text(),
                         daddr=self.daddr.text(), sport=self.sport.text() if ports else "",
@@ -215,6 +239,17 @@ class RuleBuilderDialog(QDialog):
     def update_view(self) -> None:
         s = self.current()
         hook = s.hook
+        early = hook == "ingress"
+        show = EARLY_SHOW[s.early_kind] if early else None
+        for name, ws in self.cells.items():
+            vis = (name in show) if early else (name not in EARLY_ONLY)
+            for w in ws:
+                if w is self.err.get(name):
+                    if not vis:
+                        w.hide()
+                else:
+                    w.setVisible(vis)
+        self.lbl["saddr"].setText(LABELS["saddr_early"] if early else LABELS["saddr"])
         on = {"iif": hook in ("input", "forward"), "oif": hook in ("forward", "output"),
               "sport": s.proto in ("tcp", "udp", "tcp+udp"), "dport": s.proto in ("tcp", "udp", "tcp+udp")}
         for k, enabled in on.items():
@@ -234,11 +269,11 @@ class RuleBuilderDialog(QDialog):
                 try:
                     insert_rule(self.text, hook, lines, s.where)
                 except DuplicateRule as e:
-                    errs["proto"] = str(e)
+                    errs["hook" if early else "proto"] = str(e)
         for k, e in self.err.items():
             msg = errs.get(k, "")
             e.setText(msg)
-            e.setVisible(bool(msg))
+            e.setVisible(bool(msg) and self.w.get(k, e).isVisibleTo(self) if k in self.w else bool(msg))
             w = self.w.get(k)
             if w is not None:
                 w.setStyleSheet(f"border-color: {COLORS['drop']};" if msg else "")
@@ -254,7 +289,7 @@ class RuleBuilderDialog(QDialog):
             self.lines = lines
             color = verdict_color(s.verdict)
             self.preview.setText("<br>".join(
-                f'<span style="color:{muted}">chain {html.escape(hook)} › </span>'
+                f'<span style="color:{muted}">chain {html.escape(chain_name(hook))} › </span>'
                 f'<span style="color:{color}">{html.escape(ln)}</span>' for ln in lines))
         notes = [] if errs or waiting else notes_of(s, self.dns)
         self.notes.setText(" · ".join(html.escape(n) for n in notes))
@@ -263,6 +298,14 @@ class RuleBuilderDialog(QDialog):
 
     @staticmethod
     def hint_text(s: RuleSpec) -> str:
+        if s.hook == "ingress":
+            base = ("Ранний отсев работает в драйвере сетевой карты (XDP) на интерфейсах, где он включён "
+                    "(«Настройки» → «Сетевые интерфейсы»), — раньше всех остальных правил. Здесь только отбрасывают: "
+                    "журнала, портов и состояния соединения нет. ")
+            if s.early_kind == "synlimit":
+                return base + ("С одного адреса пропускается не больше «предела» SYN в секунду (плюс «запас» разом), "
+                               "лишние отбрасываются. Предел может быть один: прежний будет заменён.")
+            return base + "Все пакеты с этих адресов отбрасываются сразу — до правил, таблицы соединений и журнала."
         what = {"input": "пакеты, адресованные этому узлу", "forward": "пакеты, которые узел пересылает между сетями",
                 "output": "пакеты, которые отправляет сам узел"}[s.hook]
         act = {"drop": "будут молча отброшены", "reject": "получат отказ (TCP — сброс, UDP — «порт недоступен»)",

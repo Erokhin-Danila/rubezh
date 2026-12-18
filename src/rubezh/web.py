@@ -27,6 +27,7 @@ STATIC = os.path.join(os.path.dirname(__file__), "web")
 TLS_DIR = "/var/lib/rubezh/tls"
 COOKIE = "rz_session"
 MAX_BODY = 1 << 20
+MAX_IMPORT = 24 << 20      # свой список опасных сайтов (этап 18)
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
          ".ico": "image/x-icon", ".woff2": "font/woff2"}
@@ -155,6 +156,14 @@ def _export(app, r):
     return app.panel.set_export(bool(r.body.get("enabled")), r.user.login)
 
 
+@route("POST", "/api/xdp", "admin")
+def _xdp(app, r):
+    iface = r.body.get("iface")
+    if not isinstance(iface, str) or not iface or len(iface) > 15:
+        raise OpError("укажите интерфейс")
+    return app.panel.set_xdp(iface, bool(r.body.get("enabled")), r.user.login)
+
+
 @route("POST", "/api/rules/confirm", "admin")
 def _confirm(app, r):
     return app.mgr.confirm(r.user.login)
@@ -181,6 +190,115 @@ def _kill(app, r):
 @route("GET", "/api/apps")
 def _apps(app, r):
     return app.panel.apps()
+
+
+@route("POST", "/api/cgroup", "admin")
+def _cgroup(app, r):
+    return app.panel.set_cgroup(bool(r.body.get("enabled")), r.user.login)
+
+
+@route("POST", "/api/apps/trust", "admin")
+def _apps_trust(app, r):
+    b = r.body
+    return app.panel.set_app_trust(str(b.get("scope", "")), str(b.get("value", "")), str(b.get("action", "")),
+                                   r.user.login)
+
+
+@route("POST", "/api/apps/trust/delete", "admin")
+def _apps_trust_del(app, r):
+    try:
+        eid = int(r.body.get("id"))
+    except (TypeError, ValueError):
+        raise HttpError(400, "id — число") from None
+    return app.panel.del_app_trust(eid, r.user.login)
+
+
+@route("POST", "/api/apps/rules", "admin")
+def _apps_rules(app, r):
+    items = r.body.get("items")
+    if not isinstance(items, list) or not all(isinstance(x, dict) for x in items) or len(items) > 200:
+        raise HttpError(400, "items — список до 200 программ")
+    return app.panel.app_rules(items, r.user.login)
+
+
+# ---------- сайты (этап 18) ----------
+def _int(v, what="id") -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise HttpError(400, f"{what} — число") from None
+
+
+@route("GET", "/api/domains")
+def _domains(app, r):
+    return app.panel.sites()
+
+
+@route("GET", "/api/domains/check")
+def _domains_check(app, r):
+    return app.panel.site_check(r.q("name"))
+
+
+@route("POST", "/api/domains/filter", "admin")
+def _domains_filter(app, r):
+    return app.panel.set_sites(bool(r.body.get("enabled")), r.user.login)
+
+
+@route("POST", "/api/domains/options", "admin")
+def _domains_options(app, r):
+    b = r.body
+    return app.panel.site_options(r.user.login, None if "noquic" not in b else bool(b["noquic"]),
+                                  None if "nodoh" not in b else bool(b["nodoh"]))
+
+
+@route("POST", "/api/domains/trust", "admin")
+def _domains_trust(app, r):
+    return app.panel.site_trust(str(r.body.get("name", "")), str(r.body.get("action", "")), r.user.login)
+
+
+@route("POST", "/api/domains/trust/delete", "admin")
+def _domains_trust_del(app, r):
+    return app.panel.site_trust_del(_int(r.body.get("id")), r.user.login)
+
+
+@route("POST", "/api/domains/protect", "admin")
+def _domains_protect(app, r):
+    return app.panel.site_protect(str(r.body.get("name", "")), r.user.login)
+
+
+@route("POST", "/api/domains/protect/delete", "admin")
+def _domains_protect_del(app, r):
+    return app.panel.site_protect_del(_int(r.body.get("id")), r.user.login)
+
+
+@route("POST", "/api/domains/sources", "admin")
+def _domains_src_add(app, r):
+    b = r.body
+    return app.panel.site_source_add(str(b.get("name", "")), str(b.get("url", "")), str(b.get("fmt", "domains")),
+                                     r.user.login)
+
+
+@route("POST", "/api/domains/sources/toggle", "admin")
+def _domains_src_toggle(app, r):
+    return app.panel.site_source_toggle(_int(r.body.get("id")), bool(r.body.get("enabled")), r.user.login)
+
+
+@route("POST", "/api/domains/sources/delete", "admin")
+def _domains_src_del(app, r):
+    return app.panel.site_source_del(_int(r.body.get("id")), r.user.login)
+
+
+@route("POST", "/api/domains/update", "admin")
+def _domains_update(app, r):
+    return app.panel.site_update(r.user.login)
+
+
+@route("POST", "/api/domains/import", "admin")
+def _domains_import(app, r):
+    text = r.body.get("text")
+    if not isinstance(text, str):
+        raise HttpError(400, "text — содержимое списка")
+    return app.panel.site_import(str(r.body.get("name", "Свой список"))[:100], text, r.user.login)
 
 
 @route("GET", "/api/prompts")
@@ -314,7 +432,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
-        if n > MAX_BODY:
+        limit = MAX_IMPORT if self.path.split("?", 1)[0] == "/api/domains/import" else MAX_BODY
+        if n > limit:
             raise HttpError(413, "слишком большой запрос")
         if not n:
             return {}

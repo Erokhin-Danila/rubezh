@@ -27,7 +27,10 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/rubezh /var/log/rubezh /run /sys/fs/bpf
 ProtectHome=read-only
-PrivateTmp=yes
+# Без PrivateTmp: служба проверяет программы, которые выходят в сеть (этап 17), и должна видеть тот же /tmp,
+# что и они, — подброшенные программы чаще всего лежат именно там. Доступ к нему — только на чтение
+# (ProtectSystem=strict, запись — лишь в ReadWritePaths).
+PrivateTmp=no
 PrivateDevices=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

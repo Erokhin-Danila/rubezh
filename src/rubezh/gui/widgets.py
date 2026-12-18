@@ -309,6 +309,16 @@ def prompt_rows(p: dict) -> list[tuple[str, str]]:
         if value not in (None, ""):
             rows.append((name, str(value)))
 
+    if p.get("kind") == "domain":                     # сайт (этап 18): имя, основной домен, причина, кто обращается
+        add("Сайт", i.get("domain"))
+        if i.get("registrable") != i.get("domain"):
+            add("Основной домен", i.get("registrable"))
+        add("Причина", i.get("reason"))
+        add("Кто обращается", i.get("client"))
+        add("Адрес", fmt.addr(i["dst"], i.get("dport")) if i.get("dst") else "")
+        add("Протокол", i.get("proto"))
+        add("Имя получено из", fmt.via_text(i.get("via")))
+        return rows
     prog = i.get("comm") or ""
     add("Программа", prog)
     add("Путь", i.get("path"))

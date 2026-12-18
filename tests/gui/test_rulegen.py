@@ -178,3 +178,36 @@ def test_build_and_insert():
     assert "duplicate" in again["errors"] and again["duplicate_line"] == r["line"]
     bad = build_and_insert(RuleSpec(daddr="nx.test"), GATEWAY, resolver=lambda names: {n: [] for n in names})
     assert "daddr" in bad["errors"] and "text" not in bad
+
+
+def test_early_rules():
+    """Этап 16: ранний отсев (XDP) — адреса источника и предел SYN; цепочка early создаётся, предел заменяется."""
+    s = RuleSpec(hook="ingress", early_kind="block", saddr="203.0.113.0/24, 198.51.100.7, 2001:db8::1", comment="скан")
+    assert build_rules(s) == ["ip saddr { 198.51.100.7, 203.0.113.0/24 } drop   # скан", "ip6 saddr 2001:db8::1 drop   # скан"]
+    r = build_and_insert(s, GATEWAY, resolver=lambda names: {})
+    assert r["errors"] == {} and "chain early {" in r["text"] and "type filter hook ingress priority -100;" in r["text"]
+    compiles(r["text"])
+    syn = RuleSpec(hook="ingress", early_kind="synlimit", syn_rate="300", syn_burst="600")
+    assert build_rules(syn) == ["tcp flags syn limit rate over 300/second burst 600 packets per saddr drop"]
+    t2, ln = insert_rule(r["text"], "ingress", build_rules(syn))
+    syn2 = RuleSpec(hook="ingress", early_kind="synlimit", syn_rate="100", syn_burst="200")
+    t3, ln3 = insert_rule(t2, "ingress", build_rules(syn2))             # предел один: прежний заменён
+    assert ln3 == ln and t3.count("tcp flags syn limit") == 1 and "over 100/second burst 200" in t3
+    compiles(t3)
+    with pytest.raises(DuplicateRule):
+        insert_rule(t3, "ingress", build_rules(syn2))
+    # в lab.rbz цепочка early уже есть — предел заменяется в ней же
+    t4, _ = insert_rule(LAB, "ingress", build_rules(syn2))
+    assert t4.count("chain early") == 1 and t4.count("tcp flags syn limit") == 1
+    compiles(t4)
+
+
+@pytest.mark.parametrize("spec,field", [
+    (RuleSpec(hook="ingress", early_kind="block"), "saddr"),
+    (RuleSpec(hook="ingress", early_kind="block", saddr="не-адрес!"), "saddr"),
+    (RuleSpec(hook="ingress", early_kind="synlimit", syn_rate="0"), "syn_rate"),
+    (RuleSpec(hook="ingress", early_kind="synlimit", syn_rate="500", syn_burst="10"), "syn_burst"),
+    (RuleSpec(hook="ingress", early_kind="xx"), "early_kind"),
+])
+def test_early_errors(spec, field):
+    assert field in validate(spec)

@@ -10,7 +10,7 @@ import os
 import struct
 
 from . import codegen, ir
-from .maps import Maps
+from .maps import CFG_DOMRULES, Maps
 
 META_DIR = "/run/rubezh"
 CHAIN = struct.Struct("<II")
@@ -63,6 +63,10 @@ def apply(m: Maps, rs: ir.Ruleset, meta_dir: str | None = META_DIR, source: str 
         ci.update(struct.pack("<I", gen * codegen.HOOK_SLOTS + hook), CHAIN.pack(start, policy))
 
     cfg.active_gen = gen                       # ← атомарное переключение
+    # этап 18: правила с «domain …» — ядро разбирает имена сайтов и при выключенном фильтре сайтов
+    uses_dom = any(getattr(e, "field", None) == "domhas" for c in rs.chains.values() for r in c.rules
+                   for e in r.exprs)
+    cfg.flags = cfg.flags | CFG_DOMRULES if uses_dom else cfg.flags & ~CFG_DOMRULES
     m.set_config(cfg)
 
     if meta_dir:

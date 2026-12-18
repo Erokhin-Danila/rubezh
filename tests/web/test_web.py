@@ -32,6 +32,16 @@ class FakeMap(dict):
             raise OSError("нет ключа")
         del self[bytes(k)]
 
+    def update_batch(self, ks, vs):
+        n = len(ks) // 8
+        w = len(vs) // n
+        for i in range(n):
+            self[bytes(ks[i * 8:(i + 1) * 8])] = bytes(vs[i * w:(i + 1) * w])
+
+    def delete_batch(self, ks):
+        for i in range(0, len(ks), 8):
+            self.pop(bytes(ks[i:i + 8]), None)
+
 
 class FakeMaps:
     def __init__(self):
@@ -350,6 +360,52 @@ def test_export_switch(env, tmp_path):
     ex.close()
 
 
+def test_xdp_switch(env, monkeypatch):
+    """Этап 15: ранний отсев XDP включается/выключается по интерфейсам; выбор — в БД, действия — в аудите."""
+    from rubezh import loader
+    srv, mgr, a, fm, st = env
+    attached = []
+    monkeypatch.setattr(loader, "attached", lambda: {"xdp": list(attached), "tc": ["lo"], "cgroup": []})
+    monkeypatch.setattr(loader, "attach_xdp", lambda i: attached.append(i) or "generic")
+    monkeypatch.setattr(loader, "detach_xdp", lambda i: attached.remove(i))
+    monkeypatch.setattr(loader, "xdp_mode", lambda i: "generic" if i in attached else None)
+    pnl = srv.app.panel
+    pnl.tc_ifaces, pnl.xdp_ifaces = ["lo"], []
+    c = Client(srv)
+    c.login("admin", "admin-pass-1")
+    e = c.req("GET", "/api/status")[1]["early"]
+    assert e["ifaces"] == [{"name": "lo", "on": False, "mode": None}]
+    st_, r = c.req("POST", "/api/xdp", {"iface": "lo", "enabled": True})
+    assert st_ == 200 and r["ifaces"] == [{"name": "lo", "on": True, "mode": "generic"}], r
+    assert attached == ["lo"] and pnl.xdp_ifaces == ["lo"] and json.loads(st.get_setting("xdp.ifaces")) == ["lo"]
+    st_, r = c.req("POST", "/api/xdp", {"iface": "lo", "enabled": False})
+    assert st_ == 200 and not r["ifaces"][0]["on"] and attached == [] and st.get_setting("xdp.ifaces") == "[]"
+    acts = [x["details"] for x in st.audit_log(10) if x["action"] == "ранний отсев (XDP)"]
+    assert acts[:2] == ["lo: выключен", "lo: включён, режим общий"]
+    assert c.req("POST", "/api/xdp", {"iface": "eth-нет", "enabled": True})[0] == 400     # чужой интерфейс
+    assert c.req("POST", "/api/xdp", {"enabled": True})[0] == 400
+    o = Client(srv)
+    o.login("oper", "oper-pass-1")
+    assert o.req("POST", "/api/xdp", {"iface": "lo", "enabled": True})[0] == 403
+
+
+def test_apply_saved_xdp(tmp_path, monkeypatch):
+    """Этап 15: при запуске службы выбор из БД заменяет [interfaces] xdp и снимает лишние связи."""
+    from rubezh import loader, rubezhd, store
+    st = store.Store(str(tmp_path / "db.sqlite"))
+    cfg = {"interfaces": {"tc": ["lo"], "xdp": ["wlo1"], "cgroup": False}}
+    gone = []
+    monkeypatch.setattr(loader, "attached", lambda: {"xdp": ["wlo1", "eth9"], "tc": [], "cgroup": []})
+    monkeypatch.setattr(loader, "detach_xdp", gone.append)
+    rubezhd.apply_saved_xdp(cfg, st)                        # в БД ничего — файл настроек как есть
+    assert cfg["interfaces"]["xdp"] == ["wlo1"] and gone == []
+    st.set_setting("xdp.ifaces", '["eth9"]')
+    lst = cfg["interfaces"]["xdp"]
+    rubezhd.apply_saved_xdp(cfg, st)
+    assert cfg["interfaces"]["xdp"] is lst and lst == ["eth9"] and gone == ["wlo1"]
+    st.close()
+
+
 def test_prompts_blacklist_users(env):
     srv, mgr, a, fm, st = env
     now = time.time()
@@ -428,3 +484,104 @@ def test_publish_cert(tmp_path):
     assert dest.read_text() == (tls / "cert.pem").read_text()
     assert oct(dest.stat().st_mode & 0o777) == "0o644"
     assert not web.publish_cert(str(tmp_path / "нет"), str(dest))
+
+
+def test_rule_builder_early_api(env):
+    """Этап 16: POST /api/rules/build — ранний отсев (XDP): предел SYN, цепочка early создаётся."""
+    srv, mgr, a, fm, st = env
+    c = Client(srv)
+    c.login("admin", "admin-pass-1")
+    spec = {"hook": "ingress", "early_kind": "synlimit", "syn_rate": "150", "syn_burst": "300"}
+    st_, r = c.req("POST", "/api/rules/build", {"spec": spec, "text": RULES})
+    assert st_ == 200 and r["errors"] == {}, r
+    assert r["lines"] == ["tcp flags syn limit rate over 150/second burst 300 packets per saddr drop"]
+    assert "chain early {" in r["text"] and c.req("POST", "/api/rules/check", {"text": r["text"]})[0] == 200
+    st_, r = c.req("POST", "/api/rules/build", {"spec": {"hook": "ingress", "early_kind": "block"}, "text": RULES})
+    assert "saddr" in r["errors"]
+
+
+def test_apps_api(env, monkeypatch, tmp_path):
+    """Этап 17: /api/cgroup, /api/apps/trust, /api/apps/rules — только администратор; профилей нет."""
+    from rubezh import apptrust, loader
+    srv, mgr, a, fm, st = env
+    cg = []
+    monkeypatch.setattr(loader, "attached", lambda: {"xdp": [], "tc": ["lo"], "cgroup": list(cg)})
+    monkeypatch.setattr(loader, "attach_cgroup", lambda: cg.append("/sys/fs/cgroup"))
+    monkeypatch.setattr(loader, "detach_cgroup", lambda: cg.clear())
+    srv.app.panel.trust = apptrust.AppTrust(st, mgr.open_maps, apptrust.Dpkg(str(tmp_path / "nodpkg")),
+                                            cgroup_on=lambda: bool(cg))
+    c = Client(srv)
+    c.login("admin", "admin-pass-1")
+    s, r = c.req("GET", "/api/apps")
+    assert s == 200 and r["apps"] == [] and r["mode"] == "interactive" and r["cgroup"] is False
+    assert "profile" not in r
+    s, r = c.req("POST", "/api/cgroup", {"enabled": True})
+    assert s == 200 and r["cgroup"] and st.get_setting("cgroup.enabled") == "1"
+    assert c.req("POST", "/api/apps/profile", {"profile": "server"})[0] == 404   # профилей больше нет
+    s, r = c.req("POST", "/api/apps/trust", {"scope": "folder", "value": "/opt/x", "action": "deny"})
+    assert s == 200 and r["value"] == "/opt/x/"
+    ex = c.req("GET", "/api/apps")[1]["exceptions"]
+    assert [(e["scope"], e["value"], e["action"]) for e in ex] == [("folder", "/opt/x/", "deny")]
+    assert c.req("POST", "/api/apps/trust", {"scope": "user", "value": "x", "action": "deny"})[0] == 400
+    assert c.req("POST", "/api/apps/trust/delete", {"id": ex[0]["id"]})[0] == 200
+    assert c.req("POST", "/api/apps/trust/delete", {"id": "x"})[0] == 400
+    exe = tmp_path / "tool"
+    exe.write_bytes(b"\x7fELF")
+    s, r = c.req("POST", "/api/apps/rules", {"items": [{"path": str(exe), "action": "drop"}]})
+    assert s == 200 and r["lines"] == [f'app path "{exe}" drop'] and r["status"] == "pending"
+    assert c.req("POST", "/api/apps/rules", {"items": "x"})[0] == 400
+    assert c.req("POST", "/api/apps/rules", {"items": [{"path": "/нет/файла", "action": "drop"}]})[0] == 400
+    o = Client(srv)
+    o.login("oper", "oper-pass-1")
+    assert o.req("GET", "/api/apps")[0] == 200
+    for path, body in (("/api/cgroup", {"enabled": False}),
+                       ("/api/apps/trust", {"scope": "path", "value": "/x", "action": "deny"}),
+                       ("/api/apps/rules", {"items": []})):
+        assert o.req("POST", path, body)[0] == 403, path
+    s, r = c.req("POST", "/api/cgroup", {"enabled": False})
+    assert s == 200 and not r["cgroup"] and not cg
+
+
+def test_domains_api(env, tmp_path):
+    """Этап 18: раздел «Сайты» — состояние, проверка имени, исключения, защищаемые имена, списки, роли."""
+    from rubezh import domains as D
+    srv, mgr, a, fm, st = env
+    psl = D.PSL(text="com\nru\nxyz\norg\n")
+    srv.app.panel.domains = D.DomainFilter(st, mgr.open_maps, base=str(tmp_path / "dom"), psl=psl,
+                                           top=["google.com", "sberbank.ru"], fetch=lambda url: "")
+    srv.app.panel.domains.update_async = lambda *x: False
+    c = Client(srv)
+    c.login("admin", "admin-pass-1")
+    s, r = c.req("GET", "/api/domains")
+    assert s == 200 and r["enabled"] is False and r["noquic"] and r["nodoh"] and len(r["lists"]["sources"]) == 4
+    s, r = c.req("GET", "/api/domains/check?name=www.gogle.com")
+    assert s == 200 and r["cat"] == "suspicious" and "google.com" in r["reason"] and r["verdict"] == "ask"
+    assert c.req("GET", "/api/domains/check?name=a%20b")[0] == 400
+    s, r = c.req("POST", "/api/domains/filter", {"enabled": True})
+    assert s == 200 and fm.cfg.flags & maps.CFG_DOMAINS and st.get_setting("domains.enabled") == "1"
+    assert c.req("POST", "/api/domains/options", {"noquic": False})[1] == {"noquic": False, "nodoh": True}
+    assert not fm.cfg.flags & maps.CFG_NOQUIC
+    assert c.req("POST", "/api/domains/trust", {"name": "gogle.com", "action": "allow"})[0] == 200
+    assert c.req("POST", "/api/domains/trust", {"name": "gogle.com", "action": "maybe"})[0] == 400
+    assert c.req("GET", "/api/domains/check?name=gogle.com")[1]["cat"] == "exception"
+    ex = c.req("GET", "/api/domains")[1]["exceptions"]
+    assert c.req("POST", "/api/domains/trust/delete", {"id": ex[0]["id"]})[0] == 200
+    assert c.req("POST", "/api/domains/protect", {"name": "www.zavod-rubezh.ru"})[1] == {"name": "zavod-rubezh.ru"}
+    assert c.req("GET", "/api/domains/check?name=zavod-rubez.ru")[1]["cat"] == "suspicious"
+    s, r = c.req("POST", "/api/domains/import", {"name": "Свой", "text": "evil.test\nbad.test\n"})
+    assert s == 200 and r["count"] == 2
+    assert c.req("GET", "/api/domains/check?name=x.evil.test")[1]["verdict"] == "block"
+    src = c.req("GET", "/api/domains")[1]["lists"]["sources"]
+    own = [x for x in src if x["name"] == "Свой"][0]
+    assert c.req("POST", "/api/domains/sources/delete", {"id": src[0]["id"]})[0] == 400, "встроенный — нельзя"
+    assert c.req("POST", "/api/domains/sources/toggle", {"id": own["id"], "enabled": False})[0] == 200
+    assert c.req("GET", "/api/domains/check?name=x.evil.test")[1]["verdict"] == "allow"
+    assert c.req("POST", "/api/domains/sources/delete", {"id": own["id"]})[0] == 200
+    assert c.req("POST", "/api/domains/sources", {"name": "x", "url": "ftp://x", "fmt": "domains"})[0] == 400
+    assert c.req("GET", "/api/overview")[1]["domains"]["enabled"] is True
+    o = Client(srv)
+    o.login("oper", "oper-pass-1")
+    assert o.req("GET", "/api/domains")[0] == 200
+    for path, body in (("/api/domains/filter", {"enabled": False}), ("/api/domains/trust", {"name": "a.ru",
+                       "action": "deny"}), ("/api/domains/update", {}), ("/api/domains/import", {"text": "a.ru"})):
+        assert o.req("POST", path, body)[0] == 403, path

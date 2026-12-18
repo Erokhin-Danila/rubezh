@@ -12,7 +12,7 @@ COLORS = {
     "hover": "#1C2430", "sel": "#222C39", "line": "#263140", "line2": "#33404F", "line3": "#5C6B7D",
     "rowline": "#1E2731", "text": "#E7ECF2", "muted": "#9AA7B6", "muted2": "#B9C4D0",
     "accent": "#5AA9FF", "ok": "#5AA9FF", "drop": "#FF8A3D", "reject": "#FFA261", "ask": "#B69CFF",
-    "warn": "#E8B93C",
+    "warn": "#E8B93C", "danger": "#FF5C5C",
 }
 VERDICT_COLORS = {"accept": COLORS["ok"], "drop": COLORS["drop"], "reject": COLORS["reject"],
                   "ask": COLORS["ask"], "warn": COLORS["warn"]}

@@ -14,7 +14,10 @@ FIELDS = {"family": 1, "l4proto": 2, "saddr": 3, "daddr": 4, "sport": 5, "dport"
           "tcpflags": 7, "icmptype": 8, "icmpcode": 9, "len": 10, "iif": 11, "oif": 12,
           "ctstate": 13, "mark": 14, "hook": 15,
           # программа — только хук connect (cgroup): правила «app …»
-          "appino": 16, "appdev": 17, "uid": 18, "gid": 19, "pid": 20, "appknown": 21, "comm": 22}
+          "appino": 16, "appdev": 17, "uid": 18, "gid": 19, "pid": 20, "appknown": 21, "comm": 22,
+          # сайт (этап 18, хуки output/forward): есть ли имя, категория; «domain» — поиск в наборе имён
+          "domhas": 23, "domcat": 24, "domain": 0}
+DOM_CATS = {"listed": 1, "suspicious": 2, "doh": 3, "exception": 4, "normal": 5}
 ADDR_FIELDS = {"saddr", "daddr"}
 APP_FIELDS = {"appino", "appdev", "uid", "gid", "pid", "appknown", "comm"}
 WIDE_FIELDS = ADDR_FIELDS | {"comm"}        # 16-байтные значения (CMP16)
@@ -137,7 +140,7 @@ class Set:
     @property
     def is_port(self) -> bool:
         """Набор чисел (порты, типы ICMP, протоколы…) — хеш-карта set_port, иначе адреса — LPM."""
-        return self.type not in ("ipv4_addr", "ipv6_addr")
+        return self.type not in ("ipv4_addr", "ipv6_addr", "domain")
 
 
 @dataclass

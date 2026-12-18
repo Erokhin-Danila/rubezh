@@ -33,7 +33,8 @@ def event_record(ev, prefix: str, path: str, host: str) -> dict:
             "prefix": prefix, "hook": ev.hook, "action": ev.verdict, "protocol": ev.proto,
             "srcip": ev.src, "srcport": ev.sport, "dstip": ev.dst, "dstport": ev.dport,
             "ifname": ev.ifname() if ev.ifindex else "", "ct_state": ev.ct_state,
-            "pid": ev.pid, "uid": ev.uid, "comm": ev.comm, "path": path}
+            "pid": ev.pid, "uid": ev.uid, "comm": ev.comm, "path": path,
+            "domain": getattr(ev, "domain", "")}
 
 
 def audit_record(ts: float, who: str, action: str, details: str, host: str) -> dict:
@@ -79,6 +80,8 @@ def to_cef(r: dict) -> str:
                "deviceInboundInterface": r["ifname"], "cs1Label": "prefix", "cs1": r["prefix"]}
         if r["pid"]:
             ext.update(spid=r["pid"], sproc=r["comm"], filePath=r["path"], suid=r["uid"])
+        if r.get("domain"):
+            ext.update(dhost=r["domain"])
     hdr = "|".join(_cef_hdr(x) for x in ("Rubezh", "rubezhd", __version__, sig, name,
                                           CEF_SEV[severity(r)]))
     return f"CEF:0|{hdr}|" + " ".join(f"{k}={_cef_val(v)}" for k, v in ext.items() if v != "")

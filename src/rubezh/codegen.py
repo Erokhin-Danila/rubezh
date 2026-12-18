@@ -15,7 +15,7 @@ OP = dict(NOP=0, LD=1, CMP=2, CMP16=3, AND=4, AND16=5, RANGE=6, LOOKUP=7,
 CMPOP = {"==": 0, "!=": 1, "<": 2, "<=": 3, ">": 4, ">=": 5}
 V = {"continue": 0, "accept": 1, "drop": 2, "reject": 3, "jump": 4, "goto": 5, "return": 6, "ask": 7}
 HOOK_SLOTS = 8               # записей chain_index на поколение (bpf/vm.h RZ_HOOKS)
-LK_INV, LK_PORT = 1, 2
+LK_INV, LK_PORT, LK_DOM = 1, 2, 4
 LIM_OVER, LIM_PERSRC = 1, 2
 LIM_UNIT = {"second": 0, "minute": 4, "hour": 8}
 
@@ -74,6 +74,11 @@ def set_key_addr(set_id: int, net) -> bytes:
     return struct.pack("<I", 32 + net.prefixlen) + struct.pack(">I", set_id) + addr16(net.network_address)
 
 
+def set_key_domain(set_id: int, h: int) -> bytes:
+    """Имя в наборе domain: ключ set_addr с хэшем имени вместо адреса (поиск — LOOKUP с LK_DOM)."""
+    return struct.pack("<I", 160) + struct.pack(">I", set_id) + struct.pack("<Q", h) + bytes(8)
+
+
 def set_key_port(set_id: int, port: int) -> bytes:
     return struct.pack("<II", set_id, port)
 
@@ -88,7 +93,10 @@ def compile_ruleset(rs: ir.Ruleset, gen: int) -> Program:
         sid = (gen << 15) | n
         p.set_ids[name] = sid
         for el in s.elements:
-            if s.is_port:
+            if s.type == "domain":
+                from .domains import dhash
+                p.set_addr.append((set_key_domain(sid, dhash(el)), SET_VAL))
+            elif s.is_port:
                 lo_hi = el.split("-")
                 lo, hi = int(lo_hi[0]), int(lo_hi[-1])
                 for port in range(lo, hi + 1):
@@ -143,6 +151,12 @@ def compile_ruleset(rs: ir.Ruleset, gen: int) -> Program:
                     if e.set not in p.set_ids:
                         raise CompileError(f"нет набора @{e.set}")
                     s = rs.sets[e.set]
+                    if (s.type == "domain") != (e.field == "domain"):
+                        raise CompileError(f"набор @{e.set} ({s.type}) не подходит к полю {e.field}")
+                    if e.field == "domain":
+                        p.insns.append(_insn("LOOKUP", flags=LK_DOM | (LK_INV if e.neg else 0),
+                                             arg=PATCH_NEXT_RULE, imm=p.set_ids[e.set]))
+                        continue
                     if s.is_port == (e.field in ir.ADDR_FIELDS):
                         raise CompileError(f"набор @{e.set} ({s.type}) не подходит к полю {e.field}")
                     fl = (LK_INV if e.neg else 0) | (LK_PORT if s.is_port else 0)

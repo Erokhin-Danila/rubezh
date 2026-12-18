@@ -14,6 +14,17 @@ from ..widgets import Cell, DataTable, ModeCard, button, card, clear_layout, hbo
 from .base import Page
 
 
+def confirm_cgroup(parent, on: bool) -> bool:
+    """Выключение фильтра программ — с подтверждением (общий диалог для «Настроек» и «Приложений»)."""
+    if on:
+        return True
+    return QMessageBox.question(
+        parent, "Выключить фильтр программ",
+        "Выключить фильтр программ (cgroup)?\n\nПравила «app …» и доверие к пакетам перестанут действовать: "
+        "любая программа сможет подключаться к сети, если её не остановят остальные правила output. "
+        "Учёт программ продолжится опросом сокетов.") == QMessageBox.StandardButton.Yes
+
+
 class InfoGrid(QWidget):
     """Список «подпись — значение»; перерисовывается, только если данные изменились."""
 
@@ -38,6 +49,8 @@ class InfoGrid(QWidget):
             self.grid.addWidget(label(str(v), mono=True, wrap=True, selectable=True,
                                       color=row[2] if len(row) > 2 else None), n, 1)
 
+
+MODE_RU = {"driver": "в драйвере", "generic": "общий", "offload": "в карте"}
 
 AUTOSTART_SRC = "/usr/share/rubezh/gui/rubezh-tray.desktop"
 AUTOSTART_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
@@ -79,6 +92,7 @@ class SettingsPage(Page):
     def __init__(self, win):
         super().__init__(win)
         self.users: list[dict] | None = None
+        self.xdp_rows: dict[str, dict] = {}
         self.audit: list[dict] = []
         body = QWidget()
         col = QVBoxLayout(body)
@@ -148,15 +162,36 @@ class SettingsPage(Page):
         # интерфейсы
         ifs = QVBoxLayout()
         ifs.addWidget(label("Сетевые интерфейсы", "h2"))
-        ifs.addWidget(label("Где работают программы eBPF: фильтрация (tc) и ранний отсев в драйвере (XDP). "
-                            "Только просмотр.", "small", wrap=True))
+        ifs.addWidget(label(
+            "Где работают программы eBPF. Фильтрация (tc) — правила, таблица соединений, журнал. "
+            "Ранний отсев (XDP) — первый рубеж: ещё до обработки пакета ядром отбрасывает адреса из чёрного "
+            "списка, битые пакеты и SYN-флуд. Режим «в драйвере» — быстрый (серверные и виртуальные карты), "
+            "«общий» — Wi-Fi и простые карты: защищает так же, но без выигрыша в скорости. "
+            "Обычно ранний отсев включают на интерфейсе, который смотрит в интернет.", "small", wrap=True))
         self.ifs = DataTable(["Интерфейс", "Фильтрация (tc)", "Ранний отсев (XDP)"], [200, 200, None],
                              "Программы eBPF не подключены к интерфейсам.", mono=(0,))
         self.ifs.setMinimumHeight(150)
+        self.ifs.itemSelectionChanged.connect(self.update_xdp_btn)
         ifs.addWidget(self.ifs)
-        self.cgroup = label("", "small", wrap=True)
-        ifs.addWidget(self.cgroup)
+        self.xdp_btn = button("Включить ранний отсев", on_click=self.toggle_xdp)
+        self.xdp_hint = label("Выберите интерфейс:", "small")
+        ifs.addLayout(hbox(self.xdp_hint, self.xdp_btn, None))
+        self.early = label("", "small", wrap=True)
+        ifs.addWidget(self.early)
         col.addWidget(card(ifs, spacing=8))
+
+        # фильтр программ (cgroup, этап 17)
+        cgl = QVBoxLayout()
+        cgl.addWidget(label("Фильтр программ (cgroup)", "h2"))
+        cgl.addWidget(label(
+            "Перехватывает каждую попытку программы этого компьютера подключиться к сети (connect / sendmsg) — "
+            "ещё до того, как создан первый пакет. Нужен для правил «app …», доверия к пакетам и точного учёта "
+            "в разделе «Приложения». Выключен — правила по программам не действуют, а учёт ведётся опросом "
+            "сокетов раз в 5 с. Выбор сохраняется и действует после перезапуска службы.", "small", wrap=True))
+        self.cgroup = label("", "h2")
+        self.cg_btn = button("Включить фильтр программ", on_click=self.toggle_cgroup)
+        cgl.addLayout(hbox(self.cgroup, None, self.cg_btn))
+        col.addWidget(card(cgl, spacing=8))
 
         # пользователи
         usr = QVBoxLayout()
@@ -260,9 +295,41 @@ class SettingsPage(Page):
         names = lambda a: [fmt.item_name(x) for x in (a or [])]                     # noqa: E731
         xdp, tc, cg = names(st.get("xdp")), names(st.get("tc")), names(st.get("cgroup"))
         on = lambda b: Cell("● включено", color=COLORS["ok"]) if b else Cell("○ выключено", color=COLORS["muted"])  # noqa: E731
-        self.ifs.set_rows([[n, on(n in tc), on(n in xdp)] for n in dict.fromkeys(xdp + tc)])
-        self.cgroup.setText("Программы cgroup (фильтр исходящих соединений по программам): "
-                            + (", ".join(cg) if cg else "не подключены"))
+        early = st.get("early")
+        if early:       # служба этапа 15: список интерфейсов с режимом XDP
+            self.xdp_rows = {i["name"]: i for i in early.get("ifaces") or []}
+            names = list(self.xdp_rows)
+            for n in dict.fromkeys(xdp + tc):
+                if n not in self.xdp_rows:
+                    names.append(n)
+                    self.xdp_rows[n] = {"name": n, "on": n in xdp, "mode": None}
+
+            def xcell(i):
+                if not i["on"]:
+                    return on(False)
+                m = MODE_RU.get(i.get("mode") or "")
+                return Cell("● включено" + (f" · {m}" if m else ""), color=COLORS["ok"])
+            self.ifs.set_rows([[n, on(n in tc), xcell(self.xdp_rows[n])] for n in names], names)
+            rate, burst = early.get("syn_rate") or 0, early.get("syn_burst") or 0
+            self.early.setText(
+                "Ранний отсев отбрасывает: адреса из чёрного списка — всегда; битые пакеты — "
+                + ("да" if early.get("drop_bad", True) else "нет") + "; SYN-флуд — "
+                + (f"больше {rate} SYN/с с одного адреса (запас {burst})" if rate else
+                   "предел не задан (задаётся в правилах, цепочка с hook ingress)") + ".")
+        else:
+            self.xdp_rows = {}
+            names = list(dict.fromkeys(xdp + tc))
+            self.ifs.set_rows([[n, on(n in tc), on(n in xdp)] for n in names], names)
+            self.early.setText("")
+        self.update_xdp_btn()
+        self.cg_on = bool(cg)
+        self.cgroup.setText("● Фильтр программ включён" if cg else "○ Фильтр программ выключен")
+        self.cgroup.setStyleSheet(f"color: {COLORS['ok'] if cg else COLORS['muted']};")
+        self.cg_btn.setText("Выключить фильтр программ" if cg else "Включить фильтр программ")
+        set_variant(self.cg_btn, "drop" if cg else "primary")
+        admin = self.allowed("mode")
+        self.cg_btn.setEnabled(admin)
+        self.cg_btn.setToolTip("" if admin else self.denied_tip())
         self.update_buttons()
 
     def render_lists(self) -> None:
@@ -289,6 +356,40 @@ class SettingsPage(Page):
         key = self.users_table.selected_key()
         self.del_btn.setEnabled(key is not None and key != self.win.me["login"])
         self.del_btn.setToolTip("Нельзя удалить собственную учётную запись" if key == self.win.me["login"] else "")
+
+    # ---------- ранний отсев XDP (этап 15) ----------
+    def update_xdp_btn(self) -> None:
+        key = self.ifs.selected_key()
+        row = self.xdp_rows.get(key) if key else None
+        on = bool(row and row["on"])
+        self.xdp_btn.setText("Выключить ранний отсев" if on else "Включить ранний отсев")
+        set_variant(self.xdp_btn, "drop" if on else "primary")
+        admin = self.allowed("mode")
+        self.xdp_btn.setEnabled(bool(row) and admin)
+        self.xdp_btn.setToolTip("" if admin else self.denied_tip())
+        self.xdp_hint.setText(f"Интерфейс {key}:" if row else "Выберите интерфейс:")
+
+    def toggle_xdp(self) -> None:
+        key = self.ifs.selected_key()
+        row = self.xdp_rows.get(key) if key else None
+        if not row:
+            return
+        on = not row["on"]
+        if not on and QMessageBox.question(
+                self, "Выключить ранний отсев",
+                f"Выключить ранний отсев (XDP) на {key}?\n\nЗащита от SYN-флуда и битых пакетов на этом интерфейсе "
+                "будет снята. Чёрный список продолжит действовать в основном фильтре (tc).") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.act(lambda: self.client.set_xdp(key, on),
+                 f"Ранний отсев на {key} " + ("включён" if on else "выключен"))
+
+    # ---------- фильтр программ (этап 17) ----------
+    def toggle_cgroup(self) -> None:
+        on = not getattr(self, "cg_on", False)
+        if not confirm_cgroup(self, on):
+            return
+        self.act(lambda: self.client.set_cgroup(on), "Фильтр программ " + ("включён" if on else "выключен"))
 
     # ---------- экспорт в SIEM (этап 14) ----------
     def paint_export(self) -> None:

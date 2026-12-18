@@ -63,6 +63,8 @@ _lookup = _fn("bpf_map_lookup_elem", c_int, c_int, c_void_p, c_void_p)
 _delete = _fn("bpf_map_delete_elem", c_int, c_int, c_void_p)
 _next_key = _fn("bpf_map_get_next_key", c_int, c_int, c_void_p, c_void_p)
 _map_info = _fn("bpf_map_get_info_by_fd", c_int, c_int, c_void_p, ctypes.POINTER(c_uint32))
+_upd_batch = _fn("bpf_map_update_batch", c_int, c_int, c_void_p, c_void_p, ctypes.POINTER(c_uint32), c_void_p)
+_del_batch = _fn("bpf_map_delete_batch", c_int, c_int, c_void_p, ctypes.POINTER(c_uint32), c_void_p)
 _test_run = _fn("bpf_prog_test_run_opts", c_int, c_int, c_void_p)
 _ncpus = _fn("libbpf_num_possible_cpus", c_int)
 
@@ -178,6 +180,37 @@ class Map:
         rc = _delete(self.fd, self._kbuf(key))
         if rc:
             raise _err(f"удаление из {self.name}", rc)
+
+    def update_batch(self, keys: bytes, values: bytes, chunk: int = 8192) -> None:
+        """Записать много пар сразу (ключи и значения подряд, одинакового размера)."""
+        ks, vs = self.key_size, self.value_size
+        n = len(keys) // ks
+        if n * ks != len(keys) or n * vs != len(values):
+            raise ValueError(f"{self.name}: размеры пакета не совпадают")
+        for i in range(0, n, chunk):
+            m = min(chunk, n - i)
+            kb = ctypes.create_string_buffer(keys[i * ks:(i + m) * ks], m * ks)
+            vb = ctypes.create_string_buffer(values[i * vs:(i + m) * vs], m * vs)
+            cnt = c_uint32(m)
+            rc = _upd_batch(self.fd, kb, vb, ctypes.byref(cnt), None)
+            if rc:
+                raise _err(f"пакетная запись в {self.name}", rc)
+
+    def delete_batch(self, keys: bytes, chunk: int = 8192) -> None:
+        """Удалить много ключей; отсутствующие пропускаются поштучно."""
+        ks = self.key_size
+        n = len(keys) // ks
+        for i in range(0, n, chunk):
+            m = min(chunk, n - i)
+            kb = ctypes.create_string_buffer(keys[i * ks:(i + m) * ks], m * ks)
+            cnt = c_uint32(m)
+            rc = _del_batch(self.fd, kb, ctypes.byref(cnt), None)
+            if rc:
+                for j in range(cnt.value, m):
+                    try:
+                        self.delete(keys[(i + j) * ks:(i + j + 1) * ks])
+                    except OSError:
+                        pass
 
     def keys(self):
         cur = None

@@ -178,11 +178,14 @@ def event_loop(mgr, stop, exporter=None) -> None:
     def on(raw):
         ev = events.decode(raw)
         try:
+            dom = getattr(mgr, "domains", None)
+            if ev.kind in ("domain", "domask") and dom is not None and not dom.on_event(ev):
+                return                              # новое имя сайта: только классификация, не журнал
             prefix = events.prefix_of(ev, logs())
             path = mgr.prompts.on_event(ev, prefix)
             if exporter:
                 exporter.event(ev, prefix, path or "")
-            if ev.kind == "ask":
+            if ev.kind in ("ask", "domask"):
                 log(f"ЗАПРОС: {events.fmt(ev)}")
         except Exception as e:
             log(f"ошибка обработки события: {e}")
@@ -253,6 +256,94 @@ def attach_missing(cfg: dict, warned: set) -> None:
         log(f"программы cgroup подключены к {loader.CGROUP_ROOT} (правила app …)")
 
 
+def apply_saved_xdp(cfg: dict, st) -> None:
+    """Этап 15: выбор интерфейсов для XDP из интерфейса (settings: xdp.ifaces) важнее файла настроек;
+    закреплённые с прошлого запуска связи XDP на снятых интерфейсах убираются."""
+    import json
+    saved = st.get_setting("xdp.ifaces", "")
+    if not saved:
+        return
+    try:
+        names = [str(x) for x in json.loads(saved)]
+    except (ValueError, TypeError):
+        log("xdp.ifaces в БД повреждён — используются интерфейсы из файла настроек")
+        return
+    cfg["interfaces"]["xdp"][:] = names
+    for i in loader.attached()["xdp"]:
+        if i not in names:
+            try:
+                loader.detach_xdp(i)
+                log(f"xdp снята с {i} (выключена в настройках приложения)")
+            except Exception as e:                  # noqa: BLE001
+                log(f"не удалось снять xdp с {i}: {e}")
+
+
+def apply_saved_cgroup(cfg: dict, st) -> None:
+    """Этап 17: фильтр программ включается/выключается из интерфейса (settings: cgroup.enabled); выбор
+    важнее файла настроек. Выключен — закреплённые с прошлого запуска связи cgroup снимаются."""
+    saved = st.get_setting("cgroup.enabled", "")
+    if saved not in ("0", "1"):
+        return
+    cfg["interfaces"]["cgroup"] = saved == "1"
+    if saved == "0" and loader.attached()["cgroup"]:
+        try:
+            loader.detach_cgroup()
+            log("фильтр программ (cgroup) снят — выключен в настройках приложения")
+        except Exception as e:                      # noqa: BLE001
+            log(f"не удалось снять cgroup: {e}")
+
+
+def trust_task(trust, mgr, stop) -> None:
+    """Фон: проверка происхождения программ и решения доверия; после обновления пакетов — перепроверка
+    и перекомпиляция правил «app path» (у обновлённых файлов новые inode)."""
+    import re
+    try:
+        r = trust.reconcile()
+        log(f"доверие программам: из пакетов разрешено {r['allow']}, изменённых запрещено {r['deny']}; "
+            f"незнакомые — по режиму работы")
+    except Exception as e:                          # noqa: BLE001
+        log(f"доверие программам: ошибка проверки: {e}")
+    n = 0
+    while not stop.wait(5.0):                       # проверка dpkg/status — один stat
+        n += 1
+        try:
+            changed = trust.dpkg_changed()
+            if changed or n % 120 == 0:             # пакеты обновились — или раз в 10 минут
+                r = trust.reconcile()
+                if changed:
+                    log(f"пакеты обновлены: программы перепроверены (разрешено {r['allow']}, "
+                        f"запрещено {r['deny']})")
+                    cur = mgr.store.active()
+                    if cur and re.search(r"\bapp\s+path\b", cur["text"]):
+                        rc = mgr.recompile("обновление пакетов")
+                        if rc:
+                            log(f"правила app path перекомпилированы: версия {rc['version']}, поколение {rc['gen']}")
+        except Exception as e:                      # noqa: BLE001
+            log(f"доверие программам: {e}")
+
+
+def domains_task(dom, stop) -> None:
+    """Фон: фильтр сайтов — списки с диска, сверка карты dom_dec, обновление списков раз в сутки."""
+    try:
+        r = dom.restore()
+        if "error" in r:
+            log(f"фильтр сайтов: {r['error']}")
+        else:
+            log(f"фильтр сайтов: {'включён' if dom.enabled() else 'выключен'}; в списках опасных сайтов "
+                f"{r['listed']} имён, других решений {r['other']}")
+    except Exception as e:                          # noqa: BLE001
+        log(f"фильтр сайтов: ошибка запуска: {e}")
+    n = 0
+    while not stop.wait(60.0):
+        n += 1
+        try:
+            dom.tick()
+            if n % 60 == 0:
+                dom.prune()
+        except Exception as e:                      # noqa: BLE001
+            log(f"фильтр сайтов: {e}")
+
+
 def initial_rules(mgr, path: str) -> dict | None:
     """Первый запуск (в БД нет версий): применить начальный набор правил из файла."""
     if not path or not os.path.exists(path):
@@ -270,6 +361,10 @@ def cmd_run(a) -> None:
     from .maps import with_mode
 
     cfg = config.from_args(a)
+    svc = cfg["service"]
+    st = store.Store(svc["db"])
+    apply_saved_xdp(cfg, st)
+    apply_saved_cgroup(cfg, st)
     warned: set = set()
     upgraded = True
     try:
@@ -288,8 +383,6 @@ def cmd_run(a) -> None:
     if not any(loader.attached().values()):     # нужны закреплённые карты для правил
         raise RuntimeError("ни один интерфейс из настроек не найден в системе")
 
-    svc = cfg["service"]
-    st = store.Store(svc["db"])
     exporter = export.Exporter.from_config(cfg["export"])
     if exporter:
         # включается из интерфейса (Настройки → Экспорт в SIEM); по умолчанию выключен — не копит файлы на диске
@@ -321,11 +414,25 @@ def cmd_run(a) -> None:
     n_dec = mgr.prompts.restore()
     if n_dec:
         log(f"восстановлено решений по запросам: {n_dec}")
+    from . import apptrust
+    trust = apptrust.AppTrust(st, loader.open_pinned, cgroup_on=lambda: bool(loader.attached()["cgroup"]))
+    mgr.prompts.auto = trust.on_ask
+    mgr.prompts.path_of = trust.path_of
+    n_tr = trust.restore()
+    if n_tr:
+        log(f"восстановлено решений доверия программам: {n_tr}")
+    from . import domains
+    dom = domains.DomainFilter(st, loader.open_pinned)
+    mgr.domains = dom
+    mgr.prompts.domain_title = dom.title_of
     srv = api.Server(mgr, svc["sock"])
     srv.start()
     from . import auth, panel, web
     pnl = panel.Panel(mgr)
     pnl.exporter = exporter
+    pnl.trust = trust
+    pnl.domains = dom
+    pnl.tc_ifaces, pnl.xdp_ifaces = ifs["tc"], ifs["xdp"]      # общий список с attach_missing
     websrv = None
     w = cfg["web"]
     if w["listen"]:
@@ -340,6 +447,8 @@ def cmd_run(a) -> None:
             log(f"сертификат для приложения rubezh-gui: {web.PUBLIC_CERT}")
     stop = threading.Event()
     threading.Thread(target=event_loop, args=(mgr, stop, exporter), name="events", daemon=True).start()
+    threading.Thread(target=trust_task, args=(trust, mgr, stop), name="trust", daemon=True).start()
+    threading.Thread(target=domains_task, args=(dom, stop), name="domains", daemon=True).start()
     log(f"служба запущена, сокет {svc['sock']}")
     sd_notify("READY=1\nSTATUS=фильтр работает")
 
@@ -357,6 +466,8 @@ def cmd_run(a) -> None:
                 mgr.prompts.expire()
             if n % int(panel.SERIES_STEP) == 0:
                 pnl.sample()
+                trust.poll()
+                dom.poll()
             if n % 5 == 0:
                 attach_missing(cfg, warned)
                 rl = mgr.reload_if_ifaces_appeared()

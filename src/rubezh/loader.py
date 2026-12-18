@@ -272,5 +272,21 @@ def write_stamp(digest: str | None = None) -> None:
         pass
 
 
+XDP_MODE_NAMES = {1: "driver", 2: "generic", 3: "offload"}     # IFLA_XDP_ATTACHED: drv / skb / hw
+
+
+def xdp_mode(ifname: str) -> str | None:
+    """Режим подключённой XDP по данным ядра (ip -j link): driver / generic / offload; None — нет или неизвестно."""
+    import json
+    import subprocess
+    try:
+        out = subprocess.run(["ip", "-j", "link", "show", "dev", ifname], capture_output=True, text=True,
+                             timeout=3, check=True).stdout
+        x = (json.loads(out) or [{}])[0].get("xdp") or {}
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+    return XDP_MODE_NAMES.get(x.get("mode"))
+
+
 def open_pinned() -> Maps:
     return Maps.open_pinned(PIN_DIR)

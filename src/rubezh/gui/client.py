@@ -283,6 +283,9 @@ class ApiClient:
     def set_export(self, enabled: bool) -> dict:
         return self.post("/api/export", {"enabled": enabled})
 
+    def set_xdp(self, iface: str, enabled: bool) -> dict:
+        return self.post("/api/xdp", {"iface": iface, "enabled": enabled})
+
     def rollback(self, version: int | None = None) -> dict:
         return self.post("/api/rules/rollback", {} if version is None else {"version": version})
 
@@ -295,8 +298,62 @@ class ApiClient:
             body["block_addr"] = block_addr
         return self.post("/api/connections/kill", body)
 
+    def set_cgroup(self, enabled: bool) -> dict:
+        return self.post("/api/cgroup", {"enabled": enabled})
+
+    def app_trust(self, scope: str, value: str, action: str) -> dict:
+        return self.post("/api/apps/trust", {"scope": scope, "value": value, "action": action})
+
+    def app_trust_del(self, eid: int) -> dict:
+        return self.post("/api/apps/trust/delete", {"id": eid})
+
+    def app_rules(self, items: list) -> dict:
+        return self.post("/api/apps/rules", {"items": items})
+
     def apps(self) -> dict:
         return self.get("/api/apps")
+
+    # ---------- сайты (этап 18): фильтр по доменным именам ----------
+    def sites(self) -> dict:
+        return self.get("/api/domains")
+
+    def site_check(self, name: str) -> dict:
+        return self.get("/api/domains/check", name=name)
+
+    def set_sites(self, enabled: bool) -> dict:
+        return self.post("/api/domains/filter", {"enabled": enabled})
+
+    def site_options(self, noquic: bool | None = None, nodoh: bool | None = None) -> dict:
+        """Запрет QUIC / DNS-over-HTTPS; None — параметр не менять."""
+        body = {k: v for k, v in (("noquic", noquic), ("nodoh", nodoh)) if v is not None}
+        return self.post("/api/domains/options", body)
+
+    def site_trust(self, name: str, action: str) -> dict:
+        return self.post("/api/domains/trust", {"name": name, "action": action})
+
+    def site_trust_del(self, eid: int) -> dict:
+        return self.post("/api/domains/trust/delete", {"id": eid})
+
+    def site_protect(self, name: str) -> dict:
+        return self.post("/api/domains/protect", {"name": name})
+
+    def site_protect_del(self, pid: int) -> dict:
+        return self.post("/api/domains/protect/delete", {"id": pid})
+
+    def site_source_add(self, name: str, url: str, fmt: str = "domains") -> dict:
+        return self.post("/api/domains/sources", {"name": name, "url": url, "fmt": fmt})
+
+    def site_source_toggle(self, sid: int, enabled: bool) -> dict:
+        return self.post("/api/domains/sources/toggle", {"id": sid, "enabled": enabled})
+
+    def site_source_del(self, sid: int) -> dict:
+        return self.post("/api/domains/sources/delete", {"id": sid})
+
+    def site_update(self) -> dict:
+        return self.post("/api/domains/update", {})
+
+    def site_import(self, name: str, text: str) -> dict:
+        return self.post("/api/domains/import", {"name": name, "text": text})
 
     def prompts(self) -> dict:
         return self.get("/api/prompts")

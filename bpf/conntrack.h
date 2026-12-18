@@ -30,6 +30,8 @@ enum {
 enum { RZ_HOOK_INPUT = 1, RZ_HOOK_FORWARD = 2, RZ_HOOK_OUTPUT = 3 };
 
 #define RZ_CTF_PICKUP 0x1 /* подхвачено посреди соединения */
+#define RZ_CTF_DOMDONE 0x2 /* имя сайта соединения обработано (этап 18) */
+#define RZ_CTF_DOMWAIT 0x4 /* соединение ждёт решения оператора по сайту: разбирать повторы без ограничения */
 
 struct rz_ct_key {
 	__u8  family;
@@ -93,6 +95,11 @@ struct rz_ct_scratch {
 	struct rz_ct_key rk; /* ключ из ICMP-ошибки */
 	__u8 sa[16];
 	__u8 da[16];
+	/* для фильтра сайтов (этап 18): пакет от инициатора, его номер в этом направлении, флаги записи */
+	__u8  orig;
+	__u8  cflags;
+	__u16 pad;
+	__u32 npk;
 };
 
 struct {
@@ -297,6 +304,10 @@ static __noinline int rz_ct_process(void *data, void *data_end, const struct rz_
 
 	__builtin_memset(k, 0, sizeof(*k));
 	__u8 dir = rz_ct_make_key(p->family, proto, p->saddr, p->daddr, sp, dp, k);
+
+	s->orig = 1;
+	s->cflags = 0;
+	s->npk = 1;
 	__u64 now = bpf_ktime_get_boot_ns();
 	__u8 f = p->tcp_flags;
 	__u64 *kill = bpf_map_lookup_elem(&ct_killed, k);
@@ -354,7 +365,9 @@ static __noinline int rz_ct_process(void *data, void *data_end, const struct rz_
 
 	int reply = dir != e->orig_dir;
 
-	__sync_fetch_and_add(&e->pkts[reply & 1], 1);
+	s->orig = !reply;
+	s->cflags = e->flags;
+	s->npk = __sync_fetch_and_add(&e->pkts[reply & 1], 1) + 1;
 	__sync_fetch_and_add(&e->bytes[reply & 1], p->len);
 	e->last = now;
 	if (reply)

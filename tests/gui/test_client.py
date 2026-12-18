@@ -257,6 +257,63 @@ def test_prompts_and_users(env):
     ad.userdel("new")
 
 
+# ---------- сайты (этап 18) ----------
+def test_sites_client_requests(monkeypatch):
+    """Методы «Сайтов» обращаются к нужным адресам с нужным телом (служба подменена записью вызовов)."""
+    calls = []
+    monkeypatch.setattr(ApiClient, "request", lambda self, method, path, body=None: calls.append((method, path, body)) or {})
+    c = ApiClient("http://127.0.0.1:1")
+    c.sites()
+    c.site_check("example.com")
+    c.set_sites(True)
+    c.site_options(noquic=True)
+    c.site_options(nodoh=False)
+    c.site_options(True, False)
+    c.site_trust("gogle.com", "deny")
+    c.site_trust_del(3)
+    c.site_protect("zavod-rubezh.ru")
+    c.site_protect_del(2)
+    c.site_source_add("Мой список", "https://example.com/l.txt", "hosts")
+    c.site_source_add("Без формата", "https://example.com/m.txt")
+    c.site_source_toggle(4, True)
+    c.site_source_del(5)
+    c.site_update()
+    c.site_import("my.txt", "a.example\nb.example\n")
+    assert calls == [
+        ("GET", "/api/domains", None),
+        ("GET", "/api/domains/check?name=example.com", None),
+        ("POST", "/api/domains/filter", {"enabled": True}),
+        ("POST", "/api/domains/options", {"noquic": True}),
+        ("POST", "/api/domains/options", {"nodoh": False}),
+        ("POST", "/api/domains/options", {"noquic": True, "nodoh": False}),
+        ("POST", "/api/domains/trust", {"name": "gogle.com", "action": "deny"}),
+        ("POST", "/api/domains/trust/delete", {"id": 3}),
+        ("POST", "/api/domains/protect", {"name": "zavod-rubezh.ru"}),
+        ("POST", "/api/domains/protect/delete", {"id": 2}),
+        ("POST", "/api/domains/sources", {"name": "Мой список", "url": "https://example.com/l.txt", "fmt": "hosts"}),
+        ("POST", "/api/domains/sources", {"name": "Без формата", "url": "https://example.com/m.txt", "fmt": "domains"}),
+        ("POST", "/api/domains/sources/toggle", {"id": 4, "enabled": True}),
+        ("POST", "/api/domains/sources/delete", {"id": 5}),
+        ("POST", "/api/domains/update", {}),
+        ("POST", "/api/domains/import", {"name": "my.txt", "text": "a.example\nb.example\n"})]
+
+
+def test_sites_changes_need_admin(env):
+    """Менять фильтр сайтов может только администратор: оператор и наблюдатель получают 403 от службы."""
+    srv, *_ = env
+    v, o = login(srv, "view", "view-pass-1"), login(srv, "oper", "oper-pass-1")
+    for c in (v, o):
+        for change in (lambda: c.set_sites(True), lambda: c.site_options(noquic=True),
+                       lambda: c.site_trust("example.com", "allow"), lambda: c.site_trust_del(1),
+                       lambda: c.site_protect("example.com"), lambda: c.site_protect_del(1),
+                       lambda: c.site_source_add("x", "https://example.com/x.txt"),
+                       lambda: c.site_source_toggle(1, False), lambda: c.site_source_del(1), c.site_update,
+                       lambda: c.site_import("x", "a.example\n")):
+            with pytest.raises(ApiError) as e:
+                change()
+            assert e.value.status == 403
+
+
 # ---------- сертификат (Т6) ----------
 needs_openssl = pytest.mark.skipif(shutil.which("openssl") is None, reason="нет openssl")
 

@@ -30,6 +30,16 @@ class FakeMap(dict):
     def delete(self, k):
         self.pop(bytes(k), None)
 
+    def update_batch(self, ks, vs):
+        n = len(ks) // 8
+        w = len(vs) // n
+        for i in range(n):
+            self[bytes(ks[i * 8:(i + 1) * 8])] = bytes(vs[i * w:(i + 1) * w])
+
+    def delete_batch(self, ks):
+        for i in range(0, len(ks), 8):
+            self.pop(bytes(ks[i:i + 8]), None)
+
 
 class FakeMaps:
     def __init__(self):
@@ -53,6 +63,9 @@ class FakeMaps:
     def blacklist_add(self, net, ttl=0):
         self.bl.append((net, ttl))
 
+    def kill_mark(self, key, ttl):
+        self.need("ct_killed")[bytes(key)] = ttl
+
 
 @pytest.fixture
 def env(tmp_path):
@@ -72,7 +85,7 @@ def test_migration(tmp_path):
     p = str(tmp_path / "x.db")
     Store(p).close()
     st = Store(p)
-    assert st.db.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert st.db.execute("PRAGMA user_version").fetchone()[0] == 6
     assert {r[0] for r in st.db.execute("SELECT name FROM sqlite_master WHERE type='table'")} >= \
         {"ruleset_versions", "audit", "events", "prompts", "decisions", "users"}
     with pytest.raises(sqlite3.IntegrityError):

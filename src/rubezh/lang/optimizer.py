@@ -136,8 +136,8 @@ def conditions(rule: ir.Rule, sets: dict[str, ir.Set]):
             put(e.field, _compl(iv) if e.neg else iv)
         elif isinstance(e, ir.InSet):
             s = sets.get(e.set)
-            if s is None:
-                return None
+            if s is None or e.field == "domain":
+                return None                 # имена сайтов (этап 18) не анализируются
             if e.field in ir.ADDR_FIELDS:
                 addr.setdefault(e.field, []).append(
                     (e.neg, [ipaddress.ip_network(x, strict=False) for x in s.elements]))

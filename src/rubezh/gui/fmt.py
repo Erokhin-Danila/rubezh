@@ -17,7 +17,9 @@ MODE = {m["id"]: m for m in MODES}
 ROLE = {"admin": "администратор", "operator": "оператор", "viewer": "наблюдатель"}
 HOOK = {"input": "Входящий", "output": "Исходящий", "forward": "Транзитный", "connect": "Исходящий (connect)",
         "xdp": "Ранний отсев"}
-KIND = {"input": "Входящее соединение", "app": "Новая программа"}
+KIND = {"input": "Входящее соединение", "app": "Новая программа", "domain": "Сайт"}
+# откуда программа узнала имя сайта (поле via: «tls,dns»)
+VIA = {"tls": "TLS (SNI)", "dns": "DNS", "http": "HTTP (Host)", "quic": "QUIC (SNI)"}
 # Права: viewer — просмотр; operator — запросы, чёрный список, соединения; admin — всё
 PERM = {"rules": ("admin",), "mode": ("admin",), "users": ("admin",), "ops": ("admin", "operator")}
 VERDICT = {
@@ -37,7 +39,13 @@ INFO_LABEL = {"src": "Откуда", "dst": "Куда", "sport": "Порт ис�
               "user": "Пользователь", "ifname": "Интерфейс", "iface": "Интерфейс", "service": "Служба",
               "port": "Порт", "addr": "Адрес", "sha256": "SHA-256", "hash": "SHA-256",
               "parent": "Родительский процесс", "rule": "Сработавшее правило", "family": "Семейство",
-              "hook": "Точка перехвата"}
+              "hook": "Точка перехвата", "domain": "Сайт", "registrable": "Основной домен",
+              "reason": "Причина", "client": "Кто обращается", "via": "Имя получено из"}
+
+
+def via_text(via) -> str:
+    """«tls,dns» → «TLS (SNI), DNS»."""
+    return ", ".join(VIA.get(x.strip(), x.strip()) for x in str(via or "").split(",") if x.strip())
 
 
 def vnorm(v) -> str | None:

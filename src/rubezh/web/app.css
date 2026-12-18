@@ -19,6 +19,7 @@
   --reject: #FFA261;
   --ask: #B69CFF;
   --warn: #E8B93C;
+  --danger: #FF5C5C;
   --sans: Inter, system-ui, sans-serif;
   --mono: 'JetBrains Mono', ui-monospace, monospace;
 }
@@ -228,7 +229,11 @@ code, pre { font-family: var(--mono); }
 .v-reject { color: var(--reject); background: rgba(255,162,97,.13); }
 .v-ask { color: var(--ask); background: rgba(182,156,255,.15); }
 .v-jump, .v-none { color: var(--text); background: var(--sel); }
+.v-danger { color: var(--danger); background: rgba(255,92,92,.14); }
+.v-warn { color: var(--warn); background: rgba(232,185,60,.13); }
+.v-muted { color: var(--muted2); background: var(--hover); }
 .c-accept { color: var(--ok); } .c-drop { color: var(--drop); } .c-reject { color: var(--reject); } .c-ask { color: var(--ask); }
+.c-danger { color: var(--danger); } .muted2 { color: var(--muted2); }
 
 .chip { display: inline-block; font-family: var(--mono); font-size: 12px; padding: 3px 7px; border-radius: 4px; background: var(--hover); border: 1px solid #2C3846; white-space: nowrap; }
 .chips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
@@ -431,3 +436,14 @@ code, pre { font-family: var(--mono); }
 .st-exp-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 4px 0 12px; }
 .st-exp-state { font-size: 17px; font-weight: 600; }
 .st-exp-btn { min-height: 38px; padding: 0 18px; font-size: 14px; }
+.st-xdp-cell { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.rl-struct-foot { display: flex; justify-content: flex-end; }
+
+/* этап 17: «Приложения» */
+#ap-body .sel { min-width: 160px; }
+.seg:empty { display: none; }
+
+/* этап 18: «Сайты» */
+.si-warn { color: var(--warn); font-weight: 600; font-size: 13.5px; padding: 8px 12px; border: 1px solid var(--warn); border-radius: 6px; background: rgba(232,185,60,.08); }
+.big-n { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
+#si-body input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); }

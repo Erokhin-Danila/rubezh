@@ -35,8 +35,8 @@ class KillDialog(QDialog):
         lay.setContentsMargins(22, 18, 22, 18)
         lay.setSpacing(10)
         lay.addWidget(label("Разорвать и заблокировать" if block else "Разорвать соединение", "h2"))
-        lay.addWidget(label(f"{fmt.hook_label(c.get('hook'))} · {c.get('proto')}   {c.get('src')} → {c.get('dst')}",
-                            mono=True, wrap=True))
+        lay.addWidget(label(f"{fmt.hook_label(c.get('hook'))} · {c.get('proto')}   {c.get('src')} → {c.get('dst')}"
+                            + (f"  ({c['site']})" if c.get("site") else ""), mono=True, wrap=True))
         if block:
             lay.addWidget(label("Соединение будет разорвано, а выбранный адрес — внесён в чёрный список: ни это, ни новые "
                                 "соединения с ним проходить не будут (во всех направлениях), пока адрес не снят в разделе "
@@ -78,15 +78,16 @@ class ConnectionsPage(Page):
                                  ("forward", "Транзитные")])
         self.filter.changed.connect(lambda _: self.render())
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Адрес, порт или программа")
+        self.search.setPlaceholderText("Адрес, порт, сайт или программа")
         self.search.setClearButtonEnabled(True)
         self.search.setMinimumWidth(260)
         self.search.textChanged.connect(lambda _: self.render())
         self.count = label("", "small")
         lay.addLayout(hbox(self.filter, self.search, None, self.count))
-        self.table = DataTable(["Программа", "Направление", "Источник", "Назначение", "Протокол", "Состояние",
+        self.table = DataTable(["Программа", "Направление", "Источник", "Назначение", "Сайт", "Протокол", "Состояние",
                                 "Пакеты / байты", "Возраст / простой"],
-                               [175, 100, 170, 170, 65, 110, 115, None], "Ничего не найдено. Измените фильтр или запрос.")
+                               [150, 95, 160, 160, 150, 65, 100, 110, None],
+                               "Ничего не найдено. Измените фильтр или запрос.")
         self.table.itemSelectionChanged.connect(self.update_buttons)
         tbl = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
         tbl.layout().addWidget(self.table)
@@ -116,7 +117,7 @@ class ConnectionsPage(Page):
                                 for k in ("all", "input", "output", "forward")})
         q, hook = self.search.text().strip().lower(), self.filter.value
         rows = [c for c in allc if (hook == "all" or c["hook"] == hook)
-                and (not q or q in " ".join(str(c.get(k) or "") for k in ("prog", "pid", "src", "dst", "proto")).lower())]
+                and (not q or q in " ".join(str(c.get(k) or "") for k in ("prog", "pid", "src", "dst", "proto", "site")).lower())]
         self.count.setText(f"{len(rows)} из {len(allc)} · conntrack")
         out = []
         for c in rows:
@@ -125,7 +126,10 @@ class ConnectionsPage(Page):
             color = COLORS["ok"] if "estab" in low else COLORS["ask"] if "new" in low else COLORS["muted"]
             prog = (c.get("prog") or "—") + (f"  PID {c['pid']}" if c.get("pid") else "")
             out.append([Cell(prog, mono=True), fmt.hook_label(c["hook"]), Cell(c["src"], mono=True),
-                        Cell(c["dst"], mono=True), Cell(c["proto"], mono=True),
+                        Cell(c["dst"], mono=True), Cell(c.get("site") or "—", mono=True,
+                                                       color=None if c.get("site") else COLORS["muted"],
+                                                       tip="Имя сайта по адресу назначения" if c.get("site") else ""),
+                        Cell(c["proto"], mono=True),
                         Cell(fmt.TCP_STATE.get(low, state or "—"), color=color),
                         Cell(f"{fmt.fmt_num(c.get('pkts'))} / {fmt.fmt_bytes(c.get('bytes'))}", right=True),
                         Cell(f"{fmt.fmt_dur(c.get('age'))} / {fmt.fmt_dur(c.get('idle'))}", color=COLORS["muted"])])

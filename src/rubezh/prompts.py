@@ -25,6 +25,8 @@ KEEP_EVENTS = 200_000
 
 
 def ask_key(ev: events.Event) -> bytes:
+    if ev.kind == "domask":                     # сайт (этап 18): хэш совпавшего имени
+        return ASK_KEY.pack(3, 0, 0, 0, ev.dhit, bytes(16))
     if ev.hook == "connect":
         return ASK_KEY.pack(2, 0, 0, ev.app_dev, ev.app_ino, bytes(16))
     import ipaddress
@@ -37,19 +39,30 @@ class Prompts:
         self.store, self.open_maps = store, open_maps
         self.lock = threading.RLock()
         self.n = 0
+        # этап 17: автоматическое решение по происхождению программы (AppTrust.on_ask): (ev, path) → (verdict, why) | None
+        self.auto = None
+        # путь программы по (устройство, inode), если процесс успел завершиться (AppTrust.path_of)
+        self.path_of = None
+        # этап 18: заголовок запроса по сайту (DomainFilter.title_of): ev → (заголовок, подробности)
+        self.domain_title = None
 
     # ---------- события ----------
     def on_event(self, ev: events.Event, prefix: str = "") -> str:
         """Событие → журнал (и запрос, если ask). Возвращает путь программы (для экспорта)."""
         path = events.exe_of(ev.pid) if ev.pid else ""
+        if ev.hook == "connect" and self.path_of is not None and ev.app_ino:
+            try:
+                path = self.path_of(ev.app_dev, ev.app_ino, ev.pid, ev.comm) or path
+            except Exception:           # noqa: BLE001
+                pass
         db = self.store.db
         with self.store.lock:
             db.execute("INSERT INTO events (ts, kind, hook, verdict, prefix, family, proto, src, sport, dst, "
-                       "dport, ifname, pid, uid, comm, path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       "dport, ifname, pid, uid, comm, path, domain) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (ev.time.timestamp(), ev.kind, ev.hook, ev.verdict, prefix, ev.family, ev.proto,
                         ev.src, ev.sport, ev.dst, ev.dport, ev.ifname() if ev.ifindex else "",
-                        ev.pid, ev.uid, ev.comm, path))
-        if ev.kind == "ask":
+                        ev.pid, ev.uid, ev.comm, path, ev.domain))
+        if ev.kind in ("ask", "domask"):
             self._ask(ev, path)
         self.n += 1
         if self.n % 1000 == 0:
@@ -59,7 +72,15 @@ class Prompts:
 
     def _ask(self, ev: events.Event, path: str) -> None:
         key = ask_key(ev).hex()
-        if ev.hook == "connect":
+        if ev.kind == "domask":
+            title, info = f"открывается {ev.domain}", {"domain": ev.domain, "src": ev.src, "dst": ev.dst}
+            if self.domain_title is not None:
+                try:
+                    title, info = self.domain_title(ev)
+                except Exception:       # noqa: BLE001
+                    pass
+            kind = "domain"
+        elif ev.hook == "connect":
             user = events.user_of(ev.uid)
             prog = path or ev.comm
             title = f"{prog} ({user}) хочет подключиться к {ev.dst}:{ev.dport}/{ev.proto}"
@@ -71,6 +92,19 @@ class Prompts:
             info = {"src": ev.src, "dst": ev.dst, "dport": ev.dport, "proto": ev.proto, "hook": ev.hook}
             kind = "input"
         db = self.store.db
+        if kind == "app" and self.auto is not None:
+            try:
+                r = self.auto(ev, path)
+            except Exception:           # noqa: BLE001 — без автоматики запрос уйдёт оператору
+                r = None
+            if r:
+                verdict, why = r
+                with self.store.lock:
+                    db.execute("INSERT INTO prompts (created, last, akey, kind, title, info, status, decision) "
+                               "VALUES (?, ?, ?, ?, ?, ?, 'decided', ?)",
+                               (time.time(), time.time(), key, kind, title, json.dumps(info, ensure_ascii=False),
+                                f"{verdict} автоматически: {why}"))
+                return
         with self.store.lock:
             row = db.execute("SELECT id FROM prompts WHERE akey = ? AND status = 'pending'", (key,)).fetchone()
             if row:

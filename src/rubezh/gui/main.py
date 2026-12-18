@@ -1,4 +1,4 @@
-"""Главное окно: слева меню из 8 разделов, сверху заголовок и пользователь, внизу строка состояния
+"""Главное окно: слева меню из 9 разделов, сверху заголовок и пользователь, внизу строка состояния
 (режим, версия правил, связь со службой). Открытый раздел обновляется раз в 3 с (Т3, Т5)."""
 from __future__ import annotations
 
@@ -13,14 +13,14 @@ from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButt
 
 from . import fmt, worker
 from .client import ApiError
-from .pages import apps, blacklist, connections, journal, overview, requests, rules, settings
+from .pages import apps, blacklist, connections, journal, overview, requests, rules, settings, sites
 from .theme import COLORS, app_icon, draw_shield
 from .widgets import button, label
 
 REFRESH_MS = 3000
 SECTIONS = [("overview", "Обзор", overview.OverviewPage), ("rules", "Правила", rules.RulesPage),
             ("connections", "Соединения", connections.ConnectionsPage), ("apps", "Приложения", apps.AppsPage),
-            ("requests", "Запросы", requests.RequestsPage), ("blacklist", "Чёрный список", blacklist.BlacklistPage),
+            ("sites", "Сайты", sites.SitesPage), ("requests", "Запросы", requests.RequestsPage), ("blacklist", "Чёрный список", blacklist.BlacklistPage),
             ("journal", "Журнал", journal.JournalPage), ("settings", "Настройки", settings.SettingsPage)]
 
 

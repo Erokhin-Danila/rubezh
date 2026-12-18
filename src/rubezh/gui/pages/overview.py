@@ -184,6 +184,19 @@ class OverviewPage(Page):
             dirs.addWidget(c, n // 2, n % 2)
         col.addLayout(dirs)
 
+        # сайты (этап 18): сводка фильтра по доменным именам
+        sites = QHBoxLayout()
+        sites.setSpacing(14)
+        sites.addWidget(label("Сайты", "h2"))
+        self.sites_value = label("", "stat", color=COLORS["drop"])
+        sites.addWidget(self.sites_value)
+        self.sites_text = label("", "muted", wrap=True)
+        sites.addWidget(self.sites_text, 1)
+        sites.addWidget(button("Открыть раздел →", "link", on_click=lambda: self.win.show_section("sites")))
+        self.sites_card = card(sites, margins=(18, 12, 18, 12))
+        self.sites_card.hide()
+        col.addWidget(self.sites_card)
+
         # график и очередь запросов
         mid = QHBoxLayout()
         mid.setSpacing(16)
@@ -304,6 +317,7 @@ class OverviewPage(Page):
             tot["xdp"], rates.get("xdp"),
             f"чёрный список {fmt.fmt_num(x.get('drop_bl'))} · некорректные {fmt.fmt_num(x.get('drop_bad'))} · "
             f"SYN-флуд {fmt.fmt_num(x.get('drop_syn'))} · {fmt.fmt_num(o.get('blacklist'))} адресов в @blacklist")
+        self.render_sites(o.get("domains"))
         ser = o.get("series") or []
         self.chart.set_series(ser)
         if len(ser) >= 2:
@@ -328,6 +342,21 @@ class OverviewPage(Page):
         if not top:
             self.top_lay.addWidget(label("Пока никого.", "muted"))
         self.top_lay.addStretch(1)
+
+    def render_sites(self, dm: dict | None) -> None:
+        """Плитка «Сайты»: заблокировано N (если фильтр включён) или «фильтр сайтов выключен»."""
+        self.sites_card.setVisible(dm is not None)
+        if dm is None:
+            return
+        on = bool(dm.get("enabled"))
+        self.sites_value.setVisible(on)
+        if on:
+            self.sites_value.setText(fmt.fmt_num(dm.get("blocked")))
+            self.sites_text.setText(f"заблокировано · ожидают решения: {fmt.fmt_num(dm.get('waiting'))} · "
+                                    f"распознано имён: {fmt.fmt_num(dm.get('seen'))} · отклонено QUIC: "
+                                    f"{fmt.fmt_num(dm.get('quic'))}")
+        else:
+            self.sites_text.setText("Фильтр сайтов выключен")
 
     def render_pending(self) -> None:
         clear_layout(self.pend_lay)
@@ -364,7 +393,10 @@ def event_row(e: dict) -> list:
     """Строка таблицы событий (общая для «Обзора» и «Журнала»): время, направление, вердикт, адреса, программа, правило."""
     prog = e.get("comm") or e.get("path") or "—"
     tip = (e.get("path") or "") + (f" · uid {e['uid']}" if e.get("uid") not in (None, "") else "")
+    dst = fmt.addr(e.get("dst"), e.get("dport"))
+    if e.get("domain"):                               # событие фильтра сайтов: имя сайта, а в скобках — адрес
+        dst = f"{e['domain']} ({dst})"
     return [Cell(fmt.fmt_time(e.get("ts")), color=COLORS["muted"], mono=True), fmt.hook_label(e.get("hook")),
             verdict_cell(e.get("verdict")),
-            Cell(f"{fmt.addr(e.get('src'), e.get('sport'))} → {fmt.addr(e.get('dst'), e.get('dport'))}", mono=True),
+            Cell(f"{fmt.addr(e.get('src'), e.get('sport'))} → {dst}", mono=True),
             Cell(prog, mono=True, tip=tip), Cell(e.get("prefix") or "—", color=COLORS["muted"], mono=True)]

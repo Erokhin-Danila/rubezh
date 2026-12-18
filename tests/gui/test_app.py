@@ -1,5 +1,5 @@
 """Тесты окна настольного приложения (этап 11): QT_QPA_PLATFORM=offscreen, DemoClient вместо службы,
-без root. Все 8 разделов открываются и показывают данные; окно запроса; смена режима; обрыв связи."""
+без root. Все 9 разделов открываются и показывают данные; окно запроса; смена режима; обрыв связи."""
 import os
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -77,7 +77,7 @@ def open_section(win, key):
 
 def test_all_sections_load_demo_data(app):
     win = open_window()
-    tables = {"overview": "events", "rules": "rules_table", "connections": "table", "apps": "table",
+    tables = {"overview": "events", "rules": "rules_table", "connections": "table", "apps": "table", "sites": "table",
               "requests": "table", "blacklist": "table", "journal": "table", "settings": "users_table"}
     assert [k for k, _, _ in SECTIONS] == list(tables)
     for key, attr in tables.items():
@@ -85,7 +85,7 @@ def test_all_sections_load_demo_data(app):
         assert win.title.text() == page.title and page.subtitle()
         assert getattr(page, attr).keys, f"раздел {key}: таблица пуста"
     rules = win.pages["rules"]
-    assert rules.history.keys and len(rules.chains) == 4 and "table inet rubezh" in rules.editor.toPlainText()
+    assert rules.history.keys and len(rules.chains) == 5 and "table inet rubezh" in rules.editor.toPlainText()
     assert len(win.pages["requests"].cards) == 3
     assert win.pages["settings"].audit_table.keys and win.pages["settings"].ifs.keys
     assert win.pages["overview"].chart.series
@@ -449,11 +449,12 @@ def test_highlighter_colors(app):
 
 def test_listing_parser():
     ch = parse_listing(DemoClient().rules()["listing"])
-    assert [c["name"] for c in ch] == ["input", "output", "forward", "lan_out"]
-    assert ch[0]["hook"] == "input" and ch[0]["policy"] == "drop" and len(ch[0]["rules"]) == 11
-    r = ch[2]["rules"][4]
+    assert [c["name"] for c in ch] == ["early", "input", "output", "forward", "lan_out"]
+    assert ch[0]["hook"] == "ingress" and len(ch[0]["rules"]) == 1                # ранний отсев (этап 16)
+    assert ch[1]["hook"] == "input" and ch[1]["policy"] == "drop" and len(ch[1]["rules"]) == 11
+    r = ch[3]["rules"][4]
     assert r["verb"] == "jump" and r["target"] == "lan_out" and r["pkts"] == 1022 and r["handle"]
-    assert ch[3]["hook"] is None
+    assert ch[4]["hook"] is None
 
 
 def test_demo_client_has_same_interface():
@@ -497,3 +498,405 @@ def test_autostart_file(tmp_path):
     assert settings.autostart_enabled(str(path))
     settings.set_autostart_file(False, str(path))
     assert not path.exists()
+
+
+def test_xdp_switch(app, monkeypatch):
+    """Этап 15: ранний отсев XDP в «Настройках» — выбор интерфейса, кнопка, подтверждение при выключении."""
+    from PyQt6.QtWidgets import QMessageBox
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.StandardButton.Yes)
+    win = open_window()
+    st = open_section(win, "settings")
+    wait_until(lambda: st.ifs.rowCount() == 3)
+    assert not st.xdp_btn.isEnabled()                                   # интерфейс не выбран
+    assert "200 SYN/с" in st.early.text()
+    st.ifs.selectRow(1)                                                 # enp0s8 — XDP выключен
+    assert st.ifs.selected_key() == "enp0s8" and st.xdp_btn.text() == "Включить ранний отсев"
+    st.xdp_btn.click()
+    wait_until(lambda: "enp0s8" in win.client.xdp_on)
+    assert not asked                                                    # включение — без вопроса
+    st.ifs.selectRow(0)                                                 # enp0s3 — включён, режим в драйвере
+    wait_until(lambda: st.xdp_btn.text() == "Выключить ранний отсев")
+    st.xdp_btn.click()
+    wait_until(lambda: "enp0s3" not in win.client.xdp_on)
+    assert len(asked) == 1
+    close(win)
+    viewer = open_window(role="viewer")
+    st = open_section(viewer, "settings")
+    wait_until(lambda: st.ifs.rowCount() == 3)
+    st.ifs.selectRow(0)
+    assert not st.xdp_btn.isEnabled()
+    close(viewer)
+
+
+def test_early_chain_and_builder(app):
+    """Этап 16: вкладка «Ранний отсев · XDP», понятные условия, «Показать в тексте», конструктор в режиме XDP."""
+    from rubezh.gui.rulebuilder import RuleBuilderDialog
+    from rubezh.gui.rulegen import RuleSpec
+    win = open_window()
+    rp = open_section(win, "rules")
+    wait_until(lambda: rp.data is not None and rp.tabs.count() > 0)
+    titles = [rp.tabs.tabText(i) for i in range(rp.tabs.count())]
+    assert any(t.startswith("Ранний отсев · XDP") for t in titles) and not any(t.startswith("early") for t in titles)
+    rp.tabs.setCurrentIndex(next(i for i, t in enumerate(titles) if t.startswith("Ранний отсев")))
+    wait_until(lambda: rp.rules_table.rowCount() == 1)
+    assert rp.rules_table.item(0, 1).text().startswith("SYN: больше 200/с с одного адреса")
+    assert rp.early_note.isVisibleTo(rp) and rp.current_hook() == "ingress"
+    rp.show_text_btn.click()
+    line = rp.editor.textCursor().blockNumber() + 1
+    assert rp.editor.toPlainText().splitlines()[line - 1].strip().startswith("chain early")
+    dlg = RuleBuilderDialog(rp, RuleSpec(hook="ingress"), rp.editor.toPlainText())
+    assert dlg.saddr.isVisibleTo(dlg) and not dlg.proto.isVisibleTo(dlg) and not dlg.verdict.isVisibleTo(dlg)
+    dlg.saddr.setText("203.0.113.9")
+    wait_until(lambda: dlg.lines == ["ip saddr 203.0.113.9 drop"])
+    dlg.early_kind.setCurrentIndex(dlg.early_kind.findData("synlimit"))
+    assert not dlg.saddr.isVisibleTo(dlg) and dlg.syn_rate.isVisibleTo(dlg)
+    dlg.syn_rate.setText("50")
+    dlg.syn_burst.setText("100")
+    wait_until(lambda: dlg.lines == ["tcp flags syn limit rate over 50/second burst 100 packets per saddr drop"])
+    assert "chain early" in dlg.preview.text()
+    dlg.close()
+    close(win)
+
+
+def test_apps_trust_page(app, monkeypatch):
+    """Этап 17: «Приложения» — фильтр программ, режим работы для незнакомых, происхождение, решения по программе и группе,
+    «Обучение → правила», исключения; переключатель cgroup и в «Настройках»."""
+    from PyQt6.QtWidgets import QMessageBox
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.StandardButton.Yes)
+    win = open_window()
+    c = win.client
+    ap = open_section(win, "apps")
+    wait_until(lambda: len(ap.table.keys) == 10)
+    assert "Фильтр программ включён" in ap.cg_state.text() and "«Интерактивный»" in ap.cg_hint.text()
+    assert not hasattr(ap, "profile")
+    assert not ap.alarm.isHidden() and "Изменённых программ из пакетов: 1" in ap.alarm.text()
+    rows = {k: i for i, k in enumerate(ap.table.keys)}
+    assert ap.table.item(rows["/opt/monitor/bin/agent"], 6).text() == "● разрешена"      # исключение для папки
+    assert ap.table.item(rows["/usr/sbin/sshd"], 1).text().startswith("⚠ из пакета, но изменена")
+    assert ap.table.item(rows["/home/danila/.cache/x/miner"], 6).text() == "◆ по режиму работы"
+    assert ap.table.item(rows["/usr/bin/curl"], 6).text() == "● разрешена"              # из пакета
+    assert ap.table.item(rows["/usr/bin/curl"], 5).text() == "93.184.216.34:443/tcp, 1.1.1.1:443/tcp"
+    assert "8.5.0-2ubuntu10.6" in ap.table.item(rows["/usr/bin/curl"], 1).toolTip()
+    ap.filter.set_value("foreign", True)
+    wait_until(lambda: len(ap.table.keys) == 2)
+    ap.filter.set_value("all", True)
+    ap.table.selectRow(rows["/home/danila/.cache/x/miner"])
+    assert ap.b_deny.isEnabled() and not ap.b_forget.isEnabled()
+    ap.b_deny.click()
+    wait_until(lambda: any(e["value"] == "/home/danila/.cache/x/miner" for e in c.app_ex))
+    wait_until(lambda: ap.table.item(rows["/home/danila/.cache/x/miner"], 6).text() == "■ запрещена")
+    # режим работы «Строгий» — подсказка о незнакомых программах меняется
+    c.set_mode("strict")
+    ap.refresh()
+    wait_until(lambda: "«Строгий»" in ap.cg_hint.text())
+    c.set_mode("interactive")
+    # обучение → правила
+    ap.view.set_value("learn", True)
+    assert ap.stack.currentIndex() == 1 and len(ap.learn.keys) == 9      # у curl правило уже есть
+    i = ap.learn.keys.index("/usr/sbin/sshd")
+    assert ap.learn.item(i, 5).text() == "■ запретить"                  # изменённую предлагаем запретить
+    ap.mark(False)
+    assert not ap.b_rules.isEnabled()
+    ap.learn_click(ap.learn.keys.index("/usr/bin/python3.12"), 0)
+    ap.learn_click(i, 0)
+    assert ap.learn_count.text() == "Отмечено: 2 из 9" and ap.b_rules.isEnabled()
+    ap.b_rules.click()
+    wait_until(lambda: c.status_ == "pending")
+    assert 'app path "/usr/bin/python3.12" accept' in c.text and 'app path "/usr/sbin/sshd" drop' in c.text
+    wait_until(lambda: len(ap.learn.keys) == 7)                          # покрытые правилами ушли из списка
+    # исключения
+    ap.view.set_value("ex", True)
+    wait_until(lambda: len(ap.ex.keys) == 2)
+    ap.ex.selectRow(0)
+    ap.b_exdel.click()
+    wait_until(lambda: len(c.app_ex) == 1)
+    # выключение фильтра программ — с подтверждением; в «Настройках» — та же кнопка
+    n = len(asked)
+    ap.cg_btn.click()
+    wait_until(lambda: not c.cgroup_on)
+    assert len(asked) == n + 1 and asked[-1][1] == "Выключить фильтр программ"
+    st = open_section(win, "settings")
+    wait_until(lambda: st.cg_btn.text() == "Включить фильтр программ")
+    st.cg_btn.click()
+    wait_until(lambda: c.cgroup_on)
+    assert len(asked) == n + 1                                          # включение — без вопроса
+    close(win)
+    viewer = open_window(role="viewer")
+    ap = open_section(viewer, "apps")
+    wait_until(lambda: len(ap.table.keys) == 10)
+    ap.table.selectRow(0)
+    assert not ap.b_allow.isEnabled() and not ap.cg_btn.isEnabled()
+    close(viewer)
+
+
+# ---------- этап 18: «Сайты» ----------
+def test_sites_page_visits_and_actions(app, monkeypatch):
+    """«Сайты»: карточка фильтра, таблица посещений с категориями и итогом, фильтры, исключение по основному домену,
+    «Забыть решение по запросу», проверка имени."""
+    from PyQt6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    win = open_window()
+    c = win.client
+    assert [k for k, _, _ in SECTIONS].index("sites") == [k for k, _, _ in SECTIONS].index("apps") + 1
+    sp = open_section(win, "sites")
+    wait_until(lambda: len(sp.table.keys) == 10)
+    assert "Фильтр сайтов включён" in sp.f_state.text() and "«Интерактивный»" in sp.f_hint.text()
+    assert "108\xa0756 имён, обновлены" in sp.lists_lbl.text() and sp.upd_btn.isEnabled()
+    assert "Распознано имён: 2\xa0814" in sp.counters.text() and "заблокировано за сутки: 36" in sp.counters.text()
+    assert sp.noquic.isChecked() and not sp.nodoh.isChecked() and "известных серверов DoH: 37" in sp.nodoh_note.text()
+    assert sp.org_hint.isHidden()                                       # защищаемое имя в демо есть
+    rows = {k: i for i, k in enumerate(sp.table.keys)}
+    item = lambda name, col: sp.table.item(rows[name], col)             # noqa: E731
+    assert item("login.evil-bank.xyz", 1).text() == "■ опасный" and item("login.evil-bank.xyz", 6).text() == "■ блокируется"
+    assert item("login.evil-bank.xyz", 4).text() == "7 / 7"
+    assert item("www.gogle.com", 1).text() == "▲ подозрительный" and item("www.gogle.com", 6).text() == "◆ спросить оператора"
+    assert "google.com" in item("www.gogle.com", 2).text()
+    assert item("sberbank-online.xyz", 6).text() == "решение оператора: запрещён"
+    assert item("vk.com", 1).text() == "◆ исключение" and item("vk.com", 6).text() == "исключение: разрешён"
+    assert item("dns.google", 1).text() == "● сервер DoH"
+    assert item("yandex.ru", 1).text() == "обычный" and item("yandex.ru", 6).text() == "● разрешён"
+    assert item("www.cloudflare.com", 0).text().endswith("[ECH]") and "шифрует" in item("www.cloudflare.com", 0).toolTip()
+    assert item("portal.zavod-rubezh.ru", 3).text() == "10.10.0.2, 10.10.0.15 и ещё 1"
+    assert item("yandex.ru", 3).text() == "firefox, этот компьютер (DNS)"
+    # фильтры и поиск
+    sp.filter.set_value("bad", True)
+    wait_until(lambda: sorted(sp.table.keys) == ["login.evil-bank.xyz", "sberbank-online.xyz", "www.gogle.com"])
+    sp.filter.set_value("denied", True)
+    wait_until(lambda: sorted(sp.table.keys) == ["dns.google", "login.evil-bank.xyz", "sberbank-online.xyz"])
+    sp.filter.set_value("all", True)
+    sp.search.setText("evil")
+    wait_until(lambda: sp.table.keys == ["login.evil-bank.xyz"])
+    sp.search.setText("")
+    wait_until(lambda: len(sp.table.keys) == 10)
+    # исключение создаётся для основного домена
+    rows = {k: i for i, k in enumerate(sp.table.keys)}
+    sp.table.selectRow(rows["www.gogle.com"])
+    assert sp.b_deny.isEnabled() and not sp.b_forget.isEnabled()
+    assert "gogle.com и всех его поддоменов" in sp.b_deny.toolTip()
+    sp.b_deny.click()
+    wait_until(lambda: any(e["name"] == "gogle.com" and e["action"] == "deny" for e in c.site_ex))
+    wait_until(lambda: sp.table.item(rows["www.gogle.com"], 6).text() == "исключение: запрещён")
+    # решение по запросу можно забыть
+    sp.table.selectRow(rows["sberbank-online.xyz"])
+    assert sp.b_forget.isEnabled()
+    sp.b_forget.click()
+    wait_until(lambda: "sberbank-online.xyz" not in c.site_dec)
+    wait_until(lambda: sp.table.item(rows["sberbank-online.xyz"], 6).text() == "◆ спросить оператора")
+    # проверка имени
+    sp.check_in.setText("gogle.com")
+    sp.check_btn.click()
+    wait_until(lambda: sp.check_result is not None and sp.check_result["name"] == "gogle.com")
+    # выше создано исключение «запретить gogle.com» — проверка показывает исключение и причину сходства
+    assert not sp.check_res.isHidden() and "исключение" in sp.check_res.text() and "google.com" in sp.check_res.text()
+    sp.check_in.setText("evil-bank.xyz")
+    sp.check_btn.click()
+    wait_until(lambda: sp.check_result is not None and sp.check_result["name"] == "evil-bank.xyz")
+    assert "опасный" in sp.check_res.text()
+    sp.check_in.setText("не имя")
+    sp.check_btn.click()
+    wait_until(lambda: any("недопустимое имя" in k for k in win.recent))
+    wait_until(lambda: sp.check_btn.isEnabled())
+    close(win)
+
+
+def test_sites_filter_switch_options_and_update(app):
+    win = open_window()
+    c = win.client
+    sp = open_section(win, "sites")
+    wait_until(lambda: len(sp.table.keys) == 10)
+    assert sp.f_btn.text() == "Выключить фильтр сайтов"
+    sp.f_btn.click()
+    wait_until(lambda: not c.sites_on)
+    wait_until(lambda: "Фильтр сайтов выключен" in sp.f_state.text() and "Выключен" in sp.f_hint.text())
+    assert sp.f_btn.text() == "Включить фильтр сайтов"
+    sp.f_btn.click()
+    wait_until(lambda: c.sites_on)
+    sp.nodoh.click()                                                    # «Запрещать DNS-over-HTTPS»
+    wait_until(lambda: c.nodoh)
+    sp.noquic.click()
+    wait_until(lambda: not c.noquic)
+    c.set_mode("strict")
+    sp.refresh()
+    wait_until(lambda: "«Строгий»" in sp.f_hint.text())
+    c.set_mode("interactive")
+    sp.upd_btn.click()                                                  # обновление списков идёт в фоне
+    wait_until(lambda: c.site_updating and "обновляется…" in sp.lists_lbl.text())
+    assert not sp.upd_btn.isEnabled()
+    c.site_updating = 1e-6                                              # «закончилось»
+    sp.refresh()
+    wait_until(lambda: "обновляется…" not in sp.lists_lbl.text() and sp.upd_btn.isEnabled())
+    # без защищаемых имён — заметная подсказка
+    c.site_prot.clear()
+    sp.refresh()
+    wait_until(lambda: not sp.org_hint.isHidden())
+    assert "Защищаемые имена" in sp.org_hint.text()
+    close(win)
+
+
+def test_sites_exceptions_lists_and_protect(app, monkeypatch, tmp_path):
+    from PyQt6.QtWidgets import QDialog, QFileDialog, QMessageBox
+    from rubezh.gui.pages import sites as sites_page
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    win = open_window()
+    c = win.client
+    sp = open_section(win, "sites")
+    wait_until(lambda: len(sp.table.keys) == 10)
+    # исключения
+    sp.view.set_value("ex", True)
+    assert sp.stack.currentIndex() == 1 and not sp.filter.isVisibleTo(sp)
+    wait_until(lambda: sp.ex.keys == [1])
+    assert sp.ex.item(0, 0).text() == "vk.com" and sp.ex.item(0, 1).text() == "разрешить"
+    sp.ex_name.setText("example.org")
+    sp.ex_act.setCurrentIndex(sp.ex_act.findData("deny"))
+    sp.ex_add.click()
+    wait_until(lambda: any(e["name"] == "example.org" and e["action"] == "deny" for e in c.site_ex))
+    wait_until(lambda: len(sp.ex.keys) == 2)
+    assert not sp.ex_name.text()
+    sp.ex.selectRow(0)
+    sp.b_exdel.click()
+    wait_until(lambda: len(c.site_ex) == 1)
+    # списки
+    sp.view.set_value("lists", True)
+    wait_until(lambda: len(sp.src.keys) == 4)
+    assert sp.src.item(0, 0).text() == "☑" and sp.src.item(3, 0).text() == "☐"
+    assert sp.src.item(1, 3).text() == "94\xa0312" and sp.src.item(0, 5).text() == "● загружен"
+    assert sp.src.item(0, 2).text() == "адреса (URL)"
+    sp.src.selectRow(0)
+    assert not sp.b_srcdel.isEnabled()                                  # встроенный список — только выключить
+    sp.src_click(3, 0)                                                  # «Вкл.» у Phishing Army
+    wait_until(lambda: c.site_src[3]["enabled"] == 1)
+    wait_until(lambda: sp.src.item(3, 0).text() == "☑")                  # страница получила новое состояние
+    sp.src_click(3, 0)
+    wait_until(lambda: c.site_src[3]["enabled"] == 0)
+
+    class FakeDialog:
+        def __init__(self, parent):
+            pass
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def value(self):
+            return "Мой список", "https://example.com/list.txt", "hosts"
+
+    monkeypatch.setattr(sites_page, "SourceDialog", FakeDialog)
+    sp.b_srcadd.click()
+    wait_until(lambda: len(c.site_src) == 5)
+    wait_until(lambda: len(sp.src.keys) == 5)
+    sp.src.selectRow(4)
+    assert sp.b_srcdel.isEnabled()
+    sp.b_srcdel.click()
+    wait_until(lambda: len(c.site_src) == 4)
+    # свой список из файла
+    f = tmp_path / "my.txt"
+    f.write_text("# мой список\nbad-site.example\nother.example\n", encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(f), ""))
+    sp.b_import.click()
+    wait_until(lambda: any(s["name"] == "my.txt" and s["count"] == 2 for s in c.site_src))
+    # защищаемые имена
+    sp.prot_in.setText("example.com")
+    sp.prot_add.click()
+    wait_until(lambda: len(c.site_prot) == 2)
+    wait_until(lambda: len(sp.prot.keys) == 2)
+    sp.prot.selectRow(1)
+    sp.b_protdel.click()
+    wait_until(lambda: [p["name"] for p in c.site_prot] == ["zavod-rubezh.ru"])
+    close(win)
+
+
+def test_sites_viewer_and_operator_rights(app):
+    viewer = open_window("viewer")
+    sp = open_section(viewer, "sites")
+    wait_until(lambda: len(sp.table.keys) == 10)
+    sp.table.selectRow(sp.table.keys.index("sberbank-online.xyz"))
+    assert not sp.f_btn.isEnabled() and not sp.upd_btn.isEnabled()
+    assert not sp.noquic.isEnabled() and not sp.nodoh.isEnabled()
+    assert not sp.b_allow.isEnabled() and not sp.b_deny.isEnabled() and not sp.b_ask.isEnabled()
+    assert not sp.b_forget.isEnabled()
+    assert not sp.ex_add.isEnabled() and not sp.b_srcadd.isEnabled() and not sp.b_import.isEnabled()
+    assert not sp.prot_add.isEnabled()
+    sp.check_in.setText("evil-bank.xyz")                               # проверка имени доступна всем ролям
+    assert sp.check_btn.isEnabled()
+    sp.check_btn.click()
+    wait_until(lambda: sp.check_result is not None and sp.check_result["cat"] == "listed")
+    assert "опасный" in sp.check_res.text()
+    close(viewer)
+    oper = open_window("operator")
+    sp = open_section(oper, "sites")
+    wait_until(lambda: len(sp.table.keys) == 10)
+    sp.table.selectRow(sp.table.keys.index("sberbank-online.xyz"))
+    assert sp.b_forget.isEnabled() and not sp.b_allow.isEnabled() and not sp.f_btn.isEnabled()
+    close(oper)
+
+
+def test_sites_in_overview_connections_and_journal(app):
+    win = open_window()
+    ov = open_section(win, "overview")
+    wait_until(lambda: not ov.sites_card.isHidden())
+    assert ov.sites_value.text() == "41" and "ожидают решения: 1" in ov.sites_text.text()
+    texts = [ov.events.item(r, 3).text() for r in range(ov.events.rowCount())]
+    assert any(t.endswith("→ login.evil-bank.xyz (203.0.113.77:443)") for t in texts)
+    win.client.sites_on = False
+    ov.refresh()
+    wait_until(lambda: "выключен" in ov.sites_text.text())
+    assert ov.sites_value.isHidden()
+    cn = open_section(win, "connections")
+    assert cn.table.horizontalHeaderItem(4).text() == "Сайт"
+    assert "www.gogle.com" in {cn.table.item(r, 4).text() for r in range(cn.table.rowCount())}
+    cn.search.setText("gogle")
+    wait_until(lambda: len(cn.table.keys) == 1)
+    jr = open_section(win, "journal")
+    jr.kind.setCurrentIndex(jr.kind.findData("domain"))
+    wait_until(lambda: jr.events and all(e["kind"] == "domain" for e in jr.events))
+    texts = [jr.table.item(r, 3).text() for r in range(jr.table.rowCount())]
+    assert any("→ login.evil-bank.xyz (203.0.113.77:443)" in t for t in texts)
+    jr.table.selectRow(0)
+    assert "Сайт: " in jr.detail.text()
+    close(win)
+
+
+def test_domain_prompt_card(app):
+    """Запрос вида «сайт»: подпись вида, сведения о сайте (не «входящее соединение»)."""
+    import time as _t
+    from rubezh.gui import fmt
+    from rubezh.gui.widgets import PROMPT_BUTTONS_PAGE, PromptCard, prompt_rows
+    p = {"id": 7, "created": _t.time(), "last": _t.time(), "hits": 2, "kind": "domain",
+         "title": "/usr/bin/firefox открывает www.gogle.com — похож на google.com (пропущена буква)",
+         "info": {"domain": "www.gogle.com", "registrable": "gogle.com", "reason": "похож на google.com (пропущена буква)",
+                  "client": "/usr/bin/firefox", "src": "192.168.56.102", "dst": "93.184.216.34", "dport": 443,
+                  "proto": "tcp", "hook": "connect", "via": "tls,dns"}}
+    rows = dict(prompt_rows(p))
+    assert fmt.KIND["domain"] == "Сайт"
+    assert rows["Сайт"] == "www.gogle.com" and rows["Основной домен"] == "gogle.com"
+    assert rows["Кто обращается"] == "/usr/bin/firefox" and rows["Адрес"] == "93.184.216.34:443"
+    assert rows["Имя получено из"] == "TLS (SNI), DNS" and "Направление" not in rows and "Откуда" not in rows
+    card = PromptCard(p, 120, PROMPT_BUTTONS_PAGE, _t.time, True)
+    assert "Сайт" in card.findChildren(type(card.left))[0].text()
+    card.close()
+
+
+def test_demo_sites_client_rules():
+    admin, viewer = DemoClient(), DemoClient(role="viewer")
+    assert len(admin.sites()["domains"]) == 10
+    assert admin.site_check("evil-bank.xyz")["cat"] == "listed" and admin.site_check("example.com")["cat"] == "normal"
+    assert admin.site_check("gogle.com")["verdict"] == "ask" and admin.site_check("gogle.com")["registrable"] == "gogle.com"
+    for bad in ("", "не имя", "a..b", "x"):
+        with pytest.raises(ApiError) as e:
+            admin.site_check(bad)
+        assert e.value.status == 400
+    with pytest.raises(ApiError) as e:
+        admin.site_source_del(1)                                        # встроенный список — только выключить
+    assert e.value.status == 400
+    with pytest.raises(ApiError):
+        admin.site_trust("example.com", "разрешить")
+    with pytest.raises(ApiError):
+        admin.site_import("пусто", "# только комментарий\n")
+    for call in (lambda: viewer.set_sites(False), lambda: viewer.site_trust("a.com", "allow"),
+                 lambda: viewer.site_protect("a.com"), lambda: viewer.site_update()):
+        with pytest.raises(ApiError) as e:
+            call()
+        assert e.value.status == 403
+    viewer.site_check("example.com")                                    # просмотр и проверка — всем
+    assert viewer.sites()["enabled"]

@@ -98,6 +98,106 @@ MIGRATIONS = [
         value TEXT NOT NULL
     );
     """,
+    # 5 — этап 17: учёт программ, происхождение, доверие
+    """
+    CREATE TABLE apps (
+        path    TEXT PRIMARY KEY,             -- исполняемый файл
+        comm    TEXT NOT NULL DEFAULT '',
+        users   TEXT NOT NULL DEFAULT '[]',   -- JSON: имена пользователей
+        first   REAL NOT NULL,
+        last    REAL NOT NULL,
+        conns   INTEGER NOT NULL DEFAULT 0,   -- попыток подключения
+        denied  INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE app_dests (
+        path  TEXT NOT NULL,
+        dst   TEXT NOT NULL,
+        dport INTEGER NOT NULL,
+        proto TEXT NOT NULL,
+        n     INTEGER NOT NULL DEFAULT 0,
+        last  REAL NOT NULL,
+        PRIMARY KEY (path, dst, dport, proto)
+    );
+    CREATE TABLE app_origin (                 -- кэш проверки по dpkg (md5sums)
+        path   TEXT PRIMARY KEY,
+        dev    INTEGER, ino INTEGER, size INTEGER, mtime INTEGER,
+        status TEXT NOT NULL,                 -- verified / modified / foreign / snap
+        pkg    TEXT NOT NULL DEFAULT '',
+        ver    TEXT NOT NULL DEFAULT '',
+        checked REAL NOT NULL
+    );
+    CREATE TABLE app_trust (                  -- исключения администратора
+        id     INTEGER PRIMARY KEY,
+        scope  TEXT NOT NULL,                 -- path / package / folder
+        value  TEXT NOT NULL,
+        action TEXT NOT NULL,                 -- allow / deny / ask
+        who    TEXT NOT NULL,
+        created REAL NOT NULL,
+        UNIQUE (scope, value)
+    );
+    CREATE TABLE app_seed (                   -- решения доверия, записанные службой в ask_dec
+        akey    TEXT PRIMARY KEY,
+        verdict TEXT NOT NULL,
+        path    TEXT NOT NULL
+    );
+    """,
+    # 6 — этап 18: фильтр сайтов
+    """
+    CREATE TABLE domains (                    -- учёт имён сайтов
+        name    TEXT PRIMARY KEY,
+        cat     INTEGER NOT NULL,             -- 1 опасный, 2 подозрительный, 3 DoH, 4 исключение, 5/6 обычный
+        reason  TEXT NOT NULL DEFAULT '',
+        src     TEXT NOT NULL DEFAULT '',     -- откуда имя: dns, tls, http
+        first   REAL NOT NULL,
+        last    REAL NOT NULL,
+        n       INTEGER NOT NULL DEFAULT 0,
+        denied  INTEGER NOT NULL DEFAULT 0,
+        flags   INTEGER NOT NULL DEFAULT 0    -- 1 — ECH
+    );
+    CREATE INDEX domains_last ON domains(last);
+    CREATE TABLE domain_clients (
+        name   TEXT NOT NULL,
+        client TEXT NOT NULL,                 -- программа этого компьютера или адрес клиента сети
+        n      INTEGER NOT NULL DEFAULT 0,
+        last   REAL NOT NULL,
+        PRIMARY KEY (name, client)
+    );
+    CREATE TABLE dom_sources (                -- списки опасных сайтов
+        id      INTEGER PRIMARY KEY,
+        name    TEXT NOT NULL,
+        url     TEXT NOT NULL DEFAULT '',     -- пусто — свой список, загруженный через интерфейс
+        fmt     TEXT NOT NULL,                -- domains / hosts / urls
+        enabled INTEGER NOT NULL DEFAULT 1,
+        builtin INTEGER NOT NULL DEFAULT 0,
+        license TEXT NOT NULL DEFAULT '',
+        updated REAL,
+        count   INTEGER NOT NULL DEFAULT 0,
+        status  TEXT NOT NULL DEFAULT ''
+    );
+    INSERT INTO dom_sources (name, url, fmt, enabled, builtin, license) VALUES
+        ('OpenPhish (бесплатная лента)', 'https://openphish.com/feed.txt', 'urls', 1, 1, 'OpenPhish Community'),
+        ('Phishing.Database (активные)',
+         'https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-domains-ACTIVE.txt',
+         'domains', 1, 1, 'MIT'),
+        ('URLhaus — вредоносные сайты', 'https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt',
+         'hosts', 1, 1, 'CC0 / MIT'),
+        ('Phishing Army', 'https://phishing.army/download/phishing_army_blocklist.txt', 'domains', 0, 1,
+         'CC BY-NC 4.0');
+    CREATE TABLE dom_trust (                  -- исключения администратора
+        id      INTEGER PRIMARY KEY,
+        name    TEXT NOT NULL UNIQUE,
+        action  TEXT NOT NULL,                -- allow / deny / ask
+        who     TEXT NOT NULL,
+        created REAL NOT NULL
+    );
+    CREATE TABLE dom_protect (                -- защищаемые имена организации
+        id      INTEGER PRIMARY KEY,
+        name    TEXT NOT NULL UNIQUE,
+        who     TEXT NOT NULL,
+        created REAL NOT NULL
+    );
+    ALTER TABLE events ADD COLUMN domain TEXT NOT NULL DEFAULT '';
+    """,
 ]
 
 

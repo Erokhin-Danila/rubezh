@@ -10,7 +10,7 @@ ls src/rubezh/bpfobj/*.o >/dev/null    # объекты eBPF должны быт
 
 PY=$ROOT/usr/lib/python3/dist-packages/rubezh
 mkdir -p "$PY"
-(cd src/rubezh && find . -name '__pycache__' -prune -o -type f \( -name '*.py' -o -name '*.o' -o -path './web/*' \) -print) |
+(cd src/rubezh && find . -name '__pycache__' -prune -o -type f \( -name '*.py' -o -name '*.o' -o -path './web/*' -o -path './data/*' \) -print) |
 	while read -r f; do install -D -m 0644 "src/rubezh/$f" "$PY/$f"; done
 
 for b in rubezhd rbz gui; do

@@ -458,6 +458,7 @@ SEC.overview = {
         <section id="ov-mode" class="card card-col" aria-labelledby="ov-mode-h"></section>
       </div>
       <div id="ov-dirs" class="grid g-dirs"></div>
+      <section id="ov-sites" class="card" aria-label="Сайты" hidden></section>
       <div class="grid g-main">
         <section id="ov-chart" class="card card-col span2" aria-labelledby="ov-chart-h"></section>
         <section id="ov-pend" class="card card-col" aria-labelledby="ov-pend-h"></section>
@@ -516,6 +517,8 @@ function ovRender() {
   }
   if (!OV.ov) return;
   setHtml($('#ov-dirs'), ovDirs());
+  setHtml($('#ov-sites'), ovSites());
+  $('#ov-sites').hidden = !OV.ov.domains;
   setHtml($('#ov-chart'), ovChart());
   setHtml($('#ov-pend'), ovPend());
   setHtml($('#ov-ev'), ovEvents());
@@ -539,6 +542,16 @@ function ovDirs() {
       <div class="stat"><span class="l"><span class="c-drop" aria-hidden="true">■</span> отброшено</span><span class="v c-drop">${fmtNum(T.xdp.drop)}</span><span class="s">${xr.drop != null ? '≈ ' + fmtRate(xr.drop) + ' пак/с' : 'пакетов'}</span></div></div>
     <div class="dir-foot"><span>чёрный список <b>${fmtNum(X.drop_bl)}</b></span><span>некорректные <b>${fmtNum(X.drop_bad)}</b></span><span>SYN-флуд <b>${fmtNum(X.drop_syn)}</b></span><span><b>${fmtNum(o.blacklist)}</b> адресов в @blacklist</span></div></section>`;
   return card('Входящий', 'input', 'input') + card('Исходящий', 'output · connect', 'output') + card('Транзитный', 'forward', 'forward') + xdp;
+}
+
+/* плитка «Сайты»: сколько заблокировано фильтром по доменным именам */
+function ovSites() {
+  const d = OV.ov.domains;
+  if (!d) return '';
+  return `<div class="row" style="gap:8px 18px"><h2 class="h2">Сайты</h2>${d.enabled
+    ? `<span class="big-n c-drop">${fmtNum(d.blocked)}</span><span class="muted sm">заблокировано · ожидают решения: ${fmtNum(d.waiting)} · распознано имён: ${fmtNum(d.seen)} · отклонено QUIC: ${fmtNum(d.quic)}</span>`
+    : '<span class="muted sm">фильтр сайтов выключен</span>'}
+    <a class="btn btn-link row-end" href="#sites" style="text-decoration:none">Открыть раздел →</a></div>`;
 }
 
 function niceMax(v) {
@@ -573,10 +586,11 @@ function ovChart() {
     </div>`;
 }
 
-const INFO_L = { src: 'Откуда', dst: 'Куда', sport: 'Порт источника', dport: 'Порт назначения', proto: 'Протокол', comm: 'Программа', path: 'Путь к файлу', pid: 'PID', uid: 'UID', user: 'Пользователь', ifname: 'Интерфейс', iface: 'Интерфейс', service: 'Служба', port: 'Порт', addr: 'Адрес', sha256: 'SHA-256', hash: 'SHA-256', parent: 'Родительский процесс', rule: 'Сработавшее правило', family: 'Семейство', hook: 'Точка перехвата' };
-const KIND_L = { input: 'Входящее соединение', app: 'Новая программа' };
+const INFO_L = { src: 'Откуда', dst: 'Куда', sport: 'Порт источника', dport: 'Порт назначения', proto: 'Протокол', comm: 'Программа', path: 'Путь к файлу', pid: 'PID', uid: 'UID', user: 'Пользователь', ifname: 'Интерфейс', iface: 'Интерфейс', service: 'Служба', port: 'Порт', addr: 'Адрес', sha256: 'SHA-256', hash: 'SHA-256', parent: 'Родительский процесс', rule: 'Сработавшее правило', family: 'Семейство', hook: 'Точка перехвата', domain: 'Сайт', registrable: 'Основной домен', reason: 'Причина', client: 'Кто обращается', via: 'Имя получено из' };
+const KIND_L = { input: 'Входящее соединение', app: 'Новая программа', domain: 'Сайт' };
 function infoLine(p) {
   const i = p.info || {};
+  if (p.kind === 'domain') return [i.client, i.domain].filter(Boolean).join(' → ');
   if (i.src || i.dst) return addr(i.src, i.sport) + ' → ' + addr(i.dst, i.dport) + (i.proto ? '/' + i.proto : '');
   return Object.values(i).filter(v => v != null && typeof v !== 'object').slice(0, 2).join(' · ');
 }
@@ -597,9 +611,11 @@ function progCell(e) {
   if (!e.comm && !e.path) return '—';
   return `<span title="${esc((e.path || '') + (e.uid != null && e.uid !== '' ? ' · uid ' + e.uid : ''))}">${esc(e.comm || e.path)}</span>`;
 }
+/* назначение события: у событий фильтра сайтов — имя сайта, а адрес в скобках */
+const evDst = e => e.domain ? `${esc(e.domain)} <span class="muted">(${esc(addr(e.dst, e.dport))})</span>` : esc(addr(e.dst, e.dport));
 function evRow(e) {
   return `<tr><td class="m muted nowrap">${esc(fmtTime(e.ts))}</td><td class="nowrap">${esc(hookL(e.hook))}</td><td>${vBadge(e.verdict)}</td>
-    <td class="m nowrap">${esc(addr(e.src, e.sport))} <span class="muted">→</span> ${esc(addr(e.dst, e.dport))}</td><td class="m nowrap">${progCell(e)}</td><td class="m muted">${esc(e.prefix || '—')}</td></tr>`;
+    <td class="m nowrap">${esc(addr(e.src, e.sport))} <span class="muted">→</span> ${evDst(e)}</td><td class="m nowrap">${progCell(e)}</td><td class="m muted">${esc(e.prefix || '—')}</td></tr>`;
 }
 const EV_HEAD = '<thead><tr><th scope="col">Время</th><th scope="col">Направление</th><th scope="col">Вердикт</th><th scope="col">Откуда → куда</th><th scope="col">Программа</th><th scope="col">Правило</th></tr></thead>';
 function ovEvents() {
@@ -790,27 +806,74 @@ function rlStruct(d) {
   if (!chains.length) return '<div class="card empty">Цепочек в таблице нет.</div>';
   if (!chains.some(c => c.name === RL.chain)) RL.chain = (chains.find(c => c.hook === 'input') || chains.find(c => c.hook) || chains[0]).name;
   const ch = chains.find(c => c.name === RL.chain);
-  const tabs = chains.map(c => `<button type="button" role="tab" class="tab" aria-selected="${c.name === RL.chain}" data-act="rl-chain" data-chain="${esc(c.name)}"><span>${esc(HOOK[c.name] ? HOOK[c.name] + ' · ' : '')}<span class="mono">${esc(c.name)}</span></span><span class="n">${c.rules.length}</span></button>`).join('');
+  const tabName = c => c.hook === 'ingress' ? '<span>Ранний отсев · XDP</span>'
+    : `<span>${esc(HOOK[c.name] ? HOOK[c.name] + ' · ' : '')}<span class="mono">${esc(c.name)}</span></span>`;
+  const tabs = chains.map(c => `<button type="button" role="tab" class="tab" aria-selected="${c.name === RL.chain}" data-act="rl-chain" data-chain="${esc(c.name)}">${tabName(c)}<span class="n">${c.rules.length}</span></button>`).join('');
   const pol = vNorm(ch.policy);
   const delOff = dis('rules');
+  const early = ch.hook === 'ingress', EX = (S.status && S.status.early) || {};
+  const cond = r => {
+    if (!early) return `<div class="chips">${r.chips.map(c => `<span class="chip">${esc(c)}</span>`).join('') || '<span class="muted">любой пакет</span>'}</div>`;
+    return `<span title="${esc(r.chips.join(' '))}">${esc(earlyText(r)[0])}</span>`;
+  };
+  const pkts = r => {
+    if (early) {
+      const k = earlyText(r)[1], n = k === 'synlimit' ? EX.drop_syn : k === 'block' ? EX.drop_bl : null;
+      const tip = k === 'synlimit' ? 'Отброшено по пределу SYN' : 'Общий счётчик чёрного списка XDP (адреса из правил и из раздела «Чёрный список»)';
+      return `<td class="num" title="${n == null ? '' : esc(tip)}">${n == null ? '—' : fmtNum(n)}</td>`;
+    }
+    return `<td class="num" style="color:${r.pkts === 0 ? '#E7ECF2' : '#9AA7B6'}" ${r.pkts === 0 ? 'title="Правило ещё не срабатывало"' : ''}>${r.pkts == null ? '—' : fmtNum(r.pkts)}</td>`;
+  };
   const rows = ch.rules.map((r, i) => `<tr>
       <td class="num muted" style="text-align:left">${esc(r.handle != null ? r.handle : i + 1)}</td>
-      <td><div class="chips">${r.chips.map(c => `<span class="chip">${esc(c)}</span>`).join('') || '<span class="muted">любой пакет</span>'}</div></td>
+      <td>${cond(r)}</td>
       <td>${ruleVerdict(r)}</td>
-      <td class="num" style="color:${r.pkts === 0 ? '#E7ECF2' : '#9AA7B6'}" ${r.pkts === 0 ? 'title="Правило ещё не срабатывало"' : ''}>${r.pkts == null ? '—' : fmtNum(r.pkts)}</td>
+      ${pkts(r)}
       <td class="muted">${esc(r.comment)}</td>
       <td class="right">${r.handle != null ? `<button type="button" class="btn btn-sm btn-drop-soft" data-act="rl-del" data-chain="${esc(ch.name)}" data-handle="${esc(r.handle)}" data-what="${esc(r.chips.join('  ') + (r.verb ? '  → ' + r.verb : ''))}" title="Удалить правило handle ${esc(r.handle)}"${delOff}>Удалить</button>` : ''}</td></tr>`).join('');
   return `<div class="stack-sm"><div class="tabs" role="tablist" aria-label="Цепочки">${tabs}</div>
-    <div class="chain-info" role="tabpanel">
+    <div class="chain-info" role="tabpanel">${early ? (() => {
+      const on = asList(EX.ifaces).filter(i => i.on).map(i => i.name);
+      return `<span class="k">Где работает<span class="v">XDP — в драйвере сетевой карты, раньше всех остальных цепочек</span></span>
+      <span class="k">Интерфейсы<span class="mono">${on.length ? esc(on.join(', ')) : 'не включён (Настройки → Сетевые интерфейсы)'}</span></span>
+      <span class="k">Что делает<span class="v">только отбрасывает; остальное идёт дальше</span></span>`;
+    })() : `
       <span class="k">Таблица<span class="mono">${esc(ch.table || '—')}</span></span>
       <span class="k">Точка перехвата<span class="mono">${esc(ch.hook || 'нет (цепочка-приёмник)')}</span></span>
       ${ch.prio ? `<span class="k">Приоритет<span class="mono">${esc(ch.prio)}</span></span>` : ''}
-      ${ch.hook ? `<span class="k">Политика по умолчанию${pol ? vBadge(pol, true) : `<span class="mono">${esc(ch.policy || '—')}</span>`}</span>` : ''}
+      ${ch.hook ? `<span class="k">Политика по умолчанию${pol ? vBadge(pol, true) : `<span class="mono">${esc(ch.policy || '—')}</span>`}</span>` : ''}`}
     </div>
     <div class="card card-flush" style="padding:0"><div class="tbl-wrap"><table class="tbl t-min-900">
       <thead><tr><th scope="col" style="width:70px">Handle</th><th scope="col">Условия</th><th scope="col">Вердикт</th><th scope="col" class="right">Пакетов</th><th scope="col">Комментарий</th><th scope="col"><span class="vh">Действия</span></th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="6" class="empty">В цепочке нет правил, действует политика по умолчанию.</td></tr>'}</tbody></table></div></div></div>`;
+      <tbody>${rows || '<tr><td colspan="6" class="empty">В цепочке нет правил, действует политика по умолчанию.</td></tr>'}</tbody></table></div></div>
+    ${early ? `<p class="muted sm">В ранний отсев можно добавить только два вида правил: «Заблокировать адреса источника» и «Ограничить SYN с одного адреса» («＋ Добавить правило» → направление «Ранний отсев (XDP)»). Кроме правил, XDP всегда отбрасывает адреса из раздела «Чёрный список»${EX.drop_bad === false ? '' : ' и битые пакеты'}. Счётчики — с запуска службы.</p>` : ''}
+    <div class="rl-struct-foot"><button type="button" class="btn btn-sm" data-act="rl-show-text" data-chain="${esc(ch.name)}" title="Открыть вид «Текст» на этой цепочке">Показать в тексте</button></div></div>`;
 }
+/* правило раннего отсева → [понятное описание, вид: synlimit / block / ''] (как early_text в gui/listing.py) */
+function earlyText(r) {
+  const src = (r.chips || []).join(' ');
+  let m = src.match(/limit\s+rate\s+over\s+(\d+)\/second(?:\s+burst\s+(\d+)\s+packets)?/);
+  if (src.startsWith('tcp flags syn') && m) return [`SYN: больше ${m[1]}/с с одного адреса (запас ${m[2] || m[1]})`, 'synlimit'];
+  m = src.match(/^ip6?\s+saddr\s+(.+)$/);
+  if (m) {
+    let v = m[1].trim();
+    if (v.startsWith('{') && v.endsWith('}')) v = v.slice(1, -1).trim();
+    return [v.startsWith('@') ? `источник из набора ${v}` : `источник: ${v}`, 'block'];
+  }
+  return [src, ''];
+}
+ACT['rl-show-text'] = el => {
+  const ta = $('#rl-ta');
+  if (!ta) return;
+  const name = el.dataset.chain, lines = ta.value.split('\n');
+  const re = new RegExp('^\\s*chain\\s+' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{');
+  const n = lines.findIndex(l => re.test(l));
+  if (n < 0) { toast(`Цепочка ${name} не найдена в тексте`, 'warn'); return; }
+  RL.view = 'text'; rlViews(); rlGutter();
+  let a = 0; for (let i = 0; i < n; i++) a += lines[i].length + 1;
+  ta.focus(); ta.setSelectionRange(a, a + lines[n].length);
+  ta.scrollTop = Math.max(0, (n - 3) * 20); rlGutter();
+};
 ACT['rl-del'] = el => {
   RL.del = { chain: el.dataset.chain, handle: +el.dataset.handle };
   openModal('Удалить правило',
@@ -925,7 +988,10 @@ function closeModal() {
 }
 ACT['modal-close'] = () => closeModal();
 
-const RB_HOOKS = [['input', 'Входящий (input) — к этому узлу'], ['forward', 'Транзитный (forward) — через этот узел'], ['output', 'Исходящий (output) — от этого узла']];
+const RB_HOOKS = [['input', 'Входящий (input) — к этому узлу'], ['forward', 'Транзитный (forward) — через этот узел'], ['output', 'Исходящий (output) — от этого узла'], ['ingress', 'Ранний отсев (XDP) — до обработки пакета ядром']];
+const RB_EARLY = [['block', 'Заблокировать адреса источника'], ['synlimit', 'Ограничить SYN с одного адреса (защита от SYN-флуда)']];
+const RB_EARLY_SHOW = { block: ['hook', 'early_kind', 'saddr', 'comment', 'where'], synlimit: ['hook', 'early_kind', 'syn_rate', 'syn_burst', 'comment', 'where'] };
+const RB_EARLY_ONLY = ['early_kind', 'syn_rate', 'syn_burst'];
 const RB_PROTOS = [['any', 'Любой'], ['tcp', 'TCP'], ['udp', 'UDP'], ['tcp+udp', 'TCP и UDP'], ['icmp', 'ICMP']];
 const RB_VERDICTS = [['drop', 'Запретить (молча отбросить)'], ['reject', 'Отклонить (ответить отказом)'], ['accept', 'Разрешить'], ['ask', 'Спросить оператора']];
 const RB_WHERE = [['top', 'В начало цепочки — действует сразу, и на уже открытые соединения'], ['after_est', 'После «ct state established» — только на новые соединения'], ['end', 'В конец цепочки (перед итоговым запретом)']];
@@ -943,7 +1009,7 @@ const RB_WHY = {
   port: 'порты есть только у TCP и UDP'
 };
 const RB = { seq: 0, timer: null, res: null, base: null, after: null };
-const RB_DEF = { hook: 'input', proto: 'any', saddr: '', daddr: '', sport: '', dport: '', iif: '', oif: '', new_only: false, verdict: 'drop', log: false, log_prefix: '', comment: '', where: 'top' };
+const RB_DEF = { hook: 'input', proto: 'any', saddr: '', daddr: '', sport: '', dport: '', iif: '', oif: '', new_only: false, verdict: 'drop', log: false, log_prefix: '', comment: '', where: 'top', early_kind: 'block', syn_rate: '200', syn_burst: '400' };
 
 const rbSel = (id, opts, v) => `<select class="sel" id="rb-${id}" data-f="rb">${opts.map(([k, l]) => `<option value="${k}"${k === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
 const rbInp = (id, v, extra = '') => `<input class="inp mono" id="rb-${id}" data-f="rb" type="text" value="${esc(v)}" placeholder="любой" autocomplete="off" spellcheck="false"${extra}>`;
@@ -957,15 +1023,18 @@ function openRuleBuilder(spec, base, after) {
     <div class="rb-grid">
       ${rbFld('hook', 'Направление (цепочка)', rbSel('hook', RB_HOOKS, s.hook))}
       ${rbFld('verdict', 'Действие', rbSel('verdict', RB_VERDICTS, s.verdict))}
+      ${rbFld('early_kind', 'Что отсеивать', rbSel('early_kind', RB_EARLY, s.early_kind), true)}
+      ${rbFld('syn_rate', 'Предел — SYN в секунду с одного адреса', `<input class="inp mono" id="rb-syn_rate" data-f="rb" type="text" inputmode="numeric" value="${esc(s.syn_rate)}" placeholder="например, 200" autocomplete="off">`)}
+      ${rbFld('syn_burst', 'Запас — сколько SYN пропустить разом, прежде чем ограничивать', `<input class="inp mono" id="rb-syn_burst" data-f="rb" type="text" inputmode="numeric" value="${esc(s.syn_burst)}" placeholder="не меньше предела" autocomplete="off">`)}
       ${rbFld('proto', 'Протокол', rbSel('proto', RB_PROTOS, s.proto))}
-      <div class="field"><span>Состояние соединения</span><label class="rb-chk"><input type="checkbox" id="rb-new_only" data-f="rb"${s.new_only ? ' checked' : ''}> Только новые соединения</label></div>
+      <div class="field" id="rbf-new_only"><span>Состояние соединения</span><label class="rb-chk"><input type="checkbox" id="rb-new_only" data-f="rb"${s.new_only ? ' checked' : ''}> Только новые соединения</label></div>
       ${rbFld('saddr', RB_LABEL.saddr, rbInp('saddr', s.saddr))}
       ${rbFld('daddr', RB_LABEL.daddr, rbInp('daddr', s.daddr))}
       ${rbFld('sport', RB_LABEL.sport, rbInp('sport', s.sport))}
       ${rbFld('dport', RB_LABEL.dport, rbInp('dport', s.dport))}
       ${rbFld('iif', RB_LABEL.iif, rbInp('iif', s.iif, ' maxlength="15"'))}
       ${rbFld('oif', RB_LABEL.oif, rbInp('oif', s.oif, ' maxlength="15"'))}
-      <div class="field"><span>Журнал</span><label class="rb-chk"><input type="checkbox" id="rb-log" data-f="rb"${s.log ? ' checked' : ''}> Записывать в журнал</label></div>
+      <div class="field" id="rbf-log"><span>Журнал</span><label class="rb-chk"><input type="checkbox" id="rb-log" data-f="rb"${s.log ? ' checked' : ''}> Записывать в журнал</label></div>
       ${rbFld('log_prefix', 'Метка в журнале', `<input class="inp" id="rb-log_prefix" data-f="rb" type="text" maxlength="32" value="${esc(s.log_prefix)}" placeholder="метка записи в журнале">`)}
       ${rbFld('comment', 'Комментарий (попадёт в текст правил после #)', `<input class="inp" id="rb-comment" data-f="rb" type="text" maxlength="120" value="${esc(s.comment)}" placeholder="необязательно">`, true)}
       ${rbFld('where', 'Куда вставить', rbSel('where', RB_WHERE, s.where), true)}
@@ -981,12 +1050,27 @@ function openRuleBuilder(spec, base, after) {
 function rbSpec() {
   const v = id => $('#rb-' + id).value, c = id => $('#rb-' + id).checked;
   const hook = v('hook'), proto = v('proto'), ports = ['tcp', 'udp', 'tcp+udp'].includes(proto);
+  if (hook === 'ingress') {
+    const kind = v('early_kind');
+    return { hook, verdict: 'drop', early_kind: kind, saddr: kind === 'block' ? v('saddr') : '', syn_rate: v('syn_rate').trim(), syn_burst: v('syn_burst').trim(), comment: v('comment'), where: v('where') };
+  }
   return { hook, proto, saddr: v('saddr'), daddr: v('daddr'), sport: ports ? v('sport') : '', dport: ports ? v('dport') : '',
     iif: hook !== 'output' ? v('iif') : '', oif: hook !== 'input' ? v('oif') : '', new_only: c('new_only'), verdict: v('verdict'),
     log: c('log'), log_prefix: v('log_prefix').trim(), comment: v('comment'), where: v('where') };
 }
 function rbView() {
-  const s = rbSpec(), ports = ['tcp', 'udp', 'tcp+udp'].includes(s.proto);
+  const s = rbSpec(), ports = ['tcp', 'udp', 'tcp+udp'].includes(s.proto), early = s.hook === 'ingress';
+  for (const f of $$('[id^="rbf-"]')) {
+    const k = f.id.slice(4);
+    f.hidden = early ? !RB_EARLY_SHOW[s.early_kind].includes(k) : RB_EARLY_ONLY.includes(k);
+  }
+  $('#rbf-saddr > span').textContent = early ? 'Адреса источника — IP, подсеть, диапазон через «-» или домен' : RB_LABEL.saddr;
+  if (early) {
+    $('#rb-hint').textContent = 'Ранний отсев работает в драйвере сетевой карты (XDP) на интерфейсах, где он включён («Настройки» → «Сетевые интерфейсы»), — раньше всех остальных правил. Здесь только отбрасывают: журнала, портов и состояния соединения нет. '
+      + (s.early_kind === 'synlimit' ? 'С одного адреса пропускается не больше «предела» SYN в секунду (плюс «запас» разом), лишние отбрасываются. Предел может быть один: прежний будет заменён.'
+        : 'Все пакеты с этих адресов отбрасываются сразу — до правил, таблицы соединений и журнала.');
+    return;
+  }
   const on = { iif: s.hook !== 'output', oif: s.hook !== 'input', sport: ports, dport: ports };
   for (const [k, en] of Object.entries(on)) {
     const el = $('#rb-' + k), why = RB_WHY[k] || RB_WHY.port;
@@ -1021,7 +1105,7 @@ async function rbBuild() {
   RB.res = r;
   const E = r.errors || {};
   for (const el of $$('.rb-err')) {
-    const k = el.id.slice(4), m = E[k] || (k === 'proto' && E.duplicate) || '';
+    const k = el.id.slice(4), m = E[k] || (k === (rbSpec().hook === 'ingress' ? 'hook' : 'proto') && E.duplicate) || '';
     el.textContent = m; el.hidden = !m;
     const inp = $('#rb-' + k);
     if (inp) inp.setAttribute('aria-invalid', m ? 'true' : 'false');
@@ -1030,7 +1114,7 @@ async function rbBuild() {
   const vc = { accept: 'var(--ok)', drop: 'var(--drop)', reject: 'var(--reject)', ask: 'var(--ask)' }[rbSpec().verdict];
   const hook = rbSpec().hook;
   $('#rb-lines').innerHTML = bad ? `<span class="muted">${E.duplicate ? esc(E.duplicate) : 'исправьте поля, отмеченные красным'}</span>`
-    : asList(r.lines).map(l => `<div><span class="muted">chain ${esc(hook)} › </span><span style="color:${vc}">${esc(l)}</span></div>`).join('');
+    : asList(r.lines).map(l => `<div><span class="muted">chain ${esc(hook === 'ingress' ? 'early' : hook)} › </span><span style="color:${vc}">${esc(l)}</span></div>`).join('');
   $('#rb-notes').textContent = bad ? '' : asList(r.notes).join(' · ');
   $('#rb-ok').disabled = bad;
   return r;
@@ -1065,7 +1149,7 @@ function rlGoto() {
   toast('Правило добавлено (строка ' + g.line + '). Проверьте и нажмите «Применить».', 'ok');
   ACT['rl-check']();
 }
-const rlCurHook = () => { const ch = RL.data && parseListing(RL.data.listing).find(c => c.name === RL.chain); return ch && ['input', 'forward', 'output'].includes(ch.hook) ? ch.hook : 'input'; };
+const rlCurHook = () => { const ch = RL.data && parseListing(RL.data.listing).find(c => c.name === RL.chain); return ch && ['input', 'forward', 'output', 'ingress'].includes(ch.hook) ? ch.hook : 'input'; };
 ACT['rl-add'] = () => openRuleBuilder({ hook: rlCurHook() }, $('#rl-ta').value, rlInsertBuilt);
 
 /* =====================================================================
@@ -1083,7 +1167,7 @@ SEC.connections = {
     root.innerHTML = `<div class="stack-sm">
       <div class="row">
         <div id="cn-filters" class="seg" role="radiogroup" aria-label="Направление"></div>
-        <label class="search"><span class="vh">Поиск по адресу, порту или программе</span>${SVG_SEARCH}<input type="search" id="cn-q" data-f="cn-q" placeholder="Адрес, порт или программа" value="${esc(CN.q)}" autocomplete="off"></label>
+        <label class="search"><span class="vh">Поиск по адресу, порту, сайту или программе</span>${SVG_SEARCH}<input type="search" id="cn-q" data-f="cn-q" placeholder="Адрес, порт, сайт или программа" value="${esc(CN.q)}" autocomplete="off"></label>
         <div class="row-end row muted sm"><span class="pulse" aria-hidden="true"></span><span id="cn-count"></span></div>
       </div>
       <div class="row cn-acts" id="cn-acts"></div>
@@ -1101,26 +1185,26 @@ function cnRender() {
   const cnt = k => k === 'all' ? all.length : all.filter(c => c.hook === k).length;
   setHtml($('#cn-filters'), [['all', 'Все'], ['input', 'Входящие'], ['output', 'Исходящие'], ['forward', 'Транзитные']].map(([id, l]) =>
     `<button type="button" role="radio" class="seg-btn" aria-checked="${CN.hook === id}" data-act="cn-hook" data-hook="${id}">${l}<span class="n">${cnt(id)}</span></button>`).join(''));
-  const rows = all.filter(c => (CN.hook === 'all' || c.hook === CN.hook) && (!q || [c.prog, c.pid, c.src, c.dst, c.proto].join(' ').toLowerCase().includes(q)));
+  const rows = all.filter(c => (CN.hook === 'all' || c.hook === CN.hook) && (!q || [c.prog, c.pid, c.src, c.dst, c.proto, c.site].join(' ').toLowerCase().includes(q)));
   $('#cn-count').textContent = rows.length + ' из ' + all.length + ' · conntrack';
   if (!CN.conns) { setHtml($('#cn-table'), '<p class="empty">Загрузка…</p>'); return; }
   if (CN.sel && !all.some(c => cnKey(c) === CN.sel)) CN.sel = null;          // соединение закрылось
   const sel = all.find(c => cnKey(c) === CN.sel);
   const noSel = sel ? '' : ' disabled title="Выберите соединение в таблице"';
   const opOff = can('ops') ? noSel : dis('ops'), rlOff = can('rules') ? noSel : dis('rules');
-  setHtml($('#cn-acts'), `<span class="muted sm">${sel ? `Выбрано: <span class="mono">${esc(sel.src)} → ${esc(sel.dst)}</span> · ${esc(sel.proto)}` : 'Выберите соединение в таблице:'}</span>
+  setHtml($('#cn-acts'), `<span class="muted sm">${sel ? `Выбрано: <span class="mono">${esc(sel.src)} → ${esc(sel.dst)}</span>${sel.site ? ` (${esc(sel.site)})` : ''} · ${esc(sel.proto)}` : 'Выберите соединение в таблице:'}</span>
     <div class="row row-end">
       <button type="button" class="btn" data-act="cn-kill" data-block="0" title="Оборвать сейчас; новые соединения пройдут по правилам"${opOff}>Разорвать</button>
       <button type="button" class="btn btn-drop" data-act="cn-kill" data-block="1" title="Оборвать и внести адрес в чёрный список: новые соединения с ним не пройдут"${opOff}>Разорвать и заблокировать</button>
       <button type="button" class="btn" data-act="cn-rule" title="Создать правило по этому соединению"${rlOff}>Правило…</button></div>`);
-  setHtml($('#cn-table'), `<table class="tbl t-min-900 tbl-sel"><thead><tr><th scope="col">Программа</th><th scope="col">Направление</th><th scope="col">Источник</th><th scope="col">Назначение</th><th scope="col">Протокол</th><th scope="col">Состояние</th><th scope="col" class="right">Пакеты / байты</th><th scope="col">Возраст / простой</th></tr></thead>
+  setHtml($('#cn-table'), `<table class="tbl t-min-1000 tbl-sel"><thead><tr><th scope="col">Программа</th><th scope="col">Направление</th><th scope="col">Источник</th><th scope="col">Назначение</th><th scope="col">Сайт</th><th scope="col">Протокол</th><th scope="col">Состояние</th><th scope="col" class="right">Пакеты / байты</th><th scope="col">Возраст / простой</th></tr></thead>
     <tbody>${rows.map(c => {
       const on = cnKey(c) === CN.sel;
       return `<tr data-act="cn-sel" data-key="${esc(cnKey(c))}" tabindex="0" aria-selected="${on}"><td><div style="display:flex;flex-direction:column;line-height:1.3"><span class="mono" style="font-size:13px;font-weight:500">${esc(c.prog || '—')}</span>${c.pid ? `<span class="muted xs">PID ${esc(c.pid)}</span>` : ''}</div></td>
-        <td>${esc(hookL(c.hook))}</td><td class="m nowrap">${esc(c.src)}</td><td class="m nowrap">${esc(c.dst)}</td><td class="m">${esc(c.proto)}</td>
+        <td>${esc(hookL(c.hook))}</td><td class="m nowrap">${esc(c.src)}</td><td class="m nowrap">${esc(c.dst)}</td><td class="m nowrap${c.site ? '' : ' muted'}"${c.site ? ' title="Имя сайта по адресу назначения"' : ''}>${esc(c.site || '—')}</td><td class="m">${esc(c.proto)}</td>
         <td><span class="tag ${/estab/i.test(c.tcp || c.state) ? 'tag-solid' : /new/i.test(c.tcp || c.state) ? 'tag-dash' : 'tag-dot'}">${esc(stateL(c.tcp || c.state))}</span></td>
         <td class="num">${fmtNum(c.pkts)} / ${fmtBytes(c.bytes)}</td><td class="muted nowrap">${esc(fmtDur(c.age))} / ${esc(fmtDur(c.idle))}</td></tr>`;
-    }).join('') || '<tr><td colspan="8" class="empty">Ничего не найдено. Измените фильтр или запрос.</td></tr>'}</tbody></table>`);
+    }).join('') || '<tr><td colspan="9" class="empty">Ничего не найдено. Измените фильтр или запрос.</td></tr>'}</tbody></table>`);
 }
 function cnHost(hp) {
   hp = String(hp || '');
@@ -1175,6 +1259,25 @@ ACT['cn-rule'] = async () => {
   openRuleBuilder(s, base, rlInsertBuilt);
 };
 
+async function stXdpSet(iface, on) {
+  await post('/api/xdp', { iface, enabled: on });
+  toast(`Ранний отсев на ${iface} ${on ? 'включён' : 'выключен'}`, 'ok');
+  await refreshStatus();
+}
+ACT['st-xdp'] = async el => {
+  const iface = el.dataset.if, on = el.dataset.on !== '1';
+  if (on) { el.disabled = true; try { await stXdpSet(iface, true); } finally { el.disabled = false; } return; }
+  openModal('Выключить ранний отсев',
+    `<p>Выключить ранний отсев (XDP) на <b class="mono">${esc(iface)}</b>?</p><p class="muted sm">Защита от SYN-флуда и битых пакетов на этом интерфейсе будет снята. Чёрный список продолжит действовать в основном фильтре (tc).</p>`,
+    `<button class="btn" data-act="modal-close">Отмена</button><button class="btn btn-drop-solid" data-act="st-xdp-off" data-if="${esc(iface)}">Выключить</button>`);
+};
+ACT['st-xdp-off'] = async el => { const iface = el.dataset.if; closeModal(); await stXdpSet(iface, false); };
+
+ACT['st-cgroup'] = async el => {
+  if (el.dataset.on === '1') { apCgroupOff(); return; }
+  el.disabled = true;
+  try { await post('/api/cgroup', { enabled: true }); toast('Фильтр программ включён', 'ok'); } finally { await refreshStatus(); }
+};
 ACT['st-export'] = async el => {
   const on = el.dataset.on !== '1';
   el.disabled = true;
@@ -1187,46 +1290,427 @@ ACT['st-export'] = async el => {
 /* =====================================================================
    Раздел «Приложения»
    ===================================================================== */
-const AP = { f: 'all', apps: null };
+const AP = { view: 'apps', f: 'all', data: null, sel: null, on: {}, act: {} };
+const AP_MODE = {
+  learning: ['Обучение', 'незнакомые программы пропускаются и записываются — потом их можно разрешить или запретить на вкладке «Обучение → правила»'],
+  interactive: ['Интерактивный', 'о незнакомой программе спрашивается оператор (раздел «Запросы»)'],
+  strict: ['Строгий', 'незнакомые программы запрещены без вопросов']
+};
+const AP_ACT = { allow: 'разрешить', deny: 'запретить', ask: 'по режиму работы' };
+const AP_SCOPE = { path: 'программа', package: 'пакет', folder: 'папка' };
+const AP_ORIGIN_C = { verified: 'c-accept', snap: 'c-accept', modified: 'c-drop', foreign: 'c-ask' };
 SEC.apps = {
   title: 'Приложения',
-  sub: () => 'Программы этого компьютера, которые выходили в сеть',
+  sub: () => 'Программы этого компьютера, которые выходят в сеть, их происхождение и доверие',
   mount(root) {
     root.innerHTML = `<div class="stack-sm">
-      <div class="row" style="justify-content:space-between"><p class="lead" style="flex:1 1 400px">Решения по программам привязаны к контрольной сумме файла (SHA-256). Если файл подменят или обновят, фаервол снова спросит оператора. Решения принимаются через раздел «Запросы»; здесь их можно только забыть.</p>
-      <div id="ap-filters" class="seg" role="radiogroup" aria-label="Показать"></div></div>
-      <div id="ap-list" class="grid g-cards"></div></div>`;
+      <section class="card card-col" aria-labelledby="ap-ctl-h"><h2 id="ap-ctl-h" class="vh">Фильтр программ</h2><div id="ap-ctl"></div></section>
+      <div id="ap-alarm"></div>
+      <div class="row"><div id="ap-views" class="seg" role="radiogroup" aria-label="Вид"></div><div id="ap-filters" class="seg row-end" role="radiogroup" aria-label="Показать"></div></div>
+      <div class="row cn-acts" id="ap-acts"></div>
+      <div class="card" style="padding:0"><div id="ap-body" class="tbl-wrap"></div></div></div>`;
     apRender();
   },
-  async refresh() { const r = await api('GET', '/api/apps'); AP.apps = asList(r.apps); apRender(); }
+  async refresh() { AP.data = await api('GET', '/api/apps'); apRender(); }
 };
-ACT['ap-filter'] = el => { AP.f = el.dataset.f; apRender(); };
-function apRender() {
-  if (!$('#ap-list')) return;
-  const all = AP.apps || [];
-  const F = [['all', 'Все', all.length], ['accept', 'Разрешённые', all.filter(a => a.decision === 'accept').length], ['drop', 'Запрещённые', all.filter(a => a.decision === 'drop').length], ['none', 'Без решения', all.filter(a => !a.decision).length]];
-  setHtml($('#ap-filters'), F.map(([id, l, n]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${AP.f === id}" data-act="ap-filter" data-f="${id}">${l}<span class="n">${n}</span></button>`).join(''));
-  if (!AP.apps) { setHtml($('#ap-list'), '<p class="muted">Загрузка…</p>'); return; }
-  const list = all.filter(a => AP.f === 'all' || (AP.f === 'none' ? !a.decision : a.decision === AP.f));
-  const P = [['accept', '●', 'Разрешить'], ['ask', '◆', 'Спросить'], ['drop', '■', 'Запретить']];
-  setHtml($('#ap-list'), list.map(a => {
-    const name = a.comm || String(a.path || '?').split('/').pop();
-    const cur = a.decision || 'ask';
-    return `<article class="app-card"><div class="app-head"><span class="app-ini" aria-hidden="true">${esc(name.slice(0, 2))}</span>
-      <div style="flex:1;min-width:0"><h3>${esc(name)}</h3><div class="path">${esc(a.path)}</div></div></div>
-      <dl class="app-dl"><dt>Пользователи</dt><dd class="mono xs">${esc(asList(a.users).join(', ') || '—')}</dd>
-        <dt>Последний выход</dt><dd>${esc(a.last ? fmtDT(a.last) : '—')}</dd>
-        <dt>Соединений</dt><dd>${fmtNum(a.conns)} · <span class="c-accept"><span aria-hidden="true">●</span> ${fmtNum(a.allowed)}</span> · <span class="c-drop"><span aria-hidden="true">■</span> ${fmtNum(a.blocked)}</span></dd></dl>
-      <div role="radiogroup" aria-label="Политика для ${esc(name)}" class="pol">${P.map(([k, m, l]) => `<button type="button" role="radio" class="p-${k}" aria-checked="${cur === k}" disabled title="Решения принимаются через раздел «Запросы»"><span aria-hidden="true">${m}</span> ${l}</button>`).join('')}</div>
-      <button type="button" class="btn btn-sm" data-act="ap-forget" data-id="${esc(a.decision_id ?? '')}"${a.decision_id != null ? dis('ops') : ' disabled title="Решения для этой программы нет"'}>Забыть решение</button></article>`;
-  }).join('') || '<p class="muted">Подходящих программ нет.</p>');
+const apList = () => asList(AP.data && AP.data.apps);
+const apName = a => a.comm || String(a.path || '?').split('/').pop();
+const apOrigin = a => `<span class="${AP_ORIGIN_C[a.origin] || 'muted'}">${a.origin === 'modified' ? '<span aria-hidden="true">⚠</span> ' : ''}${esc(a.origin_text || '—')}</span>${a.pkg ? `<br><span class="muted xs mono">${esc(a.pkg)}${a.ver ? ' ' + esc(a.ver) : ''}</span>` : ''}`;
+const apDests = (a, n = 2) => asList(a.dests).slice(0, n).map(d => `${String(d.dst).includes(':') ? '[' + d.dst + ']' : d.dst}:${d.dport}/${d.proto}`).join(', ') || '—';
+function apTrust(a) {
+  if (a.decision) return a.decision === 'accept' ? '<span class="vd v-accept"><span aria-hidden="true">●</span> разрешена</span> <span class="muted xs">решение по запросу</span>' : '<span class="vd v-drop"><span aria-hidden="true">■</span> запрещена</span> <span class="muted xs">решение по запросу</span>';
+  const T = { allow: ['v-accept', '●', 'разрешена'], deny: ['v-drop', '■', 'запрещена'] }[a.trust] || ['v-ask', '◆', 'по режиму работы'];
+  return `<span class="vd ${T[0]}" title="${esc(a.trust_why || '')}"><span aria-hidden="true">${T[1]}</span> ${T[2]}</span>`;
 }
-ACT['ap-forget'] = async el => { await forgetDecision(el.dataset.id); await SEC.apps.refresh(); };
+const apLearnRows = () => apList().filter(a => String(a.path || '').startsWith('/') && !a.rule && a.origin !== 'missing');
+function apRender() {
+  if (!$('#ap-body')) return;
+  const d = AP.data || {}, adm = can('mode'), cg = !!d.cgroup;
+  const [mName, mWhat] = AP_MODE[d.mode || (S.status && S.status.mode)] || AP_MODE.interactive;
+  const hint = cg ? `Программы из пакетов (сверены с контрольными суммами dpkg) — разрешены, изменённые после установки — запрещены. Режим работы «${mName}»: ${mWhat}. Режим меняется в «Обзоре» и «Настройках».`
+    : 'Выключен — программы выходят в сеть без проверки, правила «app …» не действуют. Учёт ведётся опросом сокетов раз в 5 с (короткие соединения могут не попасть).';
+  setHtml($('#ap-ctl'), `<div class="st-exp-row"><span class="st-exp-state ${cg ? 'c-accept' : 'muted'}">${cg ? '● Фильтр программ включён' : '○ Фильтр программ выключен'}</span>
+    <button class="btn ${cg ? 'btn-drop' : 'btn-primary'} st-exp-btn" data-act="ap-cgroup" data-on="${cg ? 1 : 0}" aria-pressed="${cg}"${AP.data ? dis('mode') : ' disabled'}>${cg ? 'Выключить фильтр программ' : 'Включить фильтр программ'}</button></div>
+    <p class="muted sm">${esc(hint)}</p>`);
+  const mod = d.modified || 0;
+  setHtml($('#ap-alarm'), mod ? `<p class="c-drop" style="font-weight:600"><span aria-hidden="true">⚠</span> Изменённых программ из пакетов: ${mod}. Их подключения запрещены, записи — в журнале аудита. Проверьте систему (переустановите пакет: apt install --reinstall …).</p>` : '');
+  setHtml($('#ap-views'), [['apps', 'Программы'], ['learn', 'Обучение → правила'], ['ex', 'Исключения']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${AP.view === k}" data-act="ap-view" data-v="${k}">${l}</button>`).join(''));
+  if (!AP.data) { setHtml($('#ap-body'), '<p class="empty">Загрузка…</p>'); setHtml($('#ap-filters'), ''); setHtml($('#ap-acts'), ''); return; }
+  if (AP.view === 'apps') apRenderApps(); else if (AP.view === 'learn') apRenderLearn(); else apRenderEx();
+}
+const AP_PICK = { all: () => true, pkg: a => ['verified', 'snap'].includes(a.origin), foreign: a => a.origin === 'foreign', modified: a => a.origin === 'modified' };
+function apRenderApps() {
+  const all = apList(), adm = can('mode');
+  setHtml($('#ap-filters'), [['all', 'Все'], ['pkg', 'Из пакетов'], ['foreign', 'Не из пакета'], ['modified', 'Изменённые']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${AP.f === k}" data-act="ap-filter" data-f="${k}">${l}<span class="n">${all.filter(AP_PICK[k]).length}</span></button>`).join(''));
+  if (AP.sel && !all.some(a => a.path === AP.sel)) AP.sel = null;
+  const sel = all.find(a => a.path === AP.sel), real = sel && String(sel.path).startsWith('/');
+  const off = !adm ? dis('mode') : real ? '' : ' disabled title="Выберите программу в таблице"';
+  setHtml($('#ap-acts'), `<span class="muted sm">${sel ? `Выбрано: <span class="mono">${esc(sel.path)}</span>` : 'Выберите программу в таблице:'}</span>
+    <div class="row row-end"><button type="button" class="btn btn-ok" data-act="ap-one" data-a="allow"${off}>Разрешить</button>
+    <button type="button" class="btn btn-drop" data-act="ap-one" data-a="deny"${off}>Запретить</button>
+    <button type="button" class="btn" data-act="ap-one" data-a="ask"${off} title="Снять доверие: программа считается незнакомой и обрабатывается по режиму работы">По режиму работы</button>
+    <button type="button" class="btn" data-act="ap-group"${off}>Для группы…</button>
+    <button type="button" class="btn" data-act="ap-forget"${sel && sel.decision_id != null ? dis('ops') : ' disabled title="Решения по запросу для этой программы нет"'}>Забыть решение по запросу</button></div>`);
+  const rows = all.filter(AP_PICK[AP.f]);
+  setHtml($('#ap-body'), `<table class="tbl t-min-900 tbl-sel"><thead><tr><th scope="col">Программа</th><th scope="col">Происхождение</th><th scope="col">Пользователи</th><th scope="col">Впервые / последний выход</th><th scope="col" class="right">Подключений</th><th scope="col">Куда чаще всего</th><th scope="col">Доверие</th></tr></thead>
+    <tbody>${rows.map(a => `<tr data-act="ap-sel" data-key="${esc(a.path)}" tabindex="0" aria-selected="${a.path === AP.sel}">
+      <td><div style="display:flex;flex-direction:column;line-height:1.3;min-width:0"><span class="mono" style="font-size:13px;font-weight:500">${esc(apName(a))}</span><span class="muted xs mono wrap-any">${esc(a.path)}</span></div></td>
+      <td>${apOrigin(a)}</td><td class="m">${esc(asList(a.users).join(', ') || '—')}</td>
+      <td class="muted nowrap">${esc(a.first ? fmtDT(a.first) : '—')}<br>${esc(a.last ? fmtDT(a.last) : '—')}</td>
+      <td class="num">${fmtNum(a.conns)}${a.denied ? ` <span class="c-drop xs">■ ${fmtNum(a.denied)}</span>` : ''}</td>
+      <td class="m xs" title="${esc(apDests(a, 5))}">${esc(apDests(a))}</td><td>${apTrust(a)}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">Программы ещё не выходили в сеть.</td></tr>'}</tbody></table>`);
+}
+function apRenderLearn() {
+  const rows = apLearnRows(), adm = can('mode');
+  rows.forEach(a => { if (!(a.path in AP.on)) AP.on[a.path] = true; if (!(a.path in AP.act)) AP.act[a.path] = a.origin === 'modified' ? 'drop' : 'accept'; });
+  const n = rows.filter(a => AP.on[a.path]).length;
+  setHtml($('#ap-filters'), '');
+  setHtml($('#ap-acts'), `<span class="muted sm" style="flex:1 1 400px">Программы, для которых ещё нет правила «app path». Отметьте нужные, выберите «разрешить» или «запретить» и нажмите «Создать правила» — строки добавятся в цепочку output, применение нужно подтвердить за 60 с.</span>
+    <div class="row row-end"><button type="button" class="btn" data-act="ap-mark" data-on="1">Отметить все</button><button type="button" class="btn" data-act="ap-mark" data-on="0">Снять отметки</button>
+    <span class="muted sm" id="ap-count">Отмечено: ${n} из ${rows.length}</span>
+    <button type="button" class="btn btn-primary" data-act="ap-rules"${!adm ? dis('mode') : n ? '' : ' disabled'}>Создать правила</button></div>`);
+  setHtml($('#ap-body'), `<table class="tbl t-min-900"><thead><tr><th scope="col"><span class="vh">Отметка</span></th><th scope="col">Программа</th><th scope="col">Происхождение</th><th scope="col" class="right">Подключений</th><th scope="col">Куда чаще всего</th><th scope="col">Действие</th></tr></thead>
+    <tbody>${rows.map(a => `<tr><td><input type="checkbox" data-f="ap-on" data-key="${esc(a.path)}" aria-label="Создать правило для ${esc(a.path)}"${AP.on[a.path] ? ' checked' : ''}></td>
+      <td><div style="display:flex;flex-direction:column;line-height:1.3"><span class="mono" style="font-size:13px;font-weight:500">${esc(apName(a))}</span><span class="muted xs mono wrap-any">${esc(a.path)}</span></div></td>
+      <td>${apOrigin(a)}</td><td class="num">${fmtNum(a.conns)}</td><td class="m xs">${esc(apDests(a))}</td>
+      <td><select class="sel" data-f="ap-act" data-key="${esc(a.path)}" aria-label="Действие для ${esc(a.path)}"><option value="accept"${AP.act[a.path] === 'accept' ? ' selected' : ''}>● разрешить</option><option value="drop"${AP.act[a.path] === 'drop' ? ' selected' : ''}>■ запретить</option></select></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Все программы уже покрыты правилами.</td></tr>'}</tbody></table>`);
+}
+function apRenderEx() {
+  const ex = asList(AP.data.exceptions);
+  setHtml($('#ap-filters'), '');
+  setHtml($('#ap-acts'), '<span class="muted sm">Исключения важнее происхождения: программа → пакет → папка. «По режиму работы» снимает доверие к пакету. Решения по запросам оператора важнее всего.</span>');
+  setHtml($('#ap-body'), `<table class="tbl t-min-820"><thead><tr><th scope="col">Область</th><th scope="col">Значение</th><th scope="col">Действие</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col"><span class="vh">Удалить</span></th></tr></thead>
+    <tbody>${ex.map(e => `<tr><td>${esc(AP_SCOPE[e.scope] || e.scope)}</td><td class="m wrap-any">${esc(e.value)}</td>
+      <td><span class="vd ${{ allow: 'v-accept', deny: 'v-drop' }[e.action] || 'v-ask'}">${esc(AP_ACT[e.action] || e.action)}</span></td><td class="m">${esc(e.who || '')}</td><td class="muted nowrap">${esc(fmtDT(e.created))}</td>
+      <td><button type="button" class="btn btn-sm btn-drop-soft" data-act="ap-exdel" data-id="${esc(e.id)}"${dis('mode')}>Удалить</button></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Исключений нет.</td></tr>'}</tbody></table>`);
+}
+ACT['ap-view'] = el => { AP.view = el.dataset.v; apRender(); };
+ACT['ap-filter'] = el => { AP.f = el.dataset.f; apRender(); };
+ACT['ap-sel'] = el => { AP.sel = AP.sel === el.dataset.key ? null : el.dataset.key; apRender(); };
+FLD['ap-on'] = el => { AP.on[el.dataset.key] = el.checked; apRender(); };
+FLD['ap-act'] = el => { AP.act[el.dataset.key] = el.value; };
+ACT['ap-mark'] = el => { apLearnRows().forEach(a => { AP.on[a.path] = el.dataset.on === '1'; }); apRender(); };
+async function apAfter(msg) { toast(msg, 'ok'); await refreshStatus(); await SEC.apps.refresh(); }
+ACT['ap-cgroup'] = el => {
+  const on = el.dataset.on !== '1';
+  if (on) { el.disabled = true; post('/api/cgroup', { enabled: true }).then(() => apAfter('Фильтр программ включён')).finally(() => { el.disabled = false; }); return; }
+  apCgroupOff();
+};
+function apCgroupOff() {
+  openModal('Выключить фильтр программ', '<p>Выключить фильтр программ (cgroup)?</p><p class="muted sm">Правила «app …» и доверие к пакетам перестанут действовать: любая программа сможет подключаться к сети, если её не остановят остальные правила output. Учёт программ продолжится опросом сокетов.</p>',
+    '<button class="btn" data-act="modal-close">Отмена</button><button class="btn btn-drop-solid" data-act="ap-cgroup-off">Выключить</button>');
+}
+ACT['ap-cgroup-off'] = async () => { closeModal(); await post('/api/cgroup', { enabled: false }); await apAfter('Фильтр программ выключен'); if (S.sec === 'settings') stRender(); };
+ACT['ap-one'] = async el => {
+  const a = apList().find(x => x.path === AP.sel); if (!a) return;
+  await post('/api/apps/trust', { scope: 'path', value: a.path, action: el.dataset.a });
+  await apAfter(`${apName(a)}: ${AP_ACT[el.dataset.a]}`);
+};
+ACT['ap-group'] = () => {
+  const a = apList().find(x => x.path === AP.sel); if (!a) return;
+  const folder = a.path.slice(0, a.path.lastIndexOf('/') + 1);
+  const opts = [['folder', folder, 'из папки ' + folder]];
+  if (a.pkg && a.origin === 'verified') opts.push(['package', a.pkg, 'из пакета ' + a.pkg]);
+  asList(a.users).forEach(u => opts.push(['user', u, `пользователя ${u} (правило app user)`]));
+  openModal('Решение для группы программ', `<p class="mono sm wrap-any">${esc(a.path)}</p><p class="muted sm">Применить решение ко всем программам:</p>
+    <div class="stack-sm" role="radiogroup">${opts.map(([s, v, l], i) => `<label class="row"><input type="radio" name="ap-g" value="${esc(s)}" data-v="${esc(v)}"${i ? '' : ' checked'}> ${esc(l)}</label>`).join('')}</div>
+    <label class="field" style="margin-top:12px">Действие<select id="ap-g-act" class="sel"><option value="allow">разрешить</option><option value="deny">запретить</option><option value="ask">по режиму работы</option></select></label>
+    <p class="muted xs">Для пользователя создаётся правило в цепочке output (подтвердить за 60 с), «по режиму работы» для него недоступно. Папка и пакет — исключения: действуют сразу и важнее происхождения.</p>`,
+    '<button class="btn" data-act="modal-close">Отмена</button><button class="btn btn-primary" data-act="ap-group-go">Применить</button>');
+};
+ACT['ap-group-go'] = async () => {
+  const r = document.querySelector('input[name="ap-g"]:checked'), act = $('#ap-g-act').value;
+  if (!r) return;
+  const scope = r.value, value = r.dataset.v;
+  if (scope === 'user') {
+    if (act === 'ask') { toast('Для пользователя доступно только «разрешить» или «запретить»', 'err'); return; }
+    closeModal();
+    await post('/api/apps/rules', { items: [{ user: value, action: act === 'allow' ? 'accept' : 'drop' }] });
+    await apAfter(`Правило для пользователя ${value} добавлено — подтвердите за 60 с`);
+    return;
+  }
+  closeModal();
+  await post('/api/apps/trust', { scope, value, action: act });
+  await apAfter(`${AP_SCOPE[scope]} ${value}: ${AP_ACT[act]}`);
+};
+ACT['ap-forget'] = async () => { const a = apList().find(x => x.path === AP.sel); if (a && a.decision_id != null) { await forgetDecision(a.decision_id); await SEC.apps.refresh(); } };
+ACT['ap-rules'] = () => {
+  const items = apLearnRows().filter(a => AP.on[a.path]).map(a => ({ path: a.path, action: AP.act[a.path] || 'accept' }));
+  if (!items.length) return;
+  const acc = items.filter(i => i.action === 'accept').length;
+  openModal('Создать правила', `<p>Создать правила для ${items.length} программ (разрешить — ${acc}, запретить — ${items.length - acc})?</p><p class="muted sm">Строки <span class="mono">app path …</span> добавятся в цепочку output; новую версию нужно подтвердить за 60 с, иначе она откатится.</p>`,
+    '<button class="btn" data-act="modal-close">Отмена</button><button class="btn btn-primary" data-act="ap-rules-go">Создать</button>');
+};
+ACT['ap-rules-go'] = async () => {
+  const items = apLearnRows().filter(a => AP.on[a.path]).map(a => ({ path: a.path, action: AP.act[a.path] || 'accept' }));
+  closeModal();
+  await post('/api/apps/rules', { items });
+  await apAfter(`Создано правил: ${items.length} — подтвердите за 60 с`);
+};
+ACT['ap-exdel'] = async el => { await post('/api/apps/trust/delete', { id: +el.dataset.id }); await apAfter('Исключение удалено'); };
 async function forgetDecision(id) {
   if (!confirm('Забыть это решение? Следующее соединение снова вызовет запрос.')) return;
   await api('DELETE', '/api/decisions/' + encodeURIComponent(id));
   toast('Решение забыто', 'ok');
 }
+
+/* =====================================================================
+   Раздел «Сайты» (этап 18): фильтр по доменным именам — DNS, TLS SNI, HTTP Host
+   ===================================================================== */
+const SI = { view: 'visits', f: 'all', q: '', data: null, sel: null, check: null, checkErr: '' };
+const SI_MODE = {
+  learning: 'Режим «Обучение»: опасные сайты блокируются, подозрительные пропускаются и записываются в журнал',
+  interactive: 'Режим «Интерактивный»: опасные сайты блокируются, о подозрительных спрашивается оператор',
+  strict: 'Режим «Строгий»: опасные и подозрительные сайты блокируются'
+};
+const SI_ACT = { allow: 'разрешить', deny: 'запретить', ask: 'по режиму работы' };
+const SI_DONE = { allow: 'разрешён', deny: 'запрещён', ask: 'по режиму работы' };
+const SI_ACT_C = { allow: 'v-accept', deny: 'v-drop', ask: 'v-ask' };
+/* категория: значок, подпись, класс цвета (обычные сайты — без выделения) */
+const SI_CAT = {
+  listed: ['■', 'опасный', 'v-danger'], suspicious: ['▲', 'подозрительный', 'v-drop'], doh: ['●', 'сервер DoH', 'v-muted'],
+  exception: ['◆', 'исключение', 'v-accept'], normal: ['', 'обычный', '']
+};
+const SI_VERDICT = {
+  allow: ['v-accept', '●', 'разрешён'], block: ['v-drop', '■', 'блокируется'], ask: ['v-ask', '◆', 'спросить оператора'],
+  'allow+log': ['v-warn', '▲', 'обучение: пропуск + журнал']
+};
+const SI_FMT = { domains: 'домены', hosts: 'hosts', urls: 'адреса (URL)' };
+const SI_ECH = 'браузер шифрует имя: виден только внешний SNI';
+const SI_HELP = 'Фильтр видит только имя сайта (DNS-запрос, TLS SNI, HTTP Host): содержимое и адрес страницы не расшифровываются. Работает для этого компьютера и для клиентов сети за ним.';
+const SI_MAX_IMPORT = 20 * 1024 * 1024;
+const SI_PICK = { all: () => true, bad: d => ['listed', 'suspicious'].includes(d.cat), denied: d => (+d.denied || 0) > 0 };
+
+SEC.sites = {
+  title: 'Сайты',
+  sub: () => 'Фильтр сайтов по доменным именам: DNS, TLS SNI, HTTP Host',
+  mount(root) {
+    root.innerHTML = `<div class="stack-sm">
+      <section class="card card-col" aria-labelledby="si-ctl-h"><h2 id="si-ctl-h" class="vh">Фильтр сайтов</h2>
+        <div id="si-ctl"></div>
+        <form class="actions-row" data-submit="si-check" novalidate>
+          <label class="field">Проверить имя<input id="si-check-in" class="inp mono" type="text" placeholder="например, example.com" autocomplete="off" spellcheck="false"></label>
+          <button type="submit" class="btn">Проверить</button></form>
+        <div id="si-check-res" role="status" aria-live="polite"></div>
+        <p class="muted xs">${esc(SI_HELP)}</p></section>
+      <div class="row"><div id="si-views" class="seg" role="radiogroup" aria-label="Вид"></div><div id="si-filters" class="seg row-end" role="radiogroup" aria-label="Показать"></div>
+        <label class="search" id="si-qbox"><span class="vh">Поиск по имени сайта</span>${SVG_SEARCH}<input type="search" id="si-q" data-f="si-q" placeholder="Имя сайта или причина" value="${esc(SI.q)}" autocomplete="off"></label></div>
+      <div class="row cn-acts" id="si-acts"></div>
+      <form id="si-ex-form" class="card actions-row" data-submit="si-ex-add" novalidate hidden>
+        <label class="field">Имя сайта<input id="si-ex-name" class="inp mono" type="text" placeholder="example.com" autocomplete="off" spellcheck="false"></label>
+        <label class="field" style="max-width:220px">Действие<select id="si-ex-act" class="sel"><option value="allow">разрешить</option><option value="deny">запретить</option><option value="ask">по режиму работы</option></select></label>
+        <button type="submit" class="btn btn-primary" id="si-ex-btn">Добавить</button></form>
+      <div class="card" style="padding:0"><div id="si-body" class="tbl-wrap"></div></div>
+      <section id="si-prot" class="card card-col" aria-labelledby="si-prot-h" hidden>
+        <h2 id="si-prot-h" class="h2">Защищаемые имена</h2>
+        <p class="muted sm">Домены вашей организации. Они сами считаются обычными, а похожие на них имена (опечатки, подмена букв, другая зона) — подозрительными.</p>
+        <div id="si-prot-list" class="tbl-wrap"></div>
+        <form class="actions-row" data-submit="si-prot-add" novalidate>
+          <label class="field">Домен организации<input id="si-prot-in" class="inp mono" type="text" placeholder="zavod-rubezh.ru" autocomplete="off" spellcheck="false"></label>
+          <button type="submit" class="btn btn-primary" id="si-prot-btn">Добавить</button></form></section>
+      <input type="file" id="si-file" accept=".txt,.list,.hosts,text/plain" hidden></div>`;
+    siRender();
+  },
+  async refresh() { SI.data = await api('GET', '/api/domains'); siRender(); }
+};
+const siList = () => asList(SI.data && SI.data.domains);
+const siCatHtml = (c, text) => { const k = SI_CAT[c] || SI_CAT.normal; return k[2] ? `<span class="vd ${k[2]}"><span aria-hidden="true">${k[0]}</span> ${esc(text || k[1])}</span>` : `<span class="muted2">${esc(text || k[1])}</span>`; };
+/* итог для сайта: исключение и решение оператора называются явно */
+function siVerdict(d) {
+  const base = SI_VERDICT[d.verdict] || ['v-none', '', '—'], ex = d.exception;
+  if (ex) return [base[0], base[1], 'исключение: ' + (SI_DONE[ex.action] || ex.action)];
+  if (d.decision && !['listed', 'doh'].includes(d.cat) && ['allow', 'block'].includes(d.verdict)) return [base[0], base[1], 'решение оператора: ' + (d.decision === 'accept' ? 'разрешён' : 'запрещён')];
+  return base;
+}
+const siClient = c => String(c).startsWith('/') ? String(c).split('/').pop() : String(c);
+function siClients(d) {
+  const cl = asList(d.clients), names = cl.map(c => siClient(c.client || '?'));
+  const tip = cl.map(c => `${c.client} — обращений: ${fmtNum(c.n)}, последнее ${fmtDT(c.last)}`).join('\n');
+  return `<span class="m xs" title="${esc(tip)}">${esc(names.slice(0, 2).join(', ') + (names.length > 2 ? ` и ещё ${names.length - 2}` : '') || '—')}</span>`;
+}
+
+function siCtlHtml() {
+  const d = SI.data || {}, adm = can('mode'), on = !!d.enabled, L = d.lists || {}, c = d.counters || {}, upd = !!L.updating;
+  const mode = d.mode || (S.status && S.status.mode) || 'interactive';
+  const hint = on ? SI_MODE[mode] + '. Режим меняется в «Обзоре» и «Настройках».' : 'Выключен — сайты не проверяются и не блокируются, правила по доменным именам не действуют.';
+  const lists = L.updated ? `Списки опасных сайтов: ${fmtNum(L.total)} имён, обновлены ${fmtDT(L.updated)}` : 'Списки опасных сайтов: ещё не загружены';
+  const opt = (k, text, note) => `<label class="check"><input type="checkbox" data-f="si-opt" data-k="${k}"${d[k] ? ' checked' : ''}${SI.data ? dis('mode') : ' disabled'}> ${text}</label><span class="muted xs" style="margin:-10px 0 0 30px">${note}</span>`;
+  return `<div class="st-exp-row"><span class="st-exp-state ${on ? 'c-accept' : 'muted'}">${on ? '● Фильтр сайтов включён' : '○ Фильтр сайтов выключен'}</span>
+    <button type="button" class="btn ${on ? 'btn-drop' : 'btn-primary'} st-exp-btn" data-act="si-power" data-on="${on ? 1 : 0}" aria-pressed="${on}"${SI.data ? dis('mode') : ' disabled'}>${on ? 'Выключить фильтр сайтов' : 'Включить фильтр сайтов'}</button></div>
+    <p class="muted sm">${esc(hint)}</p>
+    <div class="st-exp-row" style="margin:12px 0 6px"><span class="sm">${esc(lists)}${upd ? ' <span class="c-ask">· обновляется…</span>' : ''}</span>
+      <button type="button" class="btn btn-sm" data-act="si-update"${!SI.data ? ' disabled' : upd ? ' disabled' : dis('mode')}>${upd ? 'Обновляется…' : 'Обновить списки'}</button></div>
+    <p class="muted sm" style="margin-bottom:8px">Распознано имён: ${fmtNum(c.seen)} · заблокировано: ${fmtNum(c.blocked)} · ожидают решения: ${fmtNum(c.waiting)} · отклонено QUIC: ${fmtNum(c.quic)} · заблокировано за сутки: ${fmtNum(d.blocked24h)}</p>
+    ${opt('noquic', 'Запрещать QUIC (HTTP/3)', 'браузер перейдёт на обычный HTTPS, где имя сайта видно')}
+    ${opt('nodoh', 'Запрещать DNS-over-HTTPS', 'браузер вернётся к обычному DNS; известных серверов DoH: ' + fmtNum(d.doh_hosts))}
+    ${SI.data && on && !asList(d.protect).length ? '<p class="si-warn" role="status"><span aria-hidden="true">▲</span> Добавьте домены своей организации в «Защищаемые имена» (вкладка «Списки»): их подделки будут считаться подозрительными</p>' : ''}`;
+}
+function siCheckHtml() {
+  if (SI.checkErr) return `<p class="c-drop sm"><span aria-hidden="true">■</span> ${esc(SI.checkErr)}</p>`;
+  const r = SI.check;
+  if (!r) return '';
+  const k = SI_CAT[r.cat] || SI_CAT.normal;
+  return `<div class="notice notice-ok"><span aria-hidden="true" class="${{ 'v-danger': 'c-danger', 'v-drop': 'c-drop', 'v-muted': 'muted', 'v-accept': 'c-accept' }[k[2]] || 'muted'}">${k[0] || '●'}</span>
+    <div class="body"><span><b class="mono wrap-any">${esc(r.name)}</b> — ${siCatHtml(r.cat, r.cat_text)}${r.reason ? ' · ' + esc(r.reason) : ''}</span>
+    ${r.registrable && r.registrable !== r.name ? `<span class="muted sm">Основной домен: <span class="mono">${esc(r.registrable)}</span></span>` : ''}
+    <span class="sm">Что сделает фильтр: ${esc(r.verdict_text || '—')}</span></div></div>`;
+}
+
+function siRender() {
+  if (!$('#si-body')) return;
+  const adm = can('mode'), v = SI.view;
+  setHtml($('#si-ctl'), siCtlHtml());
+  setHtml($('#si-check-res'), siCheckHtml());
+  setHtml($('#si-views'), [['visits', 'Посещения'], ['ex', 'Исключения'], ['lists', 'Списки']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${v === k}" data-act="si-view" data-v="${k}">${l}</button>`).join(''));
+  $('#si-qbox').hidden = v !== 'visits'; $('#si-ex-form').hidden = v !== 'ex'; $('#si-prot').hidden = v !== 'lists';
+  for (const id of ['si-ex-name', 'si-ex-act', 'si-ex-btn', 'si-prot-in', 'si-prot-btn']) {
+    const el = $('#' + id); el.disabled = !adm; if (adm) el.removeAttribute('title'); else el.title = denied();
+  }
+  if (!SI.data) { setHtml($('#si-filters'), ''); setHtml($('#si-acts'), ''); setHtml($('#si-body'), '<p class="empty">Загрузка…</p>'); return; }
+  if (v === 'visits') siRenderVisits(); else if (v === 'ex') siRenderEx(); else siRenderLists();
+}
+function siRenderVisits() {
+  const all = siList(), adm = can('mode'), q = SI.q.trim().toLowerCase();
+  setHtml($('#si-filters'), [['all', 'Все'], ['bad', 'Опасные и подозрительные'], ['denied', 'С отказами']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${SI.f === k}" data-act="si-f" data-v="${k}">${l}<span class="n">${all.filter(SI_PICK[k]).length}</span></button>`).join(''));
+  if (SI.sel && !all.some(d => d.name === SI.sel)) SI.sel = null;
+  const sel = all.find(d => d.name === SI.sel);
+  const btn = a => !adm ? dis('mode') : sel ? ` title="${esc(`Исключение для ${sel.registrable || sel.name} и всех его поддоменов: ${SI_ACT[a]}`)}"` : ' disabled title="Выберите сайт в таблице"';
+  setHtml($('#si-acts'), `<span class="muted sm">${sel ? `Выбрано: <span class="mono">${esc(sel.name)}</span>` : 'Выберите сайт в таблице:'}</span>
+    <div class="row row-end"><button type="button" class="btn btn-ok" data-act="si-one" data-a="allow"${btn('allow')}>Разрешить</button>
+    <button type="button" class="btn btn-drop" data-act="si-one" data-a="deny"${btn('deny')}>Запретить</button>
+    <button type="button" class="btn" data-act="si-one" data-a="ask"${btn('ask')}>По режиму работы</button>
+    <button type="button" class="btn" data-act="si-forget"${sel && sel.decision_id != null ? dis('ops') : ' disabled title="Решения по запросу для этого сайта нет"'}>Забыть решение по запросу</button></div>`);
+  const rows = all.filter(d => SI_PICK[SI.f](d) && (!q || `${d.name} ${d.reason || ''}`.toLowerCase().includes(q)));
+  setHtml($('#si-body'), `<table class="tbl t-min-1000 tbl-sel"><thead><tr><th scope="col">Сайт</th><th scope="col">Категория</th><th scope="col">Причина</th><th scope="col">Кто</th><th scope="col" class="right">Обращений / отказов</th><th scope="col">Последнее</th><th scope="col">Итог</th></tr></thead>
+    <tbody>${rows.map(d => {
+      const [vc, vm, vt] = siVerdict(d), den = +d.denied || 0;
+      const tip = [d.name, d.registrable && d.registrable !== d.name ? 'основной домен: ' + d.registrable : '', d.via ? 'имя получено из: ' + siVia(d.via) : '', d.first ? 'впервые: ' + fmtDT(d.first) : ''].filter(Boolean).join('\n');
+      return `<tr data-act="si-sel" data-key="${esc(d.name)}" tabindex="0" aria-selected="${d.name === SI.sel}">
+        <td class="m wrap-any" title="${esc(tip)}">${esc(d.name)}${d.ech ? ` <span class="tag" title="${esc(SI_ECH)}">ECH</span>` : ''}</td>
+        <td>${siCatHtml(d.cat, (SI_CAT[d.cat] || SI_CAT.normal)[1])}</td><td class="sm wrap-any" title="${esc(d.reason || '')}">${esc(d.reason || '—')}</td><td>${siClients(d)}</td>
+        <td class="num">${fmtNum(d.n)} / ${den ? `<span class="c-drop">${fmtNum(den)}</span>` : '0'}</td><td class="muted nowrap">${esc(fmtDT(d.last))}</td>
+        <td><span class="vd ${vc}"><span aria-hidden="true">${vm}</span> ${esc(vt)}</span></td></tr>`;
+    }).join('') || '<tr><td colspan="7" class="empty">Сайтов не найдено. Имена появятся, когда программы начнут открывать сайты.</td></tr>'}</tbody></table>`);
+}
+function siRenderEx() {
+  const ex = asList(SI.data.exceptions);
+  setHtml($('#si-filters'), '');
+  setHtml($('#si-acts'), '<span class="muted sm">Исключение действует на имя и все его поддомены (gogle.com — и www.gogle.com), важнее списков и режима работы. «По режиму работы» снимает доверие: сайт обрабатывается как незнакомый.</span>');
+  setHtml($('#si-body'), `<table class="tbl t-min-820"><thead><tr><th scope="col">Имя</th><th scope="col">Действие</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col"><span class="vh">Удалить</span></th></tr></thead>
+    <tbody>${ex.map(e => `<tr><td class="m wrap-any">${esc(e.name)}</td><td><span class="vd ${SI_ACT_C[e.action] || 'v-ask'}">${esc(SI_ACT[e.action] || e.action)}</span></td><td class="m">${esc(e.who || '')}</td><td class="muted nowrap">${esc(fmtDT(e.created))}</td>
+      <td><button type="button" class="btn btn-sm btn-drop-soft" data-act="si-exdel" data-id="${esc(e.id)}"${dis('mode')}>Удалить</button></td></tr>`).join('') || '<tr><td colspan="5" class="empty">Исключений нет.</td></tr>'}</tbody></table>`);
+}
+function siRenderLists() {
+  const L = SI.data.lists || {}, src = asList(L.sources), upd = !!L.updating, adm = can('mode');
+  setHtml($('#si-filters'), '');
+  setHtml($('#si-acts'), `<span class="muted sm" style="flex:1 1 380px">Источники списков опасных сайтов. Встроенные списки удалить нельзя — только выключить.</span>
+    <div class="row row-end"><button type="button" class="btn" data-act="si-src-add"${dis('mode')}>Добавить список…</button>
+    <button type="button" class="btn" data-act="si-import"${dis('mode')} title="${adm ? 'Текстовый файл до 20 МБ: одна строка — одно имя сайта' : esc(denied())}">Загрузить свой список…</button></div>`);
+  setHtml($('#si-body'), `<table class="tbl t-min-1000"><thead><tr><th scope="col">Вкл.</th><th scope="col">Список</th><th scope="col">Формат</th><th scope="col" class="right">Имён</th><th scope="col">Обновлён</th><th scope="col">Состояние</th><th scope="col">Лицензия</th><th scope="col"><span class="vh">Удалить</span></th></tr></thead>
+    <tbody>${src.map(s => {
+      const st = String(s.status || '');
+      const state = upd && s.enabled ? '<span class="c-ask">обновляется…</span>' : st === 'ok' ? '<span class="c-accept"><span aria-hidden="true">●</span> загружен</span>' : st.startsWith('ошибка') ? `<span class="c-drop" title="${esc(st)}"><span aria-hidden="true">■</span> ${esc(st)}</span>` : '<span class="muted">—</span>';
+      return `<tr><td><input type="checkbox" data-f="si-src-on" data-id="${esc(s.id)}" aria-label="Включить список «${esc(s.name)}»"${s.enabled ? ' checked' : ''}${dis('mode')}></td>
+        <td><div style="display:flex;flex-direction:column;line-height:1.3;min-width:0"><span>${esc(s.name)}${s.builtin ? ' <span class="muted xs">· встроенный</span>' : ''}</span><span class="muted xs mono wrap-any">${esc(s.url || 'загружен из файла')}</span></div></td>
+        <td>${esc(SI_FMT[s.fmt] || s.fmt)}</td><td class="num">${fmtNum(s.count)}</td><td class="muted nowrap">${s.updated ? esc(fmtDT(s.updated)) : '—'}</td><td>${state}</td><td class="sm">${esc(s.license || '—')}</td>
+        <td><button type="button" class="btn btn-sm btn-drop-soft" data-act="si-srcdel" data-id="${esc(s.id)}" data-name="${esc(s.name)}"${s.builtin ? ' disabled title="Встроенные списки удалить нельзя — только выключить"' : dis('mode')}>Удалить</button></td></tr>`;
+    }).join('') || '<tr><td colspan="8" class="empty">Источников нет.</td></tr>'}</tbody></table>`);
+  const pr = asList(SI.data.protect);
+  setHtml($('#si-prot-list'), `<table class="tbl t-min-820"><thead><tr><th scope="col">Имя</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col"><span class="vh">Удалить</span></th></tr></thead>
+    <tbody>${pr.map(p => `<tr><td class="m wrap-any">${esc(p.name)}</td><td class="m">${esc(p.who || '')}</td><td class="muted nowrap">${esc(fmtDT(p.created))}</td>
+      <td><button type="button" class="btn btn-sm btn-drop-soft" data-act="si-protdel" data-id="${esc(p.id)}"${dis('mode')}>Удалить</button></td></tr>`).join('') || '<tr><td colspan="4" class="empty">Защищаемых имён нет.</td></tr>'}</tbody></table>`);
+}
+
+async function siAfter(msg) { if (msg) toast(msg, 'ok'); await refreshStatus(); if (S.sec === 'sites') await SEC.sites.refresh(); }
+FLD['si-q'] = el => { SI.q = el.value; siRender(); };
+ACT['si-view'] = el => { SI.view = el.dataset.v; siRender(); };
+ACT['si-f'] = el => { SI.f = el.dataset.v; siRender(); };
+ACT['si-sel'] = el => { SI.sel = SI.sel === el.dataset.key ? null : el.dataset.key; siRender(); };
+document.addEventListener('keydown', e => {
+  const tr = e.target.closest && e.target.closest('tr[data-act="si-sel"]');
+  if (tr && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); tr.click(); }
+});
+ACT['si-power'] = async el => {
+  const on = el.dataset.on !== '1';
+  el.disabled = true;
+  try { await post('/api/domains/filter', { enabled: on }); await siAfter('Фильтр сайтов ' + (on ? 'включён' : 'выключен')); } finally { el.disabled = false; }
+};
+ACT['si-update'] = async () => { await post('/api/domains/update', {}); await siAfter('Обновление списков запущено'); };
+FLD['si-opt'] = async el => {
+  const k = el.dataset.k, on = el.checked;
+  try {
+    await post('/api/domains/options', { [k]: on });
+    await siAfter((k === 'noquic' ? 'Запрет QUIC' : 'Запрет DNS-over-HTTPS') + ': ' + (on ? 'включён' : 'выключен'));
+  } catch (e) { el.checked = !on; onErr(e); }
+};
+SUB['si-check'] = async () => {
+  const name = $('#si-check-in').value.trim();
+  if (!name) return;
+  try { SI.check = await api('GET', '/api/domains/check?name=' + encodeURIComponent(name)); SI.checkErr = ''; }
+  catch (e) { if (e.status !== 400) throw e; SI.check = null; SI.checkErr = e.message; }
+  siRender();
+};
+ACT['si-one'] = async el => {
+  const d = siList().find(x => x.name === SI.sel); if (!d) return;
+  const reg = d.registrable || d.name, a = el.dataset.a;
+  await post('/api/domains/trust', { name: reg, action: a });
+  await siAfter(`${reg} и поддомены: ${SI_DONE[a]}`);
+};
+ACT['si-forget'] = async () => { const d = siList().find(x => x.name === SI.sel); if (d && d.decision_id != null) { await forgetDecision(d.decision_id); await siAfter(); } };
+SUB['si-ex-add'] = async () => {
+  const name = $('#si-ex-name').value.trim(), a = $('#si-ex-act').value;
+  if (!name) { toast('Укажите имя сайта', 'err'); $('#si-ex-name').focus(); return; }
+  await post('/api/domains/trust', { name, action: a });
+  $('#si-ex-name').value = '';
+  await siAfter(`${name} и поддомены: ${SI_DONE[a]}`);
+};
+ACT['si-exdel'] = async el => { await post('/api/domains/trust/delete', { id: +el.dataset.id }); await siAfter('Исключение удалено'); };
+FLD['si-src-on'] = async el => {
+  const on = el.checked;
+  try { await post('/api/domains/sources/toggle', { id: +el.dataset.id, enabled: on }); await siAfter('Список ' + (on ? 'включён' : 'выключен')); }
+  catch (e) { el.checked = !on; onErr(e); }
+};
+ACT['si-src-add'] = () => {
+  openModal('Добавить список', `<div class="stack-sm">
+    <label class="field">Название<input id="si-src-name" class="inp" type="text" maxlength="100" autocomplete="off"></label>
+    <label class="field">Адрес (http или https)<input id="si-src-url" class="inp mono" type="text" placeholder="https://example.com/domains.txt" autocomplete="off" spellcheck="false"></label>
+    <label class="field">Формат<select id="si-src-fmt" class="sel"><option value="domains">домены — по одному в строке</option><option value="hosts">hosts — «0.0.0.0 имя»</option><option value="urls">адреса (URL) — берётся имя сайта</option></select></label>
+    <p class="muted xs">Список скачивается службой «Рубеж» при обновлении. Лицензию и надёжность источника проверьте сами.</p></div>`,
+    '<button type="button" class="btn" data-act="modal-close">Отмена</button><button type="button" class="btn btn-primary" data-act="si-src-go">Добавить</button>');
+};
+ACT['si-src-go'] = async () => {
+  const name = $('#si-src-name').value.trim(), url = $('#si-src-url').value.trim(), format = $('#si-src-fmt').value;
+  if (!name || !url) { toast('Укажите название и адрес списка', 'err'); return; }
+  closeModal();
+  await post('/api/domains/sources', { name, url, fmt: format });
+  await siAfter(`Список «${name}» добавлен — нажмите «Обновить списки», чтобы загрузить его`);
+};
+ACT['si-srcdel'] = async el => {
+  if (!confirm(`Удалить список «${el.dataset.name}»?`)) return;
+  await post('/api/domains/sources/delete', { id: +el.dataset.id });
+  await siAfter('Список удалён');
+};
+ACT['si-import'] = () => { const f = $('#si-file'); if (f) f.click(); };
+document.addEventListener('change', e => {
+  const el = e.target;
+  if (!el || el.id !== 'si-file' || !el.files || !el.files[0]) return;
+  const file = el.files[0];
+  el.value = '';
+  (async () => {
+    if (file.size > SI_MAX_IMPORT) { toast('Файл больше 20 МБ — такой список загрузить нельзя', 'err'); return; }
+    const text = await file.text();
+    await post('/api/domains/import', { name: file.name, text });
+    await siAfter(`Список «${file.name}» загружен`);
+  })().catch(onErr);
+});
+SUB['si-prot-add'] = async () => {
+  const name = $('#si-prot-in').value.trim();
+  if (!name) { toast('Укажите домен организации', 'err'); $('#si-prot-in').focus(); return; }
+  await post('/api/domains/protect', { name });
+  $('#si-prot-in').value = '';
+  await siAfter('Защищаемое имя ' + name + ' добавлено');
+};
+ACT['si-protdel'] = async el => { await post('/api/domains/protect/delete', { id: +el.dataset.id }); await siAfter('Защищаемое имя удалено'); };
 
 /* =====================================================================
    Раздел «Запросы»
@@ -1260,7 +1744,18 @@ SEC.requests = {
   },
   status() { rqRender(); }
 };
-function infoDl(info) {
+const SI_VIA = { tls: 'TLS (SNI)', dns: 'DNS', http: 'HTTP (Host)', quic: 'QUIC (SNI)' };
+const siVia = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean).map(x => SI_VIA[x] || x).join(', ');
+/* запрос вида «сайт»: имя, основной домен, причина, кто обращается, адрес */
+function domInfoRows(i) {
+  return [['Сайт', i.domain], ['Основной домен', i.registrable !== i.domain ? i.registrable : ''], ['Причина', i.reason], ['Кто обращается', i.client],
+    ['Адрес', i.dst ? addr(i.dst, i.dport) : ''], ['Протокол', i.proto], ['Имя получено из', siVia(i.via)]].filter(([, v]) => v != null && v !== '');
+}
+function infoDl(info, kind) {
+  if (kind === 'domain') {
+    const d = domInfoRows(info || {});
+    return d.length ? `<dl class="info-dl">${d.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>` : '';
+  }
   const rows = Object.entries(info || {}).filter(([, v]) => v != null && v !== '');
   if (!rows.length) return '';
   return `<dl class="info-dl">${rows.map(([k, v]) => `<dt>${esc(INFO_L[k] || k)}</dt><dd>${esc(Array.isArray(v) ? v.join(', ') : typeof v === 'object' ? JSON.stringify(v) : v)}</dd>`).join('')}</dl>`;
@@ -1278,7 +1773,7 @@ function rqRender() {
     return `<article class="pcard" aria-label="Запрос: ${esc(p.title)}"><div class="pc-head">
       <div class="ring" role="timer" aria-label="Осталось секунд до срабатывания политики"><svg width="60" height="60" viewBox="0 0 76 76" aria-hidden="true"><circle cx="38" cy="38" r="33" fill="none" stroke="#263140" stroke-width="5"></circle><circle class="js-ring" data-end="${end}" data-total="${RQ.ttl}" cx="38" cy="38" r="33" fill="none" stroke="#B69CFF" stroke-width="5" stroke-linecap="round" stroke-dasharray="207.3" stroke-dashoffset="0"></circle></svg><span class="ring-n"><span class="js-left" data-end="${end}"></span><small>сек</small></span></div>
       <div class="pc-title"><span class="kind"><span aria-hidden="true">◆</span> ${esc(KIND_L[p.kind] || p.kind)} · ${esc(ago(p.last))}${p.hits > 1 ? ' · повторов: ' + esc(p.hits) : ''}</span><h3>${esc(p.title)}</h3></div></div>
-      ${infoDl(p.info)}
+      ${infoDl(p.info, p.kind)}
       <div class="pc-btns">${btn(1, 'btn-ok')}${btn(2, 'btn-ok-solid')}${btn(3, 'btn-drop')}${btn(4, 'btn-drop-solid')}</div></article>`;
   }).join('') || `<p class="muted sm">${strict ? 'Запросы не создаются.' : 'Очередь пуста.'}</p>`);
   const dec = asList(RQ.decisions);
@@ -1372,7 +1867,7 @@ ACT['bl-export'] = () => {
    Раздел «Журнал»
    ===================================================================== */
 const JR = { tab: 'log', kind: 'log', hook: '', verdict: '', q: '', open: new Set(), events: null, audit: null, timer: null };
-const JR_COLS = ['id', 'time', 'ts', 'kind', 'hook', 'verdict', 'prefix', 'family', 'proto', 'src', 'sport', 'dst', 'dport', 'ifname', 'pid', 'uid', 'comm', 'path'];
+const JR_COLS = ['id', 'time', 'ts', 'kind', 'hook', 'verdict', 'prefix', 'family', 'proto', 'src', 'sport', 'dst', 'dport', 'ifname', 'pid', 'uid', 'comm', 'path', 'domain'];
 
 SEC.journal = {
   title: 'Журнал событий',
@@ -1382,7 +1877,7 @@ SEC.journal = {
       <div class="tabs" role="tablist" aria-label="Журнал" id="jr-tabs"></div>
       <div id="jr-events" class="stack-sm">
         <div class="card form-grid filters" style="align-items:end">
-          <label class="field">Тип записей<select class="sel" data-f="jr-kind"><option value="log">журнал вердиктов</option><option value="ask">запросы оператору</option></select></label>
+          <label class="field">Тип записей<select class="sel" data-f="jr-kind"><option value="log">журнал вердиктов</option><option value="ask">запросы оператору</option><option value="domain">сайты: блокировки и учёт</option><option value="domask">сайты: запросы оператору</option></select></label>
           <label class="field">Направление<select class="sel" data-f="jr-hook"><option value="">все</option><option value="input">входящий</option><option value="output">исходящий</option><option value="forward">транзитный</option><option value="connect">исходящий (connect)</option><option value="xdp">ранний отсев</option></select></label>
           <label class="field">Вердикт<select class="sel" data-f="jr-verdict"><option value="">все</option><option value="accept">● разрешено</option><option value="drop">■ отброшено</option><option value="reject">▲ отклонено</option><option value="ask">◆ спросить</option></select></label>
           <label class="field">Поиск<input class="inp mono" type="search" data-f="jr-q" placeholder="адрес, порт, программа" value="${esc(JR.q)}" autocomplete="off"></label>
@@ -1438,9 +1933,9 @@ function jrRender() {
     const id = String(e.id), open = JR.open.has(id);
     const row = `<tr class="${open ? 'open' : ''}"><td style="padding:0 0 0 6px;width:52px"><button type="button" class="exp-btn" aria-expanded="${open}" aria-label="Подробности события" data-act="jr-toggle" data-id="${esc(id)}">${SVG_CHEV}</button></td>
       <td class="m muted nowrap">${esc(fmtTime(e.ts))}</td><td class="nowrap">${esc(hookL(e.hook))}</td><td>${vBadge(e.verdict)}</td>
-      <td class="m nowrap">${esc(addr(e.src, e.sport))} <span class="muted">→</span> ${esc(addr(e.dst, e.dport))}</td><td class="m nowrap">${progCell(e)}</td><td class="m muted">${esc(e.prefix || '—')}</td></tr>`;
+      <td class="m nowrap">${esc(addr(e.src, e.sport))} <span class="muted">→</span> ${evDst(e)}</td><td class="m nowrap">${progCell(e)}</td><td class="m muted">${esc(e.prefix || '—')}</td></tr>`;
     if (!open) return row;
-    const det = [['Идентификатор', e.id], ['Дата и время', fmtDT(e.ts)], ['Тип записи', e.kind], ['Интерфейс', e.ifname], ['Протокол', e.proto], ['Семейство', e.family], ['PID', e.pid], ['UID', e.uid], ['Путь к файлу', e.path]].filter(([, v]) => v != null && v !== '');
+    const det = [['Идентификатор', e.id], ['Дата и время', fmtDT(e.ts)], ['Тип записи', e.kind], ['Интерфейс', e.ifname], ['Протокол', e.proto], ['Семейство', e.family], ['PID', e.pid], ['UID', e.uid], ['Путь к файлу', e.path], ['Сайт', e.domain]].filter(([, v]) => v != null && v !== '');
     return row + `<tr class="detail"><td></td><td colspan="6"><dl class="det-dl">${det.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl><pre class="json">${esc(JSON.stringify(e, null, 1))}</pre></td></tr>`;
   }).join('');
   setHtml($('#jr-table'), `<table class="tbl t-min-1000"><thead><tr><th scope="col"><span class="vh">Подробности</span></th><th scope="col">Время</th><th scope="col">Направление</th><th scope="col">Вердикт</th><th scope="col">Откуда → куда</th><th scope="col">Программа</th><th scope="col">Правило</th></tr></thead>
@@ -1465,7 +1960,10 @@ SEC.settings = {
         <div id="st-exp"></div>
         <p class="muted xs">Куда отправлять, задаёт администратор в <span class="mono">/etc/rubezh/rubezhd.toml</span>, раздел <span class="mono">[export]</span>: файл JSON для агента Wazuh, syslog RFC 5424 (UDP / TCP / TLS), формат JSON или CEF.</p></section>
       <section class="card card-flush" style="grid-column:1/-1" aria-labelledby="st-if-h"><div class="card-head"><h2 id="st-if-h" class="h2">Сетевые интерфейсы</h2></div>
-        <p class="muted sm" style="margin:0 20px 12px">Где работают программы eBPF: фильтрация (tc) и ранний отсев в драйвере (XDP). Только просмотр.</p><div id="st-ifs" class="tbl-wrap"></div></section>
+        <p class="muted sm" style="margin:0 20px 12px">Где работают программы eBPF. Фильтрация (tc) — правила, таблица соединений, журнал. Ранний отсев (XDP) — первый рубеж: ещё до обработки пакета ядром отбрасывает адреса из чёрного списка, битые пакеты и SYN-флуд. Режим «в драйвере» — быстрый (серверные и виртуальные карты), «общий» — Wi-Fi и простые карты: защищает так же, но без выигрыша в скорости. Обычно ранний отсев включают на интерфейсе, который смотрит в интернет.</p><div id="st-ifs" class="tbl-wrap"></div></section>
+      <section class="card card-col" style="grid-column:1/-1" aria-labelledby="st-cg-h"><h2 id="st-cg-h" class="h2">Фильтр программ (cgroup)</h2>
+        <p class="muted sm" style="max-width:900px">Перехватывает каждую попытку программы этого компьютера подключиться к сети (connect / sendmsg) — ещё до того, как создан первый пакет. Нужен для правил «app …», доверия к пакетам и точного учёта в разделе «Приложения». Выключен — правила по программам не действуют, а учёт ведётся опросом сокетов раз в 5 с. Выбор сохраняется и действует после перезапуска службы.</p>
+        <div id="st-cg"></div></section>
       <section class="card card-flush" style="grid-column:1/-1" aria-labelledby="st-users-h">
         <div class="card-head"><h2 id="st-users-h" class="h2">Пользователи и роли</h2></div>
         ${adm ? `<form data-submit="user-add" class="form-grid" style="padding:0 20px 14px" novalidate>
@@ -1501,11 +1999,26 @@ function stRender() {
     <dt>Ошибки</dt><dd>${ex.errors ? '<span class="c-drop">' + fmtNum(ex.errors) + '</span> <span class="muted sm">' + esc(ex.last_error) + '</span>' : '0'}</dd></dl>`
     : '<p class="muted sm">Приёмники не настроены — включать нечего.</p>');
   const xdp = asList(st.xdp).map(itemName), tc = asList(st.tc).map(itemName), cg = asList(st.cgroup).map(itemName);
-  const names = Array.from(new Set(xdp.concat(tc)));
+  const early = st.early || null;
+  const rows = {};
+  asList(early && early.ifaces).forEach(i => { rows[i.name] = i; });
+  xdp.concat(tc).forEach(n => { if (!rows[n]) rows[n] = { name: n, on: xdp.includes(n), mode: null }; });
+  const names = Object.keys(rows);
   const on = b => b ? '<span class="vd v-accept"><span aria-hidden="true">●</span> включено</span>' : '<span class="muted"><span aria-hidden="true">○</span> выключено</span>';
+  const MODE_RU = { driver: 'в драйвере', generic: 'общий', offload: 'в карте' };
+  const xcell = i => {
+    const st_ = i.on ? `<span class="vd v-accept"><span aria-hidden="true">●</span> включено${MODE_RU[i.mode] ? ' · ' + MODE_RU[i.mode] : ''}</span>` : on(false);
+    const btn = early ? `<button class="btn btn-sm ${i.on ? 'btn-drop-soft' : 'btn-primary'}" data-act="st-xdp" data-if="${esc(i.name)}" data-on="${i.on ? 1 : 0}"${dis('mode')}>${i.on ? 'Выключить' : 'Включить'}</button>` : '';
+    return `<div class="st-xdp-cell">${st_}${btn}</div>`;
+  };
+  const rate = early && early.syn_rate, burst = early && early.syn_burst;
+  const earlyTxt = early ? `<p class="muted sm" style="padding:12px 20px 0">Ранний отсев отбрасывает: адреса из чёрного списка — всегда; битые пакеты — ${early.drop_bad === false ? 'нет' : 'да'}; SYN-флуд — ${rate ? `больше ${fmtNum(rate)} SYN/с с одного адреса (запас ${fmtNum(burst)})` : 'предел не задан (задаётся в правилах, цепочка с hook ingress)'}.</p>` : '';
   setHtml($('#st-ifs'), `<table class="tbl t-min-820"><thead><tr><th scope="col">Интерфейс</th><th scope="col">Фильтрация (tc)</th><th scope="col">Ранний отсев (XDP)</th></tr></thead>
-    <tbody>${names.map(n => `<tr><td class="m">${esc(n)}</td><td>${on(tc.includes(n))}</td><td>${on(xdp.includes(n))}</td></tr>`).join('') || '<tr><td colspan="3" class="empty">Программы eBPF не подключены к интерфейсам.</td></tr>'}</tbody></table>
-    <p class="muted sm" style="padding:12px 20px 12px">Программы cgroup (фильтр исходящих соединений по программам): ${cg.length ? cg.map(c => `<span class="chip">${esc(c)}</span>`).join(' ') : 'не подключены'}</p>`);
+    <tbody>${names.map(n => `<tr><td class="m">${esc(n)}</td><td>${on(tc.includes(n))}</td><td>${xcell(rows[n])}</td></tr>`).join('') || '<tr><td colspan="3" class="empty">Программы eBPF не подключены к интерфейсам.</td></tr>'}</tbody></table>
+    ${earlyTxt}`);
+  const cgOn = cg.length > 0;
+  setHtml($('#st-cg'), `<div class="st-exp-row"><span class="st-exp-state ${cgOn ? 'c-accept' : 'muted'}">${cgOn ? '● Фильтр программ включён' : '○ Фильтр программ выключен'}</span>
+    <button class="btn ${cgOn ? 'btn-drop' : 'btn-primary'} st-exp-btn" data-act="st-cgroup" data-on="${cgOn ? 1 : 0}" aria-pressed="${cgOn}"${dis('mode')}>${cgOn ? 'Выключить фильтр программ' : 'Включить фильтр программ'}</button></div>`);
   if (can('users') && $('#st-users')) {
     if (!ST.users) { setHtml($('#st-users'), '<p class="muted sm" style="padding:0 20px 12px">Загрузка…</p>'); return; }
     setHtml($('#st-users'), ST.users.map(u => {
@@ -1537,10 +2050,18 @@ ACT['user-del'] = async el => {
    ===================================================================== */
 function demoApi(method, path, body) {
   const [p, qs] = path.split('?'), q = new URLSearchParams(qs || '');
-  return new Promise(resolve => setTimeout(() => resolve(demoHandle(method, p, q, body)), 15));
+  return new Promise((resolve, reject) => setTimeout(() => { try { resolve(demoHandle(method, p, q, body)); } catch (e) { reject(e); } }, 15));
 }
 /* демо: строка правила без службы (упрощённо — без DNS, диапазонов и имён служб) */
 function demoBuild(b) {
+  if ((b.spec || {}).hook === 'ingress') {
+    const s = b.spec, line = s.early_kind === 'synlimit' ? `tcp flags syn limit rate over ${s.syn_rate}/second burst ${s.syn_burst} packets per saddr drop`
+      : (s.saddr ? `ip saddr ${s.saddr.split(/[\s,]+/).filter(Boolean).length > 1 ? '{ ' + s.saddr.split(/[\s,]+/).filter(Boolean).join(', ') + ' }' : s.saddr.trim()} drop` : '');
+    if (!line) return { errors: { saddr: 'укажите адреса источника, которые отбрасывать' }, lines: [], notes: [] };
+    const rows = String(b.text || '').split('\n'), at = rows.findIndex(r => /hook\s+ingress\b/.test(r));
+    if (at >= 0) rows.splice(at + 1, 0, '\t\t' + line);
+    return { errors: {}, lines: [line], notes: ['демо'], text: rows.join('\n'), line: at + 2 };
+  }
   const s = b.spec || {}, ip = /:/.test(s.saddr + s.daddr) ? 'ip6' : 'ip', set = v => { const a = String(v || '').split(/[\s,]+/).filter(Boolean); return a.length > 1 ? '{ ' + a.join(', ') + ' }' : a[0]; };
   const p = [];
   if (s.iif) p.push(`iif "${s.iif}"`);
@@ -1561,11 +2082,150 @@ function demoBuild(b) {
   return { errors: {}, lines: [line], notes: ['демо: адреса, диапазоны и службы разбирает служба'], text: rows.join('\n'), line: at + 2 };
 }
 const DEMO_EXPORT = { on: false };
+const DEMO_XDP = ['enp0s3'];
+const DEMO_APPS = { cgroup: true, ex: [{ id: 1, scope: 'folder', value: '/opt/monitor/', action: 'allow', who: 'dorlov', created: Date.now() / 1000 - 7200 }], rules: [] };
+/* демо «Сайтов»: данные в памяти — исключения, защищаемые имена, списки и решения меняются */
+const demoNow = Date.now() / 1000;
+const DEMO_SITES = {
+  on: true, noquic: true, nodoh: false, upd: 0,
+  ex: [{ id: 1, name: 'vk.com', action: 'allow', who: 'dorlov', created: demoNow - 5000 }],
+  prot: [{ id: 1, name: 'zavod-rubezh.ru', who: 'dorlov', created: demoNow - 86400 * 3 }],
+  dec: { 'sberbank-online.xyz': ['drop', 51] },
+  src: [
+    { id: 1, name: 'OpenPhish (бесплатная лента)', url: 'https://openphish.com/feed.txt', fmt: 'urls', enabled: 1, builtin: 1, license: 'OpenPhish Community', updated: demoNow - 3 * 3600, count: 1840, status: 'ok' },
+    { id: 2, name: 'Phishing.Database (активные)', url: 'https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-domains-ACTIVE.txt', fmt: 'domains', enabled: 1, builtin: 1, license: 'MIT', updated: demoNow - 3 * 3600, count: 94312, status: 'ok' },
+    { id: 3, name: 'URLhaus — вредоносные сайты', url: 'https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt', fmt: 'hosts', enabled: 1, builtin: 1, license: 'CC0 / MIT', updated: demoNow - 3 * 3600, count: 12604, status: 'ok' },
+    { id: 4, name: 'Phishing Army', url: 'https://phishing.army/download/phishing_army_blocklist.txt', fmt: 'domains', enabled: 0, builtin: 1, license: 'CC BY-NC 4.0', updated: null, count: 0, status: '' }]
+};
+const demoMode = () => QS.get('mode') || 'interactive';
+const FF = '/snap/firefox/6738/usr/lib/firefox/firefox';
+/* имя, основной домен, категория, причина, откуда имя, впервые (с назад), последнее (с назад), обращений, отказов, ECH, клиенты, решение, id решения */
+const DEMO_SITE_LIST = [
+  ['yandex.ru', 'yandex.ru', 'normal', '', 'tls,dns', 86400 * 5, 40, 1820, 0, false, [[FF, 1500], ['этот компьютер (DNS)', 320]], null, null],
+  ['www.google.com', 'google.com', 'normal', '', 'tls,dns', 86400 * 5, 95, 940, 0, false, [[FF, 610], ['10.10.0.15', 330]], null, null],
+  ['login.evil-bank.xyz', 'evil-bank.xyz', 'listed', 'в списке «Phishing.Database (активные)»', 'tls', 3600, 6, 7, 7, false, [['10.10.0.22', 7]], null, null],
+  ['www.gogle.com', 'gogle.com', 'suspicious', 'похож на google.com (пропущена буква)', 'tls,dns', 900, 18, 3, 0, false, [[FF, 3]], null, null],
+  ['sberbank-online.xyz', 'sberbank-online.xyz', 'suspicious', 'содержит название sberbank.ru', 'tls', 7200, 33, 2, 2, false, [['10.10.0.31', 2]], 'drop', 51],
+  ['dns.google', 'dns.google', 'doh', 'известный сервер DNS-over-HTTPS', 'tls', 86400, 47, 12, 12, false, [[FF, 12]], null, null],
+  ['portal.zavod-rubezh.ru', 'zavod-rubezh.ru', 'normal', 'защищаемое имя организации', 'tls,dns', 86400 * 4, 120, 410, 0, false, [['10.10.0.2', 300], ['10.10.0.15', 90], ['10.10.0.22', 20]], null, null],
+  ['vk.com', 'vk.com', 'normal', '', 'tls', 86400 * 2, 260, 85, 0, false, [['10.10.0.2', 85]], null, null],
+  ['www.cloudflare.com', 'cloudflare.com', 'normal', '', 'tls', 86400 * 3, 400, 156, 0, true, [[FF, 156]], null, null],
+  ['archive.ubuntu.com', 'ubuntu.com', 'normal', '', 'http,dns', 86400 * 6, 1500, 340, 0, false, [['/usr/lib/apt/methods/http', 340]], null, null]
+];
+const DEMO_SITE_BY_IP = { '93.184.216.34': 'www.gogle.com', '142.250.74.46': 'www.google.com', '151.101.130.132': 'archive.ubuntu.com', '140.82.121.4': 'github.com', '185.199.108.153': 'raw.githubusercontent.com' };
+const DEMO_SITE_CAT = { listed: 'опасный', suspicious: 'подозрительный', doh: 'сервер DoH', exception: 'исключение', normal: 'обычный' };
+const DEMO_SITE_TEXT = { block: 'соединение будет сброшено', allow: 'разрешён', 'allow+log': 'режим «Обучение»: пропускается и записывается в журнал', ask: 'режим «Интерактивный»: оператор получит запрос' };
+const siParents = n => { const p = n.split('.'); return p.slice(0, -1).map((_, i) => p.slice(i).join('.')); };
+const siRegistrable = n => { const p = n.split('.'), k = p.length >= 3 && p[p.length - 1].length === 2 && ['co', 'com', 'org', 'net', 'gov'].includes(p[p.length - 2]) ? 3 : 2; return p.slice(-k).join('.'); };
+function siNorm(name) {
+  const n = String(name || '').trim().toLowerCase().replace(/^[a-z]+:\/\//, '').split('/')[0].replace(/\.$/, '');
+  if (!/^(?!-)[\p{L}\p{N}_-]{1,63}(\.[\p{L}\p{N}_-]{1,63})+$/u.test(n)) throw new ApiError('недопустимое имя сайта', 400);
+  return n;
+}
+function siClassify(n) {
+  const reg = siRegistrable(n);
+  if (reg === 'gogle.com') return ['suspicious', 'похож на google.com (пропущена буква)', 'google.com'];
+  if (reg === 'evil-bank.xyz') return ['listed', 'в списке «Phishing.Database (активные)»', ''];
+  if (reg === 'sberbank-online.xyz') return ['suspicious', 'содержит название sberbank.ru', 'sberbank.ru'];
+  return ['normal', '', ''];
+}
+const demoSiteException = n => { const ex = Object.fromEntries(DEMO_SITES.ex.map(e => [e.name, e])); const p = siParents(n).find(x => ex[x]); return p ? ex[p] : null; };
+function demoSiteVerdict(cat, ex, dec) {
+  const byMode = { learning: 'allow+log', interactive: 'ask', strict: 'block' }[demoMode()];
+  if (ex) return { allow: 'allow', deny: 'block' }[ex.action] || byMode;
+  if (cat === 'listed' || cat === 'doh') return 'block';
+  if (cat === 'suspicious') return dec ? (dec === 'accept' ? 'allow' : 'block') : byMode;
+  return 'allow';
+}
+function demoSites(t) {
+  if (DEMO_SITES.upd && Date.now() / 1000 >= DEMO_SITES.upd) {
+    DEMO_SITES.upd = 0;
+    DEMO_SITES.src.forEach(s => { if (s.enabled) { s.updated = Date.now() / 1000; s.status = 'ok'; } });
+  }
+  const upd = DEMO_SITES.src.map(s => s.updated).filter(Boolean);
+  return {
+    enabled: DEMO_SITES.on, mode: demoMode(), noquic: DEMO_SITES.noquic, nodoh: DEMO_SITES.nodoh,
+    lists: { total: DEMO_SITES.src.filter(s => s.enabled).reduce((a, s) => a + s.count, 0), updating: !!DEMO_SITES.upd, updated: upd.length ? Math.max(...upd) : null, sources: DEMO_SITES.src.map(s => Object.assign({}, s)) },
+    psl: true, refs: 1840, doh_hosts: 37, protect: DEMO_SITES.prot.slice(), exceptions: DEMO_SITES.ex.slice(),
+    domains: DEMO_SITE_LIST.map(([name, reg, cat, reason, via, first, last, n, denied, ech, clients]) => {
+      const ex = demoSiteException(name), dd = DEMO_SITES.dec[reg], shown = ex ? 'exception' : cat;
+      return { name, registrable: reg, cat: shown, cat_text: DEMO_SITE_CAT[shown], reason, via, first: t - first, last: t - last, n, denied, ech,
+        clients: clients.map(([client, k], i) => ({ client, n: k, last: t - last - i * 60 })), verdict: demoSiteVerdict(cat, ex, dd && dd[0]),
+        decision: dd ? dd[0] : null, decision_id: dd ? dd[1] : null, exception: ex ? { id: ex.id, name: ex.name, action: ex.action } : null };
+    }),
+    counters: { seen: 2814, blocked: 41, waiting: 1, quic: 17 }, blocked24h: 36
+  };
+}
+function demoSiteCheck(name) {
+  const n = siNorm(name), [cat, reason, ref] = siClassify(n), ex = demoSiteException(n);
+  const verdict = demoSiteVerdict(cat, ex, null), shown = ex ? 'exception' : cat;
+  return { name: n, registrable: siRegistrable(n), cat: shown, cat_text: DEMO_SITE_CAT[shown], reason, ref, verdict, verdict_text: DEMO_SITE_TEXT[verdict] + (DEMO_SITES.on ? '' : ' (сейчас фильтр выключен)'),
+    hash: Array.from(n).reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(16).padStart(8, '0').repeat(2) };
+}
+function demoSitePost(p, b) {
+  const D = DEMO_SITES, me = 'dorlov', id = list => Math.max(0, ...list.map(x => x.id)) + 1;
+  if (S.me && S.me.role !== 'admin') throw new ApiError('недостаточно прав: нужна роль admin', 403);
+  switch (p) {
+    case '/api/domains/filter': D.on = !!b.enabled; return { enabled: D.on };
+    case '/api/domains/options': if ('noquic' in b) D.noquic = !!b.noquic; if ('nodoh' in b) D.nodoh = !!b.nodoh; return { noquic: D.noquic, nodoh: D.nodoh };
+    case '/api/domains/trust': {
+      if (!['allow', 'deny', 'ask'].includes(b.action)) throw new ApiError('действие: allow, deny или ask', 400);
+      const n = siNorm(b.name);
+      D.ex = D.ex.filter(e => e.name !== n);
+      D.ex.push({ id: id(D.ex), name: n, action: b.action, who: me, created: Date.now() / 1000 });
+      return { name: n, action: b.action };
+    }
+    case '/api/domains/trust/delete': D.ex = D.ex.filter(e => e.id !== b.id); return { deleted: b.id };
+    case '/api/domains/protect': {
+      const n = siNorm(b.name);
+      if (D.prot.some(x => x.name === n)) throw new ApiError(n + ' уже в списке защищаемых имён', 400);
+      D.prot.push({ id: id(D.prot), name: n, who: me, created: Date.now() / 1000 });
+      return { name: n };
+    }
+    case '/api/domains/protect/delete': D.prot = D.prot.filter(x => x.id !== b.id); return { deleted: b.id };
+    case '/api/domains/sources': {
+      if (!String(b.name || '').trim()) throw new ApiError('укажите название списка', 400);
+      if (!/^https?:\/\/\S+$/.test(b.url || '')) throw new ApiError('адрес списка должен начинаться с http:// или https://', 400);
+      if (!['domains', 'hosts', 'urls'].includes(b.fmt)) throw new ApiError('формат: domains, hosts или urls', 400);
+      const s = { id: id(D.src), name: String(b.name).trim().slice(0, 100), url: b.url, fmt: b.fmt, enabled: 1, builtin: 0, license: '', updated: null, count: 0, status: '' };
+      D.src.push(s);
+      return { id: s.id };
+    }
+    case '/api/domains/sources/toggle': { const s = D.src.find(x => x.id === b.id); if (!s) throw new ApiError('нет списка ' + b.id, 400); s.enabled = b.enabled ? 1 : 0; return { id: s.id, enabled: s.enabled }; }
+    case '/api/domains/sources/delete': {
+      const s = D.src.find(x => x.id === b.id);
+      if (!s) throw new ApiError('нет списка ' + b.id, 400);
+      if (s.builtin) throw new ApiError('встроенный список удалить нельзя — только выключить', 400);
+      D.src = D.src.filter(x => x !== s);
+      return { deleted: b.id };
+    }
+    case '/api/domains/update': { const started = !D.upd; if (started) D.upd = Date.now() / 1000 + 4; return { started, updating: true }; }
+    case '/api/domains/import': {
+      const names = String(b.text || '').split(/\r?\n/).map(x => x.trim()).filter(x => x && !x.startsWith('#'));
+      if (!names.length) throw new ApiError('в списке нет ни одного имени', 400);
+      const s = { id: id(D.src), name: String(b.name || 'Свой список').slice(0, 100), url: '', fmt: 'domains', enabled: 1, builtin: 0, license: 'свой список', updated: Date.now() / 1000, count: names.length, status: 'ok' };
+      D.src.push(s);
+      return { id: s.id, count: names.length };
+    }
+    default: throw new ApiError('Демо: нет данных для ' + p, 404);
+  }
+}
+const demoEarly = () => ({ ifaces: ['enp0s3', 'enp0s8', 'enp0s9'].map(n => ({ name: n, on: DEMO_XDP.includes(n), mode: DEMO_XDP.includes(n) ? 'driver' : null })), syn_rate: 200, syn_burst: 400, drop_bad: true, drop_syn: 2241905, drop_bl: 2186644, drop_bad_n: 86 });
 function demoHandle(method, p, q, body) {
   if (method !== 'GET') {
     if (p === '/api/rules/check') { toast('демо', 'info'); return { rules: DEMO_RULES_N(), warnings: DEMO_WARN }; }
     if (p === '/api/rules/build') return demoBuild(body);
     if (p === '/api/export') { DEMO_EXPORT.on = !!body.enabled; return { enabled: DEMO_EXPORT.on }; }
+    if (p === '/api/cgroup') { DEMO_APPS.cgroup = !!body.enabled; return { cgroup: DEMO_APPS.cgroup }; }
+    if (p === '/api/apps/trust') { const v = body.scope === 'folder' ? body.value.replace(/\/*$/, '/') : body.value; DEMO_APPS.ex = DEMO_APPS.ex.filter(e => !(e.scope === body.scope && e.value === v)); DEMO_APPS.ex.push({ id: Math.max(0, ...DEMO_APPS.ex.map(e => e.id)) + 1, scope: body.scope, value: v, action: body.action, who: 'dorlov', created: Date.now() / 1000 }); return {}; }
+    if (p === '/api/apps/trust/delete') { DEMO_APPS.ex = DEMO_APPS.ex.filter(e => e.id !== body.id); return {}; }
+    if (p === '/api/apps/rules') { asList(body.items).forEach(i => { if (i.path) DEMO_APPS.rules.push(i.path); }); toast('демо: правила не применяются', 'info'); return { status: 'pending' }; }
+    if (p.startsWith('/api/domains')) return demoSitePost(p, body || {});
+    if (method === 'DELETE') {                                    // «забыть решение»: решение по сайту живёт в памяти демо
+      const m = /^\/api\/decisions\/(\d+)$/.exec(p), k = m && Object.keys(DEMO_SITES.dec).find(x => DEMO_SITES.dec[x][1] === +m[1]);
+      if (k) { delete DEMO_SITES.dec[k]; return {}; }
+    }
+    if (p === '/api/xdp') { const i = DEMO_XDP.indexOf(body.iface); if (body.enabled && i < 0) DEMO_XDP.push(body.iface); if (!body.enabled && i >= 0) DEMO_XDP.splice(i, 1); return demoEarly(); }
     toast('демо', 'info');
     return {};
   }
@@ -1574,13 +2234,15 @@ function demoHandle(method, p, q, body) {
     case '/api/me': return { login: 'dorlov', role: QS.get('role') || 'admin' };
     case '/api/status': return {
       version: 42, status: QS.has('pending') ? 'pending' : 'active', deadline: QS.has('pending') ? t + 47 : null, mode: QS.get('mode') || 'interactive',
-      xdp: ['enp0s3'], tc: ['enp0s3', 'enp0s8', 'enp0s9'], cgroup: ['/sys/fs/cgroup'], prompts: QS.get('mode') === 'strict' ? 0 : 3, host: 'rubezh-fw', addrs: ['192.168.56.102', '10.10.0.1', '203.0.113.2'],
+      xdp: DEMO_XDP.slice(), early: demoEarly(), tc: ['enp0s3', 'enp0s8', 'enp0s9'], cgroup: DEMO_APPS.cgroup ? ['/sys/fs/cgroup'] : [], prompts: QS.get('mode') === 'strict' ? 0 : 3, host: 'rubezh-fw', addrs: ['192.168.56.102', '10.10.0.1', '203.0.113.2'],
       export: { enabled: DEMO_EXPORT.on, sinks: ['файл /var/log/rubezh/events.json', 'syslog udp://192.0.2.10:514 (json)'], sent: 18233, queued: 0, dropped: 0, errors: 0, last_error: '' }
     };
     case '/api/overview': return demoOverview(t);
     case '/api/rules': return demoRules(t);
     case '/api/connections': return demoConns();
     case '/api/apps': return demoApps(t);
+    case '/api/domains': return demoSites(t);
+    case '/api/domains/check': return demoSiteCheck(q.get('name'));
     case '/api/prompts': return { ttl: 120, prompts: QS.get('mode') === 'strict' ? [] : demoPrompts(t) };
     case '/api/decisions': return { decisions: [
       { id: 11, created: t - 1700, who: 'dorlov', title: '10.10.0.15 → :8080/tcp', verdict: 'accept', expires: null },
@@ -1624,9 +2286,10 @@ function demoOverview(t) {
     },
     xdp: { pass: 91330218 + k * 9, drop_bl: 2186644, drop_bad: 86, drop_syn: 2241905 },
     ct: { total: 230, by_hook: { input: 27, output: 64, forward: 139 } }, blacklist: 214, series,
+    domains: { enabled: DEMO_SITES.on, seen: 2814, blocked: 41, waiting: 1, quic: 17 },
     top: [{ ip: '198.51.100.23', n: 1284530, why: 'SYN-флуд, ранний отсев' }, { ip: '198.51.100.71', n: 902114, why: 'SYN-флуд, ранний отсев' },
       { ip: '203.0.113.47', n: 18422, why: '@blacklist — перебор паролей SSH' }, { ip: '192.0.2.88', n: 3210, why: 'RDP снаружи, forward #3' }, { ip: '203.0.113.9', n: 412, why: 'исходящие от nc, output #4' }],
-    events: demoJournal(t, new URLSearchParams()).events.slice(0, 10)
+    events: demoJournal(t, new URLSearchParams({ kind: 'all' })).events.slice(0, 10)
   };
 }
 function demoJournal(t, q) {
@@ -1644,14 +2307,27 @@ function demoJournal(t, q) {
     [62, 'xdp', 'drop', '192.0.2.14', 0, '192.168.56.102', 0, 'enp0s3', '', null, 'xdp #3 фрагменты', 'tcp'],
     [79, 'forward', 'accept', '10.10.0.22', 40110, '185.199.108.153', 443, 'enp0s9', '', null, 'forward #2', 'tcp']
   ];
+  /* события фильтра сайтов: с назад, kind, направление, вердикт, src, sport, dst, dport, интерфейс, программа, префикс, протокол, имя сайта */
+  const DE = [
+    [6, 'domain', 'forward', 'reject', '10.10.0.22', 52114, '203.0.113.77', 443, 'enp0s9', '', 'сайт: опасный', 'tcp', 'login.evil-bank.xyz'],
+    [18, 'domask', 'connect', 'ask', '192.168.56.102', 51744, '93.184.216.34', 443, 'enp0s3', 'firefox', 'сайт: запрос', 'tcp', 'www.gogle.com'],
+    [33, 'domain', 'forward', 'reject', '10.10.0.31', 40021, '203.0.113.78', 443, 'enp0s9', '', 'сайт: подозр.', 'tcp', 'sberbank-online.xyz'],
+    [47, 'domain', 'connect', 'reject', '192.168.56.102', 49002, '8.8.8.8', 443, 'enp0s3', 'firefox', 'сайт: DoH', 'tcp', 'dns.google'],
+    [140, 'domain', 'forward', 'accept', '10.10.0.15', 53870, '142.250.74.46', 443, 'enp0s9', '', 'сайт: обучение', 'tcp', 'www.google.com']];
   const kind = q.get('kind') || 'log', vq = q.get('verdict'), text = (q.get('q') || '').toLowerCase();
-  let ev = E.map((r, i) => ({ id: 1000 - i, ts: t - r[0], kind: r[2] === 'ask' ? 'ask' : 'log', hook: r[1], verdict: r[2], prefix: r[10], family: r[3].includes(':') ? 'ip6' : 'ip', proto: r[11], src: r[3], sport: r[4], dst: r[5], dport: r[6], ifname: r[7], pid: r[8] ? 800 + i * 7 : null, uid: r[8] ? (r[8] === 'sshd' ? 0 : 1000) : null, comm: r[8] || '', path: r[9] || '' }));
+  let ev = E.map((r, i) => ({ id: 0, ts: t - r[0], kind: r[2] === 'ask' ? 'ask' : 'log', hook: r[1], verdict: r[2], prefix: r[10], family: r[3].includes(':') ? 'ip6' : 'ip', proto: r[11], src: r[3], sport: r[4], dst: r[5], dport: r[6], ifname: r[7], pid: r[8] ? 800 + i * 7 : null, uid: r[8] ? (r[8] === 'sshd' ? 0 : 1000) : null, comm: r[8] || '', path: r[9] || '', domain: '' }))
+    .concat(DE.map(r => ({ id: 0, ts: t - r[0], kind: r[1], hook: r[2], verdict: r[3], prefix: r[10], family: 'ip', proto: r[11], src: r[4], sport: r[5], dst: r[6], dport: r[7], ifname: r[8], pid: r[9] ? 3381 : null, uid: r[9] ? 1000 : null, comm: r[9], path: r[9] ? '/usr/lib/firefox/firefox' : '', domain: r[12] })));
+  ev.sort((a, b) => b.ts - a.ts).forEach((e, i) => { e.id = 1000 - i; });
+  if (kind === 'domain' || kind === 'domask') ev = ev.filter(e => e.kind === kind);
+  else if (kind !== 'all') ev = ev.filter(e => e.kind !== 'domain' && e.kind !== 'domask');       // «log» и «ask» не содержат событий фильтра сайтов
   if (kind === 'ask') ev = ev.filter(e => e.kind === 'ask');
   if (vq) ev = ev.filter(e => e.verdict === vq);
-  if (text) ev = ev.filter(e => [e.src, e.dst, e.sport, e.dport, e.comm].join(' ').toLowerCase().includes(text));
+  if (text) ev = ev.filter(e => [e.src, e.dst, e.sport, e.dport, e.comm, e.domain].join(' ').toLowerCase().includes(text));
   return { events: ev };
 }
 const DEMO_RULE_SRC = {
+  early: ['type filter hook ingress priority -100;', [
+    ['tcp flags syn limit rate over 200/second burst 400 packets per saddr', 'drop', 2241905, 'Защита от SYN-флуда']]],
   input: ['type filter hook input priority filter; policy drop;', [
     ['ct state established,related', 'accept', 1284112, 'Ответы на наши соединения'], ['ct state invalid', 'drop', 312, 'Битые пакеты'],
     ['iifname "lo"', 'accept', 88540, 'Локальная петля'], ['ip saddr @blacklist', 'drop', 18422, 'Чёрный список'],
@@ -1703,13 +2379,38 @@ function demoConns() {
     ['', 0, 'forward', '10.10.0.22:40110', '185.199.108.153:443', 'tcp', 'ESTABLISHED', 5.4e6, 2.2e5], ['', 0, 'forward', '10.10.0.31:50888', '91.189.91.81:123', 'udp', 'ESTABLISHED', 980, 980],
     ['', 0, 'forward', '203.0.113.200:44012', '10.10.0.20:443', 'tcp', 'TIME_WAIT', 2.2e5, 1.7e6], ['chronyd', 701, 'output', '192.168.56.102:123', '10.10.0.1:123', 'udp', 'ESTABLISHED', 1960, 1960]
   ];
-  return { conns: R.map((r, i) => ({ proto: r[5], hook: r[2], src: r[3], dst: r[4], state: r[5] === 'tcp' ? 'ESTABLISHED' : 'ESTABLISHED', tcp: r[5] === 'tcp' ? r[6] : null, pkts: Math.round((r[7] + r[8]) / 900), bytes: r[7] + r[8], age: 30 + i * 411, idle: i * 3 % 17, pid: r[1] || null, prog: r[0] || null })) };
+  return { conns: R.map((r, i) => ({ proto: r[5], hook: r[2], src: r[3], dst: r[4], state: r[5] === 'tcp' ? 'ESTABLISHED' : 'ESTABLISHED', tcp: r[5] === 'tcp' ? r[6] : null, pkts: Math.round((r[7] + r[8]) / 900), bytes: r[7] + r[8], age: 30 + i * 411, idle: i * 3 % 17, pid: r[1] || null, prog: r[0] || null, site: r[2] !== 'input' ? (DEMO_SITE_BY_IP[r[4].split(':')[0]] || '') : '' })) };
 }
 function demoApps(t) {
-  const A = [['curl', '/usr/bin/curl', 'danila', 1, null, null, 2, 0], ['python3.12', '/usr/bin/python3.12', 'danila', 2, null, null, 5, 0], ['firefox', '/usr/lib/firefox/firefox', 'danila', 18, 'accept', 31, 6100, 4],
-    ['apt', '/usr/bin/apt', '_apt', 4, 'accept', 32, 340, 0], ['nc', '/usr/bin/nc', 'danila', 0, 'drop', 33, 0, 12], ['systemd-resolved', '/usr/lib/systemd/systemd-resolved', 'systemd-resolve', 3, 'accept', 34, 2200, 0],
-    ['chronyd', '/usr/sbin/chronyd', '_chrony', 1, 'accept', 35, 900, 0], ['code', '/usr/share/code/code', 'danila', 5, 'accept', 36, 120, 1], ['wget', '/usr/bin/wget', 'root', 0, 'drop', 37, 0, 3]];
-  return { apps: A.map((a, i) => ({ path: a[1], comm: a[0], users: [a[2]], last: t - 60 - i * 900, conns: a[3], allowed: a[6], blocked: a[7], decision: a[4], decision_id: a[5] })) };
+  const ORU = { verified: 'из пакета (проверена)', modified: 'из пакета, но изменена', foreign: 'не из пакета', snap: 'snap-пакет' };
+  const A = [
+    ['curl', '/usr/bin/curl', 'danila', 14, null, null, 'verified', 'curl', '8.5.0-2ubuntu10.6', [['93.184.216.34', 443, 'tcp', 9], ['1.1.1.1', 443, 'tcp', 5]], true],
+    ['python3.12', '/usr/bin/python3.12', 'danila', 27, null, null, 'verified', 'python3.12', '3.12.3-1ubuntu0.8', [['10.20.0.2', 8081, 'tcp', 21], ['151.101.0.223', 443, 'tcp', 6]]],
+    ['firefox', '/snap/firefox/6738/usr/lib/firefox/firefox', 'danila', 6104, 'accept', 31, 'snap', 'firefox', '6738', [['142.250.74.110', 443, 'tcp', 2810], ['77.88.55.88', 443, 'tcp', 1220]]],
+    ['apt', '/usr/lib/apt/methods/http', '_apt', 340, 'accept', 32, 'verified', 'apt', '2.8.3', [['91.189.91.81', 80, 'tcp', 300], ['185.125.190.36', 80, 'tcp', 40]]],
+    ['nc', '/usr/bin/nc.openbsd', 'danila', 12, 'drop', 33, 'verified', 'netcat-openbsd', '1.226-1ubuntu2', [['203.0.113.9', 4444, 'tcp', 12]]],
+    ['systemd-resolve', '/usr/lib/systemd/systemd-resolved', 'systemd-resolve', 2200, null, null, 'verified', 'systemd-resolved', '255.4-1ubuntu8.6', [['192.168.0.1', 53, 'udp', 2150], ['8.8.8.8', 53, 'udp', 50]]],
+    ['chronyd', '/usr/sbin/chronyd', '_chrony', 900, null, null, 'verified', 'chrony', '4.5-1ubuntu4.1', [['185.125.190.57', 123, 'udp', 900]]],
+    ['agent', '/opt/monitor/bin/agent', 'root', 433, null, null, 'foreign', '', '', [['10.97.1.100', 1514, 'tcp', 433]]],
+    ['sshd', '/usr/sbin/sshd', 'root', 3, null, null, 'modified', 'openssh-server', '1:9.6p1-3ubuntu13.5', [['198.51.100.23', 8443, 'tcp', 3]]],
+    ['miner', '/home/danila/.cache/x/miner', 'danila', 57, null, null, 'foreign', '', '', [['203.0.113.66', 3333, 'tcp', 57]]]];
+  const ex = {}; DEMO_APPS.ex.forEach(e => { ex[e.scope + ' ' + e.value] = e.action; });
+  const resolve = (path, o, pkg) => {
+    if (ex['path ' + path]) return [ex['path ' + path], 'исключение для программы'];
+    if (o === 'modified') return ['deny', 'файл изменён после установки пакета'];
+    if (pkg && o === 'verified' && ex['package ' + pkg]) return [ex['package ' + pkg], 'исключение для пакета ' + pkg];
+    const f = DEMO_APPS.ex.filter(e => e.scope === 'folder' && path.startsWith(e.value)).sort((a, b) => b.value.length - a.value.length)[0];
+    if (f) return [f.action, 'исключение для папки ' + f.value];
+    if (o === 'verified' || o === 'snap') return ['allow', ORU[o]];
+    return [null, 'незнакомая программа — по режиму работы'];
+  };
+  return {
+    cgroup: DEMO_APPS.cgroup, mode: QS.get('mode') || 'interactive', source: DEMO_APPS.cgroup ? 'connect' : 'ss',
+    trusted: DEMO_APPS.cgroup ? { allow: 2817, deny: 1 } : {}, exceptions: DEMO_APPS.ex.slice(), modified: A.filter(a => a[6] === 'modified').length,
+    apps: A.map((a, i) => { const [trust, why] = resolve(a[1], a[6], a[7]); return { path: a[1], comm: a[0], users: [a[2]], first: t - 86400 * 3 - i * 5000, last: t - 60 - i * 900, conns: a[3], denied: a[6] === 'modified' ? a[3] : 0,
+      origin: a[6], origin_text: ORU[a[6]], pkg: a[7], ver: a[8], dests: a[9].map(([dst, dport, proto, n]) => ({ dst, dport, proto, n })), trust, trust_why: why,
+      rule: !!a[10] || DEMO_APPS.rules.includes(a[1]), decision: a[4], decision_id: a[5] }; })
+  };
 }
 function demoPrompts(t) {
   return [

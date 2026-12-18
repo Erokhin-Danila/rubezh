@@ -30,6 +30,7 @@ SELECTORS = {
     "ct": ("state",),
     "meta": ("l4proto", "mark", "length", "iif", "oif", "iifname", "oifname"),
     "iif": None, "oif": None, "iifname": None, "oifname": None,
+    "domain": None,         # имя сайта (этап 18): domain "vk.com" | domain @set | domain listed
 }
 APP_SELECTORS = ("path", "user", "group", "pid", "name", "unknown")
 _DUR = re.compile(r"(\d+)([smhd])")

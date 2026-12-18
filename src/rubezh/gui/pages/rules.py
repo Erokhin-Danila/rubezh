@@ -13,9 +13,9 @@ from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLineEdit, QListWidget, QListW
 from .. import fmt, worker
 from ..client import ApiError
 from ..highlight import RulesHighlighter
-from ..listing import parse_listing
+from ..listing import early_text, parse_listing
 from ..rulebuilder import RuleBuilderDialog
-from ..rulegen import DuplicateRule, RuleSpec, build_rules, insert_rule
+from ..rulegen import DuplicateRule, RuleSpec, build_rules, chain_name, insert_rule
 from ..theme import COLORS, mono_font, verdict_color
 from ..widgets import Cell, DataTable, Notice, Segmented, button, card, hbox, label
 from .base import Page
@@ -195,9 +195,15 @@ class RulesPage(Page):
         box = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
         box.layout().addWidget(self.rules_table)
         lay.addWidget(box, 1)
+        self.early_note = label("", "small", wrap=True)
+        self.early_note.hide()
+        lay.addWidget(self.early_note)
         self.del_btn = button("Удалить правило", "drop", "Удалить выбранное правило (по handle). Применяется "
                               "с подтверждением: не подтвердите за 60 с — правило вернётся", on_click=self.delete_rule)
-        lay.addLayout(hbox(label("Выберите правило в таблице, чтобы удалить его.", "small"), None, self.del_btn))
+        self.show_text_btn = button("Показать в тексте", tip="Открыть вид «Текст» на этой цепочке",
+                                    on_click=self.show_chain_text)
+        lay.addLayout(hbox(label("Выберите правило в таблице, чтобы удалить его.", "small"), None,
+                           self.show_text_btn, self.del_btn))
         return w
 
     def _build_text(self) -> QWidget:
@@ -265,6 +271,9 @@ class RulesPage(Page):
     def on_status(self) -> None:
         if self.data:
             self.render_summary()
+            ch = next((c for c in self.chains if c["name"] == self.chain), None)
+            if ch and ch.get("hook") == "ingress":          # счётчики XDP приходят со статусом
+                self.render_chains()
 
     def tick(self) -> None:
         if self.data:
@@ -353,14 +362,41 @@ class RulesPage(Page):
             return
         pol = fmt.vnorm(ch["policy"])
         pol_text = fmt.verdict_text(pol, True) if pol else (ch["policy"] or "—")
-        info = [("Таблица", ch["table"] or "—"), ("Точка перехвата", ch["hook"] or "нет (цепочка-приёмник)")]
-        if ch["prio"]:
-            info.append(("Приоритет", ch["prio"]))
-        if ch["hook"]:
-            info.append(("Политика по умолчанию", pol_text))
+        early = ch["hook"] == "ingress"
+        ex = (self.win.status or {}).get("early") or {}
+        if early:
+            on = [i["name"] for i in ex.get("ifaces") or [] if i.get("on")]
+            info = [("Где работает", "XDP — в драйвере сетевой карты, раньше всех остальных цепочек"),
+                    ("Интерфейсы", ", ".join(on) if on else "не включён ни на одном (Настройки → Сетевые интерфейсы)"),
+                    ("Что делает", "только отбрасывает; остальное идёт дальше, во входящую и транзитную цепочки")]
+        else:
+            info = [("Таблица", ch["table"] or "—"), ("Точка перехвата", ch["hook"] or "нет (цепочка-приёмник)")]
+            if ch["prio"]:
+                info.append(("Приоритет", ch["prio"]))
+            if ch["hook"]:
+                info.append(("Политика по умолчанию", pol_text))
         self.chain_info.setText("&nbsp;&nbsp;&nbsp;&nbsp;".join(
             f"{html.escape(k)}: <span style='color:{COLORS['text']}'>{html.escape(str(v))}</span>" for k, v in info))
         rows = []
+        self.early_note.setVisible(early)
+        if early:
+            self.early_note.setText(
+                "В ранний отсев можно добавить только два вида правил: «Заблокировать адреса источника» и «Ограничить "
+                "SYN с одного адреса» (кнопка «＋ Добавить правило» → направление «Ранний отсев (XDP)»). Кроме правил, "
+                "XDP всегда отбрасывает адреса из раздела «Чёрный список»" +
+                (" и битые пакеты" if ex.get("drop_bad", True) else "") + ". Счётчики — с запуска службы.")
+            for i, r in enumerate(ch["rules"]):
+                what, kind = early_text(r)
+                n = ex.get("drop_syn") if kind == "synlimit" else ex.get("drop_bl") if kind == "block" else None
+                tip = ("Отброшено по пределу SYN" if kind == "synlimit" else
+                       "Общий счётчик чёрного списка XDP (адреса из правил и из раздела «Чёрный список»)")
+                rows.append([r["handle"] if r["handle"] is not None else str(i + 1),
+                             Cell(what, tip=" ".join(r["chips"]), mono=False), self.rule_verdict(r),
+                             Cell("—" if n is None else fmt.fmt_num(n), right=True, tip=tip if n is not None else ""),
+                             Cell(r["comment"], color=COLORS["muted"])])
+            self.rules_table.set_rows(rows, [(ch["name"], r["handle"]) for r in ch["rules"]])
+            self.update_buttons()
+            return
         for i, r in enumerate(ch["rules"]):
             rows.append([r["handle"] if r["handle"] is not None else str(i + 1),
                          "  ·  ".join(r["chips"]) or Cell("любой пакет", color=COLORS["muted"], mono=False),
@@ -374,6 +410,8 @@ class RulesPage(Page):
 
     @staticmethod
     def tab_title(c: dict) -> str:
+        if c.get("hook") == "ingress":
+            return f"Ранний отсев · XDP   {len(c['rules'])}"
         return (fmt.HOOK[c["name"]] + " · " if c["name"] in fmt.HOOK else "") + f"{c['name']}   {len(c['rules'])}"
 
     @staticmethod
@@ -535,7 +573,19 @@ class RulesPage(Page):
     # ---------- конструктор правил (этап 12) ----------
     def current_hook(self) -> str:
         ch = next((c for c in self.chains if c["name"] == self.chain), None)
-        return ch["hook"] if ch and ch.get("hook") in ("input", "forward", "output") else "input"
+        return ch["hook"] if ch and ch.get("hook") in ("input", "forward", "output", "ingress") else "input"
+
+    def show_chain_text(self) -> None:
+        """Вид «Текст» на заголовке выбранной цепочки (например, раннего отсева)."""
+        if not self.chain:
+            return
+        for n, ln in enumerate(self.editor.toPlainText().split("\n"), 1):
+            if re.match(rf"^\s*chain\s+{re.escape(self.chain)}\s*\{{", ln):
+                self.view.set_value("text", True)
+                self.editor.goto(n)
+                self.mark_added(n, 1)
+                return
+        self.win.notify(f"Цепочка {self.chain} не найдена в тексте редактора", "warn")
 
     def open_builder(self, spec: RuleSpec | None = None) -> None:
         if not self.allowed("rules"):
@@ -567,7 +617,7 @@ class RulesPage(Page):
         self.mark_added(ln, len(lines))
         if not self.comment.text().strip():
             self.comment.setText(f"правило: {lines[0][:120]}")
-        self.win.notify(f"Правило добавлено в цепочку {spec.hook} (строка {ln}). Проверьте и нажмите «Применить».",
+        self.win.notify(f"Правило добавлено в цепочку {chain_name(spec.hook)} (строка {ln}). Проверьте и нажмите «Применить».",
                         "ok")
         self.check()
         return ln

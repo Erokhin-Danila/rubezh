@@ -28,6 +28,10 @@ CNT_CT_INVALID = 15
 CNT_CT_UNTRACKED = 16
 CNT_TC_DROP_BL = 18      # этап 12: чёрный список в TC
 CNT_CT_KILLED = 19       # этап 12: пакеты разорванных оператором соединений
+CNT_DOM_SEEN = 20        # этап 18: соединений с распознанным именем сайта
+CNT_DOM_BLOCK = 21       # этап 18: заблокировано по сайту
+CNT_DOM_WAIT = 22        # этап 18: задержано до решения оператора
+CNT_QUIC_BLOCK = 23      # этап 18: отклонено пакетов QUIC
 
 COUNTER_NAMES = [
     (CNT_XDP_TOTAL, "XDP: всего"),
@@ -42,6 +46,10 @@ COUNTER_NAMES = [
     (CNT_TC_NONIP, "TC: не IP"),
     (CNT_TC_DROP_BL, "TC: отброшено, чёрный список"),
     (CNT_CT_KILLED, "TC: разорванные соединения"),
+    (CNT_DOM_SEEN, "сайты: распознано имён"),
+    (CNT_DOM_BLOCK, "сайты: заблокировано"),
+    (CNT_DOM_WAIT, "сайты: ожидание решения"),
+    (CNT_QUIC_BLOCK, "сайты: отклонено QUIC"),
     (CNT_CT_NEW, "ct: new"),
     (CNT_CT_ESTABLISHED, "ct: established"),
     (CNT_CT_RELATED, "ct: related"),
@@ -52,7 +60,8 @@ COUNTER_NAMES = [
 # Все карты, общие для объектов (закрепляются по имени в /sys/fs/bpf/rubezh)
 MAP_NAMES = ["counters", "rz_config", "blacklist_v4", "blacklist_v6", "syn_limit",
              "ct_table", "local_addrs", "rz_prog", "chain_index", "set_addr", "set_port",
-             "limits", "events", "ask_dec", "ask_seen", "ct_killed"]
+             "limits", "events", "ask_dec", "ask_seen", "ct_killed", "app_seen",
+             "dom_dec", "dom_seen", "dom_pend"]
 
 # Счётчики вердиктов: 24 + (хук − 1) · 3 + (вердикт − 1)
 CNT_VERDICT = 24
@@ -64,6 +73,9 @@ COUNTER_NAMES = COUNTER_NAMES + VERDICT_COUNTERS
 CFG_DROP_BAD = 0x1
 CFG_LEARNING = 0x2
 CFG_STRICT = 0x4
+CFG_DOMAINS = 0x8      # этап 18: фильтр сайтов
+CFG_NOQUIC = 0x10      # этап 18: запрет QUIC (UDP 443)
+CFG_DOMRULES = 0x20    # этап 18: в правилах есть «domain …» — разбирать имена и без фильтра
 MODES = {"interactive": 0, "learning": CFG_LEARNING, "strict": CFG_STRICT}
 
 

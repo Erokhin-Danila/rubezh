@@ -11,7 +11,8 @@ from .overview import event_row
 
 MAX_ROWS = 2000
 FIRST_LOAD = 200
-KINDS = [("log", "журнал вердиктов"), ("ask", "запросы оператору")]
+KINDS = [("log", "журнал вердиктов"), ("ask", "запросы оператору"), ("domain", "сайты: блокировки и учёт"),
+         ("domask", "сайты: запросы оператору")]
 HOOKS = [("", "все"), ("input", "входящий"), ("output", "исходящий"), ("forward", "транзитный"),
          ("connect", "исходящий (connect)"), ("xdp", "ранний отсев")]
 VERDICTS = [("", "все"), ("accept", "● разрешено"), ("drop", "■ отброшено"), ("reject", "▲ отклонено"),
@@ -109,5 +110,6 @@ class JournalPage(Page):
             return
         parts = [("Идентификатор", e["id"]), ("Дата и время", fmt.fmt_dt(e.get("ts"))), ("Тип записи", e.get("kind")),
                  ("Интерфейс", e.get("ifname")), ("Протокол", e.get("proto")), ("Семейство", e.get("family")),
-                 ("PID", e.get("pid")), ("UID", e.get("uid")), ("Путь к файлу", e.get("path"))]
+                 ("PID", e.get("pid")), ("UID", e.get("uid")), ("Путь к файлу", e.get("path")),
+                 ("Сайт", e.get("domain"))]
         self.detail.setText("   ".join(f"{k}: {v}" for k, v in parts if v not in (None, "")))

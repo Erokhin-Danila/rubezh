@@ -9,6 +9,7 @@ import math
 import re
 import threading
 import time
+import zlib
 
 from .client import ApiError
 
@@ -18,6 +19,9 @@ VERDICT_WORD = re.compile(r"\b(accept|drop|reject|ask)\b")
 
 # цепочка → (заголовок, [(условие, вердикт, пакетов, комментарий)])
 RULE_SRC = {
+    "early": ("type filter hook ingress priority -100;", [
+        ("tcp flags syn limit rate over 200/second burst 400 packets per saddr", "drop", 2241905,
+         "Защита от SYN-флуда")]),
     "input": ("type filter hook input priority filter; policy drop;", [
         ("ct state established,related", "accept", 1284112, "Ответы на наши соединения"),
         ("ct state invalid", "drop", 312, "Битые пакеты"),
@@ -89,18 +93,136 @@ CONNS = [
     ("chronyd", 701, "output", "192.168.56.102:123", "10.10.0.1:123", "udp", "ESTABLISHED", 1960, 1960),
 ]
 
-# (программа, путь, пользователь, соединений, решение, id решения, разрешено, заблокировано)
+# (программа, путь, пользователь, подключений, решение, id решения, происхождение, пакет, версия, адреса)
 APPS = [
-    ("curl", "/usr/bin/curl", "danila", 1, None, None, 2, 0),
-    ("python3.12", "/usr/bin/python3.12", "danila", 2, None, None, 5, 0),
-    ("firefox", "/usr/lib/firefox/firefox", "danila", 18, "accept", 31, 6100, 4),
-    ("apt", "/usr/bin/apt", "_apt", 4, "accept", 32, 340, 0),
-    ("nc", "/usr/bin/nc", "danila", 0, "drop", 33, 0, 12),
-    ("systemd-resolved", "/usr/lib/systemd/systemd-resolved", "systemd-resolve", 3, "accept", 34, 2200, 0),
-    ("chronyd", "/usr/sbin/chronyd", "_chrony", 1, "accept", 35, 900, 0),
-    ("code", "/usr/share/code/code", "danila", 5, "accept", 36, 120, 1),
-    ("wget", "/usr/bin/wget", "root", 0, "drop", 37, 0, 3),
+    ("curl", "/usr/bin/curl", "danila", 14, None, None, "verified", "curl", "8.5.0-2ubuntu10.6",
+     [("93.184.216.34", 443, "tcp", 9), ("1.1.1.1", 443, "tcp", 5)]),
+    ("python3.12", "/usr/bin/python3.12", "danila", 27, None, None, "verified", "python3.12", "3.12.3-1ubuntu0.8",
+     [("10.20.0.2", 8081, "tcp", 21), ("151.101.0.223", 443, "tcp", 6)]),
+    ("firefox", "/snap/firefox/6738/usr/lib/firefox/firefox", "danila", 6104, "accept", 31, "snap", "firefox",
+     "6738", [("142.250.74.110", 443, "tcp", 2810), ("77.88.55.88", 443, "tcp", 1220)]),
+    ("apt", "/usr/lib/apt/methods/http", "_apt", 340, "accept", 32, "verified", "apt", "2.8.3",
+     [("91.189.91.81", 80, "tcp", 300), ("185.125.190.36", 80, "tcp", 40)]),
+    ("nc", "/usr/bin/nc.openbsd", "danila", 12, "drop", 33, "verified", "netcat-openbsd", "1.226-1ubuntu2",
+     [("203.0.113.9", 4444, "tcp", 12)]),
+    ("systemd-resolve", "/usr/lib/systemd/systemd-resolved", "systemd-resolve", 2200, None, None, "verified",
+     "systemd-resolved", "255.4-1ubuntu8.6", [("192.168.0.1", 53, "udp", 2150), ("8.8.8.8", 53, "udp", 50)]),
+    ("chronyd", "/usr/sbin/chronyd", "_chrony", 900, None, None, "verified", "chrony", "4.5-1ubuntu4.1",
+     [("185.125.190.57", 123, "udp", 900)]),
+    ("agent", "/opt/monitor/bin/agent", "root", 433, None, None, "foreign", "", "",
+     [("10.97.1.100", 1514, "tcp", 433)]),
+    ("sshd", "/usr/sbin/sshd", "root", 3, None, None, "modified", "openssh-server", "1:9.6p1-3ubuntu13.5",
+     [("198.51.100.23", 8443, "tcp", 3)]),
+    ("miner", "/home/danila/.cache/x/miner", "danila", 57, None, None, "foreign", "", "",
+     [("203.0.113.66", 3333, "tcp", 57)]),
 ]
+ORIGIN_RU = {"verified": "из пакета (проверена)", "modified": "из пакета, но изменена", "foreign": "не из пакета",
+             "snap": "snap-пакет"}
+
+
+# сайты (этап 18): имя, основной домен, категория, причина, откуда имя, впервые (с назад), последнее (с назад),
+# обращений, отказов, ECH, клиенты [(кто, обращений)], решение оператора (accept/drop), id решения
+SITES = [
+    ("yandex.ru", "yandex.ru", "normal", "", "tls,dns", 86400 * 5, 40, 1820, 0, False,
+     [("/snap/firefox/6738/usr/lib/firefox/firefox", 1500), ("этот компьютер (DNS)", 320)], None, None),
+    ("www.google.com", "google.com", "normal", "", "tls,dns", 86400 * 5, 95, 940, 0, False,
+     [("/snap/firefox/6738/usr/lib/firefox/firefox", 610), ("10.10.0.15", 330)], None, None),
+    ("login.evil-bank.xyz", "evil-bank.xyz", "listed", "в списке «Phishing.Database (активные)»", "tls", 3600, 6,
+     7, 7, False, [("10.10.0.22", 7)], None, None),
+    ("www.gogle.com", "gogle.com", "suspicious", "похож на google.com (пропущена буква)", "tls,dns", 900, 18, 3, 0,
+     False, [("/snap/firefox/6738/usr/lib/firefox/firefox", 3)], None, None),
+    ("sberbank-online.xyz", "sberbank-online.xyz", "suspicious", "содержит название sberbank.ru", "tls", 7200, 33,
+     2, 2, False, [("10.10.0.31", 2)], "drop", 51),
+    ("dns.google", "dns.google", "doh", "известный сервер DNS-over-HTTPS", "tls", 86400, 47, 12, 12, False,
+     [("/snap/firefox/6738/usr/lib/firefox/firefox", 12)], None, None),
+    ("portal.zavod-rubezh.ru", "zavod-rubezh.ru", "normal", "защищаемое имя организации", "tls,dns", 86400 * 4, 120,
+     410, 0, False, [("10.10.0.2", 300), ("10.10.0.15", 90), ("10.10.0.22", 20)], None, None),
+    ("vk.com", "vk.com", "normal", "", "tls", 86400 * 2, 260, 85, 0, False, [("10.10.0.2", 85)], None, None),
+    ("www.cloudflare.com", "cloudflare.com", "normal", "", "tls", 86400 * 3, 400, 156, 0, True,
+     [("/snap/firefox/6738/usr/lib/firefox/firefox", 156)], None, None),
+    ("archive.ubuntu.com", "ubuntu.com", "normal", "", "http,dns", 86400 * 6, 1500, 340, 0, False,
+     [("/usr/lib/apt/methods/http", 340)], None, None),
+]
+# адрес назначения → имя сайта (поле site в таблице соединений)
+SITE_BY_IP = {"93.184.216.34": "www.gogle.com", "142.250.74.46": "www.google.com", "151.101.130.132": "archive.ubuntu.com",
+              "140.82.121.4": "github.com", "185.199.108.153": "raw.githubusercontent.com"}
+# события фильтра сайтов: (с назад, kind, направление, вердикт, src, sport, dst, dport, интерфейс, программа, префикс,
+# протокол, имя сайта)
+DOMAIN_EVENTS = [
+    (6, "domain", "forward", "reject", "10.10.0.22", 52114, "203.0.113.77", 443, "enp0s9", "", "сайт: опасный", "tcp",
+     "login.evil-bank.xyz"),
+    (18, "domask", "connect", "ask", "192.168.56.102", 51744, "93.184.216.34", 443, "enp0s3", "firefox",
+     "сайт: запрос", "tcp", "www.gogle.com"),
+    (33, "domain", "forward", "reject", "10.10.0.31", 40021, "203.0.113.78", 443, "enp0s9", "", "сайт: подозр.", "tcp",
+     "sberbank-online.xyz"),
+    (47, "domain", "connect", "reject", "192.168.56.102", 49002, "8.8.8.8", 443, "enp0s3", "firefox", "сайт: DoH",
+     "tcp", "dns.google"),
+    (140, "domain", "forward", "accept", "10.10.0.15", 53870, "142.250.74.46", 443, "enp0s9", "", "сайт: обучение",
+     "tcp", "www.google.com"),
+]
+SITE_SOURCES = [
+    {"id": 1, "name": "OpenPhish (бесплатная лента)", "url": "https://openphish.com/feed.txt", "fmt": "urls",
+     "enabled": 1, "builtin": 1, "license": "OpenPhish Community", "age": 3 * 3600, "count": 1840, "status": "ok"},
+    {"id": 2, "name": "Phishing.Database (активные)", "fmt": "domains", "enabled": 1, "builtin": 1, "license": "MIT",
+     "url": "https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-domains-ACTIVE.txt",
+     "age": 3 * 3600, "count": 94312, "status": "ok"},
+    {"id": 3, "name": "URLhaus — вредоносные сайты", "fmt": "hosts", "enabled": 1, "builtin": 1,
+     "url": "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt", "license": "CC0 / MIT",
+     "age": 3 * 3600, "count": 12604, "status": "ok"},
+    {"id": 4, "name": "Phishing Army", "url": "https://phishing.army/download/phishing_army_blocklist.txt",
+     "fmt": "domains", "enabled": 0, "builtin": 1, "license": "CC BY-NC 4.0", "age": None, "count": 0, "status": ""},
+]
+SITE_NAME = re.compile(r"^(?!-)[\w-]{1,63}(\.[\w-]{1,63})+$")
+CAT_TEXT = {"listed": "опасный", "suspicious": "подозрительный", "doh": "сервер DoH", "exception": "исключение",
+            "normal": "обычный"}
+VERDICT_TEXT = {"block": "соединение будет сброшено", "allow": "разрешён",
+                "allow+log": "режим «Обучение»: пропускается и записывается в журнал",
+                "ask": "режим «Интерактивный»: оператор получит запрос"}
+MAX_IMPORT = 20 * 1024 * 1024
+
+
+def site_parents(name: str) -> list[str]:
+    """Имя и его родительские домены: a.b.example.com → [a.b.example.com, b.example.com, example.com]."""
+    parts = name.split(".")
+    return [".".join(parts[i:]) for i in range(len(parts) - 1)]
+
+
+def site_registrable(name: str) -> str:
+    parts = name.split(".")
+    n = 3 if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in ("co", "com", "org", "net", "gov") else 2
+    return ".".join(parts[-n:])
+
+
+def site_norm(name: str) -> str:
+    n = str(name or "").strip().lower()
+    n = re.sub(r"^[a-z]+://", "", n).split("/", 1)[0].rstrip(".")
+    if not SITE_NAME.match(n):
+        raise ApiError(400, "недопустимое имя сайта")
+    return n
+
+
+def site_classify(name: str) -> tuple[str, str, str]:
+    """Демо-классификация: (категория, причина, на что похож)."""
+    reg = site_registrable(name)
+    if reg == "gogle.com":
+        return "suspicious", "похож на google.com (пропущена буква)", "google.com"
+    if reg == "evil-bank.xyz":
+        return "listed", "в списке «Phishing.Database (активные)»", ""
+    if reg == "sberbank-online.xyz":
+        return "suspicious", "содержит название sberbank.ru", "sberbank.ru"
+    return "normal", "", ""
+
+
+def site_verdict(cat: str, ex: dict | None, dec: str | None, mode: str) -> str:
+    """Что делает фильтр (так же, как на службе): исключение → списки и DoH → решение оператора → режим работы."""
+    by_mode = {"learning": "allow+log", "interactive": "ask", "strict": "block"}[mode]
+    if ex:
+        return {"allow": "allow", "deny": "block"}.get(ex["action"]) or by_mode
+    if cat in ("listed", "doh"):
+        return "block"
+    if cat == "suspicious":
+        return by_mode if not dec else ("allow" if dec == "accept" else "block")
+    return "allow"
 
 
 class DemoClient:
@@ -128,6 +250,10 @@ class DemoClient:
              "comment": "forward: проброс 443 на 10.10.0.20", "status": "superseded"}]
         self.conns = [self._conn(i, r) for i, r in enumerate(CONNS)]
         self.export_on = False
+        self.xdp_on = ["enp0s3"]
+        self.cgroup_on = True
+        self.app_ex = [{"id": 1, "scope": "folder", "value": "/opt/monitor/", "action": "allow", "who": "dorlov",
+                        "created": t - 7200}]
         self.prompts_ = [
             {"id": 1, "created": t - 6, "last": t - 6, "hits": 3, "kind": "input",
              "title": "Пустить клиента к службе SSH?",
@@ -154,6 +280,13 @@ class DemoClient:
              "verdict": "drop", "expires": t + 3600}]
         self.next_decision = 40
         self.forgotten: set[int] = set()
+        # сайты (этап 18)
+        self.sites_on, self.noquic, self.nodoh = True, True, False
+        self.site_ex = [{"id": 1, "name": "vk.com", "action": "allow", "who": "dorlov", "created": t - 5000}]
+        self.site_prot = [{"id": 1, "name": "zavod-rubezh.ru", "who": "dorlov", "created": t - 86400 * 3}]
+        self.site_src = [dict(s, updated=t - s["age"] if s["age"] else None) for s in SITE_SOURCES]
+        self.site_dec = {s[1]: (s[11], s[12]) for s in SITES if s[11]}      # основной домен → (решение, id)
+        self.site_updating = 0.0                                          # время окончания обновления списков
         self.bl = [
             {"net": "198.51.100.0/24", "expires": t + 5400, "hits": 2186644},
             {"net": "203.0.113.47", "expires": t + 80000, "hits": 18422},
@@ -163,7 +296,9 @@ class DemoClient:
             {"net": "2001:db8:4f::/48", "expires": None, "hits": 1077},
             {"net": "192.0.2.0/26", "expires": None, "hits": 644},
             {"net": "203.0.113.128/25", "expires": t + 400000, "hits": 5903}]
-        self.events = [self._event(1000 - i, t - r[0], r) for i, r in enumerate(EVENTS)]
+        rows = sorted([(r[0], r) for r in EVENTS] + [(r[0], r) for r in DOMAIN_EVENTS], key=lambda x: x[0])
+        self.events = [(self._devent if len(r) > 12 else self._event)(1000 - i, t - r[0], r)
+                       for i, (_, r) in enumerate(rows)]
         self.next_event, self.last_event = 1001, t
         self.audit_ = [
             {"id": 6, "ts": t - 120, "who": "dorlov", "action": "применены правила", "details": "v42, подтверждение 60 с"},
@@ -208,7 +343,8 @@ class DemoClient:
         return {"proto": proto, "hook": hook, "src": src, "dst": dst, "state": "ESTABLISHED",
                 "tcp": state if proto == "tcp" else None, "pkts": round((r[7] + r[8]) / 900),
                 "bytes": int(r[7] + r[8]), "age": 30 + i * 411, "idle": i * 3 % 17,
-                "pid": pid or None, "prog": prog or None}
+                "pid": pid or None, "prog": prog or None,
+                "site": SITE_BY_IP.get(dst.rsplit(":", 1)[0], "") if hook != "input" else ""}
 
     @staticmethod
     def _event(eid: int, ts: float, r: tuple) -> dict:
@@ -217,7 +353,16 @@ class DemoClient:
                 "verdict": verdict, "prefix": prefix, "family": 6 if ":" in src else 4, "proto": proto,
                 "src": src, "sport": sport, "dst": dst, "dport": dport, "ifname": ifname,
                 "pid": 800 + eid % 97 if comm else None, "uid": (0 if comm == "sshd" else 1000) if comm else None,
-                "comm": comm, "path": path}
+                "comm": comm, "path": path, "domain": ""}
+
+    @staticmethod
+    def _devent(eid: int, ts: float, r: tuple) -> dict:
+        """Событие фильтра сайтов (kind domain / domask): как _event, плюс имя сайта."""
+        _, kind, hook, verdict, src, sport, dst, dport, ifname, comm, prefix, proto, domain = r
+        return {"id": eid, "ts": ts, "kind": kind, "hook": hook, "verdict": verdict, "prefix": prefix, "family": 4,
+                "proto": proto, "src": src, "sport": sport, "dst": dst, "dport": dport, "ifname": ifname,
+                "pid": 3381 if comm else None, "uid": 1000 if comm else None, "comm": comm,
+                "path": "/usr/lib/firefox/firefox" if comm else "", "domain": domain}
 
     def _grow(self) -> None:
         """Раз в несколько секунд в журнале появляется новое событие (для демонстрации дозагрузки)."""
@@ -261,7 +406,8 @@ class DemoClient:
         with self.lock:
             self._expire_pending()
             return {"version": self.version, "status": self.status_, "deadline": self.deadline, "mode": self.mode,
-                    "xdp": ["enp0s3"], "tc": ["enp0s3", "enp0s8", "enp0s9"], "cgroup": ["/sys/fs/cgroup"],
+                    "xdp": list(self.xdp_on), "tc": ["enp0s3", "enp0s8", "enp0s9"], "cgroup": ["/sys/fs/cgroup"] if self.cgroup_on else [],
+                    "early": self._early(),
                     "prompts": 0 if self.mode == "strict" else len(self.prompts_), "host": "rubezh-fw",
                     "addrs": ["192.168.56.102", "10.10.0.1", "203.0.113.2"],
                     "export": {"enabled": self.export_on,
@@ -293,6 +439,7 @@ class DemoClient:
             "xdp": {"pass": 91330218 + k * 9, "drop_bl": 2186644, "drop_bad": 86, "drop_syn": 2241905},
             "ct": {"total": sum(by_hook.values()) + len(self.conns) - 14, "by_hook": by_hook},
             "blacklist": nbl, "series": series,
+            "domains": {"enabled": self.sites_on, "seen": 2814 + k // 700, "blocked": 41, "waiting": 1, "quic": 17},
             "top": [{"ip": "198.51.100.23", "n": 1284530, "why": "SYN-флуд, ранний отсев"},
                     {"ip": "198.51.100.71", "n": 902114, "why": "SYN-флуд, ранний отсев"},
                     {"ip": "203.0.113.47", "n": 18422, "why": "@blacklist — перебор паролей SSH"},
@@ -313,6 +460,21 @@ class DemoClient:
             return {"conns": [dict(c, idle=(c["idle"] + int(time.time() - self.t0)) % 60,
                                    age=c["age"] + int(time.time() - self.t0)) for c in self.conns]}
 
+    def _resolve(self, path: str, origin: str, pkg: str) -> tuple[str | None, str]:
+        ex = {(e["scope"], e["value"]): e["action"] for e in self.app_ex}
+        if ("path", path) in ex:
+            return ex[("path", path)], "исключение для программы"
+        if origin == "modified":
+            return "deny", "файл изменён после установки пакета"
+        if pkg and origin == "verified" and ("package", pkg) in ex:
+            return ex[("package", pkg)], f"исключение для пакета {pkg}"
+        folders = sorted((v for s, v in ex if s == "folder" and path.startswith(v)), key=len, reverse=True)
+        if folders:
+            return ex[("folder", folders[0])], f"исключение для папки {folders[0]}"
+        if origin in ("verified", "snap"):
+            return "allow", ORIGIN_RU[origin]
+        return None, "незнакомая программа — по режиму работы"
+
     def apps(self) -> dict:
         t = time.time()
         with self.lock:
@@ -321,9 +483,252 @@ class DemoClient:
                 dec, did = a[4], a[5]
                 if did in self.forgotten:
                     dec, did = None, None              # решение забыли — у программы его больше нет
-                out.append({"path": a[1], "comm": a[0], "users": [a[2]], "last": t - 60 - i * 900, "conns": a[3],
-                            "allowed": a[6], "blocked": a[7], "decision": dec, "decision_id": did})
-            return {"apps": out}
+                trust, why = self._resolve(a[1], a[6], a[7])
+                out.append({"path": a[1], "comm": a[0], "users": [a[2]], "first": t - 86400 * 3 - i * 5000,
+                            "last": t - 60 - i * 900, "conns": a[3], "denied": a[3] if a[6] == "modified" else 0,
+                            "origin": a[6], "origin_text": ORIGIN_RU[a[6]], "pkg": a[7], "ver": a[8],
+                            "dests": [{"dst": d, "dport": p, "proto": pr, "n": n} for d, p, pr, n in a[9]],
+                            "trust": trust, "trust_why": why, "seeded": None,
+                            "rule": f'app path "{a[1]}"' in self.text,
+                            "decision": dec, "decision_id": did})
+            return {"apps": out, "cgroup": self.cgroup_on, "mode": self.mode,
+                    "source": "connect" if self.cgroup_on else "ss",
+                    "trusted": {"allow": 2817, "deny": 1} if self.cgroup_on else {},
+                    "exceptions": [dict(e) for e in self.app_ex],
+                    "modified": sum(a[6] == "modified" for a in APPS)}
+
+    def set_cgroup(self, enabled: bool) -> dict:
+        self._need("admin")
+        with self.lock:
+            if enabled != self.cgroup_on:
+                self.cgroup_on = enabled
+                self._audit(self.me_login, "фильтр программ (cgroup)",
+                            "включён: из пакетов разрешено 2817, запрещено изменённых 1; незнакомые — по режиму "
+                            f"работы ({self.mode})" if enabled else "выключен: правила app … не действуют")
+            return {"cgroup": self.cgroup_on, "mode": self.mode}
+
+    def app_trust(self, scope: str, value: str, action: str) -> dict:
+        self._need("admin")
+        if scope not in ("path", "package", "folder") or action not in ("allow", "deny", "ask"):
+            raise ApiError(400, "область: path/package/folder, действие: allow/deny/ask")
+        if scope == "folder":
+            value = value.rstrip("/") + "/"
+        with self.lock:
+            self.app_ex = [e for e in self.app_ex if (e["scope"], e["value"]) != (scope, value)]
+            self.app_ex.append({"id": max([e["id"] for e in self.app_ex] + [0]) + 1, "scope": scope, "value": value,
+                                "action": action, "who": self.me_login, "created": time.time()})
+            self._audit(self.me_login, "доверие программам: исключение", f"{scope} {value}: {action}")
+            return {"scope": scope, "value": value, "action": action}
+
+    def app_trust_del(self, eid: int) -> dict:
+        self._need("admin")
+        with self.lock:
+            e = next((e for e in self.app_ex if e["id"] == int(eid)), None)
+            if e is None:
+                raise ApiError(400, f"нет исключения {eid}")
+            self.app_ex.remove(e)
+            self._audit(self.me_login, "доверие программам: исключение удалено", f"{e['scope']} {e['value']}")
+            return {"deleted": int(eid)}
+
+    def app_rules(self, items: list) -> dict:
+        self._need("admin")
+        lines = []
+        for it in items:
+            if it.get("action") not in ("accept", "drop"):
+                raise ApiError(400, "действие: accept или drop")
+            lines.append(f'app user "{it["user"]}" {it["action"]}' if it.get("user")
+                         else f'app path "{it["path"]}" {it["action"]}')
+        if not lines:
+            raise ApiError(400, "не выбрано ни одной программы")
+        with self.lock:
+            text = self.text
+            k = text.find("hook output")
+            k = text.find("\n", k) + 1 if k >= 0 else len(text)
+            new = text[:k] + "".join(f"\t\t{ln}\n" for ln in lines) + text[k:]
+        r = self.apply(new, 60, f"правила для программ: {len(lines)}")
+        r["lines"] = lines
+        return r
+
+    # ---------- сайты (этап 18) ----------
+    def _site_tick(self) -> None:
+        """Обновление списков «заканчивается» через несколько секунд после запуска."""
+        if self.site_updating and time.time() >= self.site_updating:
+            self.site_updating = 0.0
+            for s in self.site_src:
+                if s["enabled"]:
+                    s["updated"], s["status"] = time.time(), "ok"
+
+    def _site_exception(self, name: str) -> dict | None:
+        ex = {e["name"]: e for e in self.site_ex}
+        return next((ex[p] for p in site_parents(name) if p in ex), None)
+
+    def sites(self) -> dict:
+        t = time.time()
+        with self.lock:
+            self._site_tick()
+            out = []
+            for name, reg, cat, reason, via, first, last, n, denied, ech, clients, _, _ in SITES:
+                ex = self._site_exception(name)
+                dec = self.site_dec.get(reg)
+                shown = "exception" if ex else cat
+                out.append({"name": name, "registrable": reg, "cat": shown, "cat_text": CAT_TEXT[shown],
+                            "reason": reason, "via": via, "first": t - first, "last": t - last, "n": n,
+                            "denied": denied, "ech": ech,
+                            "clients": [{"client": c, "n": k, "last": t - last - i * 60}
+                                        for i, (c, k) in enumerate(clients)],
+                            "verdict": site_verdict(cat, ex, dec[0] if dec else None, self.mode),
+                            "decision": dec[0] if dec else None, "decision_id": dec[1] if dec else None,
+                            "exception": {"id": ex["id"], "name": ex["name"], "action": ex["action"]} if ex else None})
+            srcs = [{k: s[k] for k in ("id", "name", "url", "fmt", "enabled", "builtin", "updated", "count", "status",
+                                       "license")} for s in self.site_src]
+            upd = [s["updated"] for s in self.site_src if s["updated"]]
+            return {"enabled": self.sites_on, "mode": self.mode, "noquic": self.noquic, "nodoh": self.nodoh,
+                    "lists": {"total": sum(s["count"] for s in self.site_src if s["enabled"]),
+                              "updating": bool(self.site_updating), "updated": max(upd) if upd else None,
+                              "sources": srcs},
+                    "psl": True, "refs": 1840, "doh_hosts": 37,
+                    "protect": [dict(p) for p in self.site_prot], "exceptions": [dict(e) for e in self.site_ex],
+                    "domains": out, "counters": {"seen": 2814, "blocked": 41, "waiting": 1, "quic": 17},
+                    "blocked24h": 36}
+
+    def site_check(self, name: str) -> dict:
+        n = site_norm(name)
+        cat, reason, ref = site_classify(n)
+        with self.lock:
+            ex = self._site_exception(n)
+            verdict = site_verdict(cat, ex, None, self.mode)
+            text = VERDICT_TEXT[verdict] + ("" if self.sites_on else " (сейчас фильтр выключен)")
+            shown = "exception" if ex else cat
+        return {"name": n, "registrable": site_registrable(n), "cat": shown, "cat_text": CAT_TEXT[shown],
+                "reason": reason, "ref": ref, "verdict": verdict, "verdict_text": text,
+                "hash": f"{zlib.crc32(n.encode()):08x}" * 2}
+
+    def set_sites(self, enabled: bool) -> dict:
+        self._need("admin")
+        with self.lock:
+            if bool(enabled) != self.sites_on:
+                self.sites_on = bool(enabled)
+                self._audit(self.me_login, "фильтр сайтов", "включён" if self.sites_on else "выключен")
+            return {"enabled": self.sites_on}
+
+    def site_options(self, noquic: bool | None = None, nodoh: bool | None = None) -> dict:
+        self._need("admin")
+        with self.lock:
+            if noquic is not None:
+                self.noquic = bool(noquic)
+            if nodoh is not None:
+                self.nodoh = bool(nodoh)
+            self._audit(self.me_login, "фильтр сайтов: параметры", f"запрет QUIC: {self.noquic}, DoH: {self.nodoh}")
+            return {"noquic": self.noquic, "nodoh": self.nodoh}
+
+    def site_trust(self, name: str, action: str) -> dict:
+        self._need("admin")
+        if action not in ("allow", "deny", "ask"):
+            raise ApiError(400, "действие: allow, deny или ask")
+        n = site_norm(name)
+        with self.lock:
+            self.site_ex = [e for e in self.site_ex if e["name"] != n]
+            self.site_ex.append({"id": max([e["id"] for e in self.site_ex] + [0]) + 1, "name": n, "action": action,
+                                 "who": self.me_login, "created": time.time()})
+            self._audit(self.me_login, "фильтр сайтов: исключение", f"{n}: {action}")
+            return {"name": n, "action": action}
+
+    def site_trust_del(self, eid: int) -> dict:
+        self._need("admin")
+        with self.lock:
+            e = next((e for e in self.site_ex if e["id"] == int(eid)), None)
+            if e is None:
+                raise ApiError(400, f"нет исключения {eid}")
+            self.site_ex.remove(e)
+            self._audit(self.me_login, "фильтр сайтов: исключение удалено", e["name"])
+            return {"deleted": int(eid)}
+
+    def site_protect(self, name: str) -> dict:
+        self._need("admin")
+        n = site_norm(name)
+        with self.lock:
+            if any(p["name"] == n for p in self.site_prot):
+                raise ApiError(400, f"{n} уже в списке защищаемых имён")
+            self.site_prot.append({"id": max([p["id"] for p in self.site_prot] + [0]) + 1, "name": n,
+                                   "who": self.me_login, "created": time.time()})
+            self._audit(self.me_login, "фильтр сайтов: защищаемое имя", n)
+            return {"name": n}
+
+    def site_protect_del(self, pid: int) -> dict:
+        self._need("admin")
+        with self.lock:
+            p = next((p for p in self.site_prot if p["id"] == int(pid)), None)
+            if p is None:
+                raise ApiError(400, f"нет защищаемого имени {pid}")
+            self.site_prot.remove(p)
+            self._audit(self.me_login, "фильтр сайтов: защищаемое имя удалено", p["name"])
+            return {"deleted": int(pid)}
+
+    def _site_new(self, name: str, url: str, fmt: str, count: int, status: str, lic: str) -> dict:
+        s = {"id": max([s["id"] for s in self.site_src] + [0]) + 1, "name": name, "url": url, "fmt": fmt,
+             "enabled": 1, "builtin": 0, "license": lic, "updated": time.time() if status else None, "count": count,
+             "status": status}
+        self.site_src.append(s)
+        return s
+
+    def site_source_add(self, name: str, url: str, fmt: str = "domains") -> dict:
+        self._need("admin")
+        if not str(name or "").strip():
+            raise ApiError(400, "укажите название списка")
+        if not re.match(r"^https?://\S+$", url or ""):
+            raise ApiError(400, "адрес списка должен начинаться с http:// или https://")
+        if fmt not in ("domains", "hosts", "urls"):
+            raise ApiError(400, "формат: domains, hosts или urls")
+        with self.lock:
+            s = self._site_new(str(name).strip()[:100], url, fmt, 0, "", "")
+            self._audit(self.me_login, "фильтр сайтов: список добавлен", s["name"])
+            return {"id": s["id"]}
+
+    def _site_source(self, sid: int) -> dict:
+        s = next((s for s in self.site_src if s["id"] == int(sid)), None)
+        if s is None:
+            raise ApiError(400, f"нет списка {sid}")
+        return s
+
+    def site_source_toggle(self, sid: int, enabled: bool) -> dict:
+        self._need("admin")
+        with self.lock:
+            s = self._site_source(sid)
+            s["enabled"] = 1 if enabled else 0
+            self._audit(self.me_login, "фильтр сайтов: список", f"{s['name']}: " + ("включён" if enabled else "выключен"))
+            return {"id": s["id"], "enabled": s["enabled"]}
+
+    def site_source_del(self, sid: int) -> dict:
+        self._need("admin")
+        with self.lock:
+            s = self._site_source(sid)
+            if s["builtin"]:
+                raise ApiError(400, "встроенный список удалить нельзя — только выключить")
+            self.site_src.remove(s)
+            self._audit(self.me_login, "фильтр сайтов: список удалён", s["name"])
+            return {"deleted": int(sid)}
+
+    def site_update(self) -> dict:
+        self._need("admin")
+        with self.lock:
+            self._site_tick()
+            started = not self.site_updating
+            if started:
+                self.site_updating = time.time() + 4
+                self._audit(self.me_login, "фильтр сайтов: обновление списков", "запущено")
+            return {"started": started, "updating": True}
+
+    def site_import(self, name: str, text: str) -> dict:
+        self._need("admin")
+        if len(text.encode("utf-8")) > MAX_IMPORT:
+            raise ApiError(400, "список больше 20 МБ")
+        names = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not names:
+            raise ApiError(400, "в списке нет ни одного имени")
+        with self.lock:
+            s = self._site_new(str(name or "Свой список")[:100], "", "domains", len(names), "ok", "свой список")
+            self._audit(self.me_login, "фильтр сайтов: свой список", f"{s['name']}: {len(names)} имён")
+            return {"id": s["id"], "count": len(names)}
 
     def prompts(self) -> dict:
         t = time.time()
@@ -347,6 +752,10 @@ class DemoClient:
         with self.lock:
             self._grow()
             ev = [e for e in self.events if e["id"] > after]
+        if kind in ("domain", "domask"):
+            ev = [e for e in ev if e["kind"] == kind]
+        elif kind:                                         # «log» и «ask» не содержат событий фильтра сайтов
+            ev = [e for e in ev if e["kind"] not in ("domain", "domask")]
         if kind == "ask":
             ev = [e for e in ev if e["kind"] == "ask"]
         if verdict:
@@ -356,7 +765,7 @@ class DemoClient:
         if q:
             q = q.lower()
             ev = [e for e in ev if q in " ".join(str(e[k]) for k in ("src", "dst", "sport", "dport", "comm", "path",
-                                                                     "prefix")).lower()]
+                                                                     "prefix", "domain")).lower()]
         return {"events": [dict(e) for e in ev[:max(1, min(int(limit), 2000))]]}
 
     def audit(self, limit: int = 100) -> dict:
@@ -448,6 +857,25 @@ class DemoClient:
                 self._audit(self.me_login, "экспорт в SIEM", "включён" if enabled else "выключен")
         return {"enabled": self.export_on}
 
+    def _early(self) -> dict:
+        return {"ifaces": [{"name": n, "on": n in self.xdp_on, "mode": "driver" if n in self.xdp_on else None}
+                           for n in ("enp0s3", "enp0s8", "enp0s9")],
+                "syn_rate": 200, "syn_burst": 400, "drop_bad": True,
+                "drop_syn": 2241905, "drop_bl": 2186644, "drop_bad_n": 86}
+
+    def set_xdp(self, iface: str, enabled: bool) -> dict:
+        self._need("admin")
+        with self.lock:
+            if iface not in ("enp0s3", "enp0s8", "enp0s9"):
+                raise ApiError(400, f"интерфейс «{iface}» не найден среди интерфейсов «Рубежа»")
+            if enabled and iface not in self.xdp_on:
+                self.xdp_on.append(iface)
+                self._audit(self.me_login, "ранний отсев (XDP)", f"{iface}: включён, режим в драйвере")
+            elif not enabled and iface in self.xdp_on:
+                self.xdp_on.remove(iface)
+                self._audit(self.me_login, "ранний отсев (XDP)", f"{iface}: выключен")
+            return self._early()
+
     def confirm(self) -> dict:
         self._need("admin")
         with self.lock:
@@ -525,6 +953,10 @@ class DemoClient:
             d = next((d for d in self.decisions_ if d["id"] == int(did)), None)
             if d is not None:
                 self.decisions_.remove(d)
+            elif any(i == int(did) for _, i in self.site_dec.values()):
+                key = next(k for k, (_, i) in self.site_dec.items() if i == int(did))
+                del self.site_dec[key]                    # решение по сайту: оно привязано к основному домену
+                d = {"title": f"сайт {key}"}
             elif int(did) in {a[5] for a in APPS if a[5] is not None} - self.forgotten:
                 self.forgotten.add(int(did))             # решение, привязанное к программе из списка «Приложения»
                 d = {"title": next(a[1] for a in APPS if a[5] == int(did))}

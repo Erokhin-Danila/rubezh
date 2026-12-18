@@ -255,3 +255,40 @@ def test_ask_input():
     prog = codegen.compile_ruleset(c.ruleset, 0)
     assert any(codegen.INSN.unpack(i)[0] == codegen.OP["VERDICT"] and codegen.INSN.unpack(i)[3] == 7
                for i in prog.insns)
+
+
+# ---------- этап 18: domain ----------
+def test_domain_selector():
+    from rubezh.domains import dhash
+    c = comp(wrap('domain "VK.com" reject\ndomain {"a.ru", "b.ru"} drop\ndomain @soc accept\n'
+                  'domain listed drop\ndomain != suspicious accept',
+                  sets='set soc { type domain; elements = { "ok.ru", "xn--80ak6aa92e.xn--p1ai" } }',
+                  hook="output"))
+    rules = c.ruleset.chains["c"].rules
+    assert rules[0].exprs[0] == ir.Cmp("domhas", "==", 1)
+    assert isinstance(rules[0].exprs[1], ir.InSet) and rules[0].exprs[1].field == "domain"
+    anon = c.ruleset.sets[rules[0].exprs[1].set]
+    assert anon.type == "domain" and anon.elements == ["vk.com"]
+    assert rules[3].exprs[1] == ir.Cmp("domcat", "==", 1)
+    assert rules[4].exprs[1] == ir.Cmp("domcat", "!=", 2)
+    p = codegen.compile_ruleset(c.ruleset, 0)
+    keys = {k for k, _ in p.set_addr}
+    assert codegen.set_key_domain(p.set_ids["soc"], dhash("ok.ru")) in keys
+    assert len(fmt_table(c.table)) > 0
+
+
+@pytest.mark.parametrize("body,msg", [
+    ('domain "bad name.ru" drop', "не имя сайта"),
+    ("domain bogus drop", "категория"),
+    ('domain > "a.ru" drop', "== и !="),
+    ("domain @nope drop", "нет набора"),
+])
+def test_domain_errors(body, msg):
+    with pytest.raises(RbzError) as ei:
+        comp(wrap(body, hook="output"))
+    assert msg in str(ei.value)
+
+
+def test_domain_set_type_checked():
+    with pytest.raises(RbzError):
+        comp(wrap("ip saddr @s drop", sets='set s { type domain; elements = { "a.ru" } }'))

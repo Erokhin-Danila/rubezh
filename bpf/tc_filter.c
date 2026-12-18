@@ -6,6 +6,7 @@
 #include "conntrack.h"
 #include "vm.h"
 #include "reject.h"
+#include "domain.h"
 
 #define TC_ACT_OK   0
 #define TC_ACT_SHOT 2
@@ -44,6 +45,19 @@ static __always_inline int rz_tc_stop(struct __sk_buff *skb, const struct rz_pkt
 {
 	rz_count(cnt, p->len);
 	if (may_reject && p->l4proto == RZ_IPPROTO_TCP && !(p->tcp_flags & RZ_TCP_RST)) {
+		int r = rz_reject(skb, p, hook == RZ_HOOK_OUTPUT);
+
+		if (r >= 0)
+			return r;
+	}
+	return TC_ACT_SHOT;
+}
+
+/* Отказ фильтра сайтов (этап 18): TCP — сброс, UDP (QUIC) — ICMP «порт недоступен». */
+static __always_inline int rz_tc_block(struct __sk_buff *skb, const struct rz_pkt *p, __u8 hook, int may_reject)
+{
+	rz_count(RZ_CNT_VERDICT + (hook - 1) * 3 + 2, p->len);
+	if (may_reject && !(p->l4proto == RZ_IPPROTO_TCP && (p->tcp_flags & RZ_TCP_RST))) {
 		int r = rz_reject(skb, p, hook == RZ_HOOK_OUTPUT);
 
 		if (r >= 0)
@@ -139,8 +153,18 @@ int tc_ingress(struct __sk_buff *skb)
 		return rz_tc_stop(skb, &p, hook, 1, RZ_CNT_CT_KILLED);
 	rz_count_ct(st, p.len);
 
-	int v = rz_tc_verdict(skb, &p, rz_filter(&p, hook, st, skb->ifindex, oif, skb->mark, skb->ifindex),
-			      hook);
+	int dom = RZ_DOM_NONE;
+
+	if (hook == RZ_HOOK_FORWARD) {
+		dom = rz_dom_step(skb, &p, hook, st);
+		if (dom == RZ_DOM_WAIT)
+			return TC_ACT_SHOT;
+		if (dom == RZ_DOM_BLOCK)
+			return rz_tc_block(skb, &p, hook, 1);
+	}
+
+	int v = rz_tc_verdict(skb, &p, rz_filter_dom(&p, hook, st, skb->ifindex, oif, skb->mark, skb->ifindex,
+						     dom == RZ_DOM_OK), hook);
 
 	if (v == TC_ACT_OK && hook == RZ_HOOK_FORWARD)
 		skb->mark |= RZ_MARK_FWD; /* на egress выходного интерфейса — не повторять */
@@ -173,8 +197,15 @@ int tc_egress(struct __sk_buff *skb)
 	if (st == RZ_CT_KILLED)
 		return rz_tc_stop(skb, &p, RZ_HOOK_OUTPUT, rz_is_local_addr(p.family, p.saddr), RZ_CNT_CT_KILLED);
 	rz_count_ct(st, p.len);
-	return rz_tc_verdict(skb, &p, rz_filter(&p, RZ_HOOK_OUTPUT, st, 0, skb->ifindex, skb->mark,
-						 skb->ifindex), RZ_HOOK_OUTPUT);
+
+	int dom = rz_dom_step(skb, &p, RZ_HOOK_OUTPUT, st);
+
+	if (dom == RZ_DOM_WAIT)
+		return TC_ACT_SHOT;
+	if (dom == RZ_DOM_BLOCK)
+		return rz_tc_block(skb, &p, RZ_HOOK_OUTPUT, rz_is_local_addr(p.family, p.saddr));
+	return rz_tc_verdict(skb, &p, rz_filter_dom(&p, RZ_HOOK_OUTPUT, st, 0, skb->ifindex, skb->mark,
+						     skb->ifindex, dom == RZ_DOM_OK), RZ_HOOK_OUTPUT);
 }
 
 char LICENSE[] SEC("license") = "GPL";

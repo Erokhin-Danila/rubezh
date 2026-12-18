@@ -16,6 +16,35 @@
 #define RZ_CG_ALLOW 1
 #define RZ_CG_DENY  0
 
+/* Учёт программ (этап 17): кто, от какого пользователя и куда подключается. Запись — на каждый
+ * connect()/sendmsg() независимо от правил; служба раз в 5 с читает карту и сводит её в БД. */
+struct rz_seen_key {
+	__u64 ino;       /* inode исполняемого файла */
+	__u32 dev;       /* устройство (s_dev) */
+	__u32 uid;
+	__u8  daddr[16]; /* IPv4 — первые 4 байта */
+	__u16 dport;
+	__u8  proto;
+	__u8  family;
+	__u32 pad;
+};
+
+struct rz_seen_val {
+	__u64 n;         /* попыток подключения */
+	__u64 denied;    /* из них отказано */
+	__u64 last;      /* CLOCK_BOOTTIME последней попытки */
+	__u32 pid;
+	__u32 pad;
+	char  comm[16];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct rz_seen_key);
+	__type(value, struct rz_seen_val);
+} app_seen SEC(".maps");
+
 /* Поля контекста читаются в точке входа постоянными смещениями: верификатор запрещает
  * арифметику над указателем контекста, которую компилятор делает в подпрограммах. */
 struct rz_cg_in {
@@ -25,17 +54,57 @@ struct rz_cg_in {
 	__u8  family;
 };
 
+static __noinline int rz_seen(struct rz_cg_in *in, __u32 dev, __u64 ino, int allowed)
+{
+	struct rz_seen_key k = {};
+	struct rz_seen_val nv = {}, *s;
+	__u64 now = bpf_ktime_get_boot_ns();
+
+	if (!in)
+		return 0;
+	k.ino = ino;
+	k.dev = dev;
+	k.uid = (__u32)bpf_get_current_uid_gid();
+	__builtin_memcpy(k.daddr, in->ip, 16);
+	k.dport = bpf_ntohs((__u16)in->port);
+	k.proto = in->proto;
+	k.family = in->family;
+	s = bpf_map_lookup_elem(&app_seen, &k);
+	if (s) {
+		__sync_fetch_and_add(&s->n, 1);
+		if (!allowed)
+			__sync_fetch_and_add(&s->denied, 1);
+		s->last = now;
+		s->pid = bpf_get_current_pid_tgid() >> 32;
+		return 0;
+	}
+	nv.n = 1;
+	nv.denied = !allowed;
+	nv.last = now;
+	nv.pid = bpf_get_current_pid_tgid() >> 32;
+	bpf_get_current_comm(nv.comm, sizeof(nv.comm));
+	bpf_map_update_elem(&app_seen, &k, &nv, BPF_NOEXIST);
+	return 0;
+}
+
 static __noinline int rz_cg(struct rz_cg_in *in)
 {
 	struct rz_pkt p = {};
 	struct task_struct *task;
 	struct file *exe;
 	struct rz_vm *vm;
-	__u64 ug;
+	__u64 ug, ino = 0;
+	__u32 dev = 0;
 	int v;
 
 	if (!in)
 		return RZ_CG_ALLOW;
+	task = bpf_get_current_task_btf();
+	exe = BPF_CORE_READ(task, mm, exe_file);
+	if (exe) {
+		ino = BPF_CORE_READ(exe, f_inode, i_ino);
+		dev = BPF_CORE_READ(exe, f_inode, i_sb, s_dev);
+	}
 	p.family = in->family;
 	p.l4proto = in->proto;
 	p.dport = bpf_ntohs((__u16)in->port);
@@ -45,23 +114,22 @@ static __noinline int rz_cg(struct rz_cg_in *in)
 		__builtin_memcpy(p.daddr, in->ip, 16);
 
 	vm = rz_vm_prepare(&p, RZ_HOOK_CONNECT, RZ_CT_NEW, 0, 0, 0, 0);
-	if (!vm)
+	if (!vm) {                      /* правил app нет — только учёт */
+		rz_seen(in, dev, ino, 1);
 		return RZ_CG_ALLOW;
+	}
 	ug = bpf_get_current_uid_gid();
 	vm->uid = (__u32)ug;
 	vm->gid = ug >> 32;
 	vm->pid = bpf_get_current_pid_tgid() >> 32;
 	bpf_get_current_comm(vm->comm, sizeof(vm->comm));
-	task = bpf_get_current_task_btf();
-	exe = BPF_CORE_READ(task, mm, exe_file);
-	if (exe) {
-		vm->app_ino = BPF_CORE_READ(exe, f_inode, i_ino);
-		vm->app_dev = BPF_CORE_READ(exe, f_inode, i_sb, s_dev);
-	}
+	vm->app_ino = ino;
+	vm->app_dev = dev;
 
 	v = rz_vm_run(vm);
 	if (v >= RZ_V_ACCEPT && v <= RZ_V_REJECT)
 		rz_count(RZ_CNT_VERDICT + (RZ_HOOK_CONNECT - 1) * 3 + (v - 1), 0);
+	rz_seen(in, dev, ino, v == RZ_V_ACCEPT);
 	return v == RZ_V_ACCEPT ? RZ_CG_ALLOW : RZ_CG_DENY;
 }
 

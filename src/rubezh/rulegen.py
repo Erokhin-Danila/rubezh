@@ -16,7 +16,17 @@ from dataclasses import asdict, dataclass, fields
 
 HOOKS = (("input", "Входящий (input) — к этому узлу"),
          ("forward", "Транзитный (forward) — через этот узел"),
-         ("output", "Исходящий (output) — от этого узла"))
+         ("output", "Исходящий (output) — от этого узла"),
+         ("ingress", "Ранний отсев (XDP) — до обработки пакета ядром"))
+# ранний отсев (этап 16): в XDP допустимы только два вида правил — оба отбрасывают
+EARLY_KINDS = (("block", "Заблокировать адреса источника"),
+               ("synlimit", "Ограничить SYN с одного адреса (защита от SYN-флуда)"))
+EARLY_CHAIN = "early"
+
+
+def chain_name(hook: str) -> str:
+    """Имя новой цепочки для точки перехвата (ранний отсев — early, остальные — как hook)."""
+    return EARLY_CHAIN if hook == "ingress" else hook
 PROTOS = (("any", "Любой"), ("tcp", "TCP"), ("udp", "UDP"), ("tcp+udp", "TCP и UDP"), ("icmp", "ICMP"))
 VERDICTS = (("drop", "Запретить (молча отбросить)"), ("reject", "Отклонить (ответить отказом)"),
             ("accept", "Разрешить"), ("ask", "Спросить оператора"))
@@ -34,7 +44,7 @@ SERVICES = {
 }
 
 FIELDS = ("hook", "proto", "saddr", "daddr", "sport", "dport", "iif", "oif", "new_only", "verdict", "log",
-          "log_prefix", "comment", "where")
+          "log_prefix", "comment", "where", "early_kind", "syn_rate", "syn_burst")
 
 _IFNAME = re.compile(r"^[A-Za-z0-9_.:@+-]{1,15}$")
 _LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
@@ -66,6 +76,9 @@ class RuleSpec:
     log_prefix: str = ""
     comment: str = ""
     where: str = "top"
+    early_kind: str = "block"           # ранний отсев: block — адреса источника, synlimit — предел SYN
+    syn_rate: str = "200"
+    syn_burst: str = "400"
 
     @classmethod
     def from_dict(cls, d: dict) -> "RuleSpec":
@@ -222,6 +235,8 @@ def validate(s: RuleSpec, dns: dict[str, list[str]] | None = None) -> dict[str, 
             err[f] = "недопустимое значение: " + ", ".join(dict(opts))
     if err:
         return err
+    if s.hook == "ingress":
+        return _validate_early(s, dns)
     nets = {}
     for f in ("saddr", "daddr"):
         try:
@@ -260,6 +275,35 @@ def validate(s: RuleSpec, dns: dict[str, list[str]] | None = None) -> dict[str, 
     return err
 
 
+def _validate_early(s: RuleSpec, dns: dict[str, list[str]] | None) -> dict[str, str]:
+    """Ранний отсев (XDP): «ip|ip6 saddr … drop» или «tcp flags syn limit rate over N/second burst B per saddr drop».
+    Остальные поля к XDP не применяются (нет порта назначения, журнала, состояния соединения)."""
+    err: dict[str, str] = {}
+    if s.early_kind not in dict(EARLY_KINDS):
+        return {"early_kind": "недопустимое значение: " + ", ".join(dict(EARLY_KINDS))}
+    if s.early_kind == "block":
+        if not s.saddr.strip():
+            err["saddr"] = "укажите адреса источника, которые отбрасывать"
+        else:
+            try:
+                if dns is None:
+                    [_addr_item(x) for x in _items(s.saddr)]
+                else:
+                    parse_addrs(s.saddr, dns)
+            except SpecError as e:
+                err["saddr"] = str(e)
+    else:
+        for f, lo, hi, name in (("syn_rate", 1, 10_000_000, "предел"), ("syn_burst", 1, 10_000_000, "запас")):
+            v = str(getattr(s, f)).strip()
+            if not v.isdigit() or not lo <= int(v) <= hi:
+                err[f] = f"{name}: целое число от {lo} до {hi:,}".replace(",", " ")
+        if not err and int(s.syn_burst) < int(s.syn_rate):
+            err["syn_burst"] = "запас не меньше предела (сколько SYN пропустить разом, прежде чем ограничивать)"
+    if any(ord(c) < 32 and c != "\t" for c in s.comment):
+        err["comment"] = "комментарий — одной строкой"
+    return err
+
+
 def notes_of(s: RuleSpec, dns: dict[str, list[str]] | None = None) -> list[str]:
     out = []
     for f in ("saddr", "daddr"):
@@ -280,6 +324,8 @@ def build_rules(s: RuleSpec, dns: dict[str, list[str]] | None = None) -> list[st
     err = validate(s, dns if dns is not None else {})
     if err:
         raise SpecError("; ".join(err.values()))
+    if s.hook == "ingress":
+        return _build_early(s, dns or {})
     src = list(ipaddress.collapse_addresses([n for n in parse_addrs(s.saddr, dns or {})[0] if n.version == 4])) + \
         list(ipaddress.collapse_addresses([n for n in parse_addrs(s.saddr, dns or {})[0] if n.version == 6]))
     dst = list(ipaddress.collapse_addresses([n for n in parse_addrs(s.daddr, dns or {})[0] if n.version == 4])) + \
@@ -316,6 +362,23 @@ def build_rules(s: RuleSpec, dns: dict[str, list[str]] | None = None) -> list[st
             bodies = [[]]
         out += [" ".join(head + b + tail) + comment for b in bodies]
     return out
+
+
+def _build_early(s: RuleSpec, dns: dict[str, list[str]]) -> list[str]:
+    comment = f"   # {s.comment.strip()}" if s.comment.strip() else ""
+    if s.early_kind == "synlimit":
+        return [f"tcp flags syn limit rate over {int(s.syn_rate)}/second burst {int(s.syn_burst)} packets "
+                f"per saddr drop{comment}"]
+    nets = parse_addrs(s.saddr, dns)[0]
+    out = []
+    for fam, ip in ((4, "ip"), (6, "ip6")):
+        part = list(ipaddress.collapse_addresses([n for n in nets if n.version == fam]))
+        if part:
+            out.append(f"{ip} saddr {_set([_fmt(n) for n in part])} drop{comment}")
+    return out
+
+
+_SYN_LIMIT = re.compile(r"^tcp\s+flags\s+syn\s+limit\b")
 
 
 # ---------- вставка в текст ----------
@@ -377,11 +440,13 @@ def insert_rule(text: str, hook: str, rules: list[str], where: str = "top") -> t
     если есть все — DuplicateRule. Возврат: новый текст и номер (с 1) первой вставленной строки."""
     lines = text.split("\n")
     found = find_chain(lines, hook)
+    name = chain_name(hook)
+    head_line = ("type filter hook ingress priority -100;" if hook == "ingress"
+                 else f"type filter hook {hook} priority 0; policy accept;")
     if found is None:
         tbl = next((i for i, ln in enumerate(lines) if re.match(r"^\s*table\s+\S+\s+\S+\s*\{", _code(ln))), None)
         if tbl is None:
-            block = ["table inet rubezh {", f"\tchain {hook} {{",
-                     f"\t\ttype filter hook {hook} priority 0; policy accept;"] + \
+            block = ["table inet rubezh {", f"\tchain {name} {{", f"\t\t{head_line}"] + \
                     [f"\t\t{r}" for r in rules] + ["\t}", "}"]
             pre = lines if text.strip() else []
             if pre and pre[-1].strip():
@@ -394,8 +459,7 @@ def insert_rule(text: str, hook: str, rules: list[str], where: str = "top") -> t
                 end = j
                 break
         ind = lines[tbl][:len(lines[tbl]) - len(lines[tbl].lstrip())] + "\t"
-        block = ([""] if lines[end - 1].strip() else []) + [f"{ind}chain {hook} {{",
-                 f"{ind}\ttype filter hook {hook} priority 0; policy accept;"] + \
+        block = ([""] if lines[end - 1].strip() else []) + [f"{ind}chain {name} {{", f"{ind}\t{head_line}"] + \
                 [f"{ind}\t{r}" for r in rules] + [f"{ind}}}"]
         out = lines[:end] + block + lines[end:]
         return "\n".join(out), end + len(block) - len(rules)
@@ -405,6 +469,12 @@ def insert_rule(text: str, hook: str, rules: list[str], where: str = "top") -> t
     if not new:
         raise DuplicateRule(have[_norm(rules[0])], rules[0])
     ind = _indent(lines, hook_line + 1, end, head)
+    if hook == "ingress" and len(new) == 1 and _SYN_LIMIT.match(_norm(new[0])):
+        # предел SYN в раннем отсеве может быть только один — прежний заменяется
+        old = next((k for k in range(hook_line + 1, end) if _SYN_LIMIT.match(_norm(lines[k]))), None)
+        if old is not None:
+            lines[old] = ind + new[0]
+            return "\n".join(lines), old + 1
     pos = hook_line + 1
     if where == "after_est":
         for k in range(hook_line + 1, end):

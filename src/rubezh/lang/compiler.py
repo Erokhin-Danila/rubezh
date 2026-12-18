@@ -19,7 +19,7 @@ from .ast import ChainDecl, Match, Pos, RuleNode, SetDecl, Stmt, Table, Value
 from .errors import RbzError
 from .parser import parse
 
-SET_TYPES = ("ipv4_addr", "ipv6_addr", "inet_service")
+SET_TYPES = ("ipv4_addr", "ipv6_addr", "inet_service", "domain")
 APP_CHAIN = "@app"           # служебная цепочка хука connect: правила «app …» из output
 # что можно проверять в момент connect()/sendmsg(): пакета ещё нет, известны только адрес и порт назначения
 APP_OK_FIELDS = ir.APP_FIELDS | {"family", "l4proto", "daddr", "dport"}
@@ -123,6 +123,12 @@ class Compiler:
         self.rs.sets[s.name] = ir.Set(s.name, s.type, els)
 
     def set_elem(self, typ: str, v: Value, where: str) -> str:
+        if typ == "domain":
+            from ..domains import norm
+            n = norm(v.v) if v.kind == "single" and isinstance(v.v, str) else None
+            if not n:
+                raise self.err(f"{where}: «{self.show(v)}» — не имя сайта (тип domain)", v.pos)
+            return n
         if typ == "inet_service":
             if v.kind == "range":
                 lo, hi = v.v
@@ -244,6 +250,8 @@ class Compiler:
                               any_of=True)]
         if sel[0] == "app":
             return self.app_match(m)
+        if sel == ("domain",):
+            return self.domain_match(m)
         name = sel[-1]
         if name in ("iif", "oif", "iifname", "oifname"):
             return self.scalar(m, name[:3], self.iface_num)
@@ -284,6 +292,27 @@ class Compiler:
                 return e.pw_uid if what == "user" else e.gr_gid
             return self.scalar(m, fld, conv)
         return self.scalar(m, "pid", lambda x, p: self.named_num(x, p, {}, "PID", (1 << 32) - 1))
+
+    def domain_match(self, m: Match) -> list:
+        """domain "vk.com" | domain {"a.ru", "b.ru"} | domain @set | domain listed|suspicious|normal.
+        Имя совпадает и с поддоменами («vk.com» — и «m.vk.com»). Срабатывает в output и forward."""
+        v, op = m.value, m.op
+        if op not in FLAG_OPS:
+            raise self.err(f"имя сайта сравнивается только на == и !=, а не {op}", m.pos)
+        pre = [ir.Cmp("domhas", "==", 1)]
+        if v.kind == "single" and isinstance(v.v, str) and "." not in v.v:
+            if v.v not in ir.DOM_CATS:
+                raise self.err(f"domain {v.v}: ожидалось имя сайта в кавычках или категория "
+                               f"({', '.join(ir.DOM_CATS)})", v.pos)
+            return pre + [ir.Cmp("domcat", op, ir.DOM_CATS[v.v])]
+        if v.kind == "ref":
+            s = self.ref(v, "domain")
+            name = s.name
+        elif v.kind == "set":
+            name = self.anon_set("domain", [self.set_elem("domain", x, "анонимный набор") for x in v.v])
+        else:
+            name = self.anon_set("domain", [self.set_elem("domain", v, "domain")])
+        return pre + [ir.InSet("domain", name, op == "!=")]
 
     def addr_match(self, m: Match, ver: int) -> list:
         fld, v, typ = m.sel[1], m.value, "ipv4_addr" if ver == 4 else "ipv6_addr"

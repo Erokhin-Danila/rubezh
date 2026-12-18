@@ -4,21 +4,25 @@ from __future__ import annotations
 
 import collections
 import ipaddress
+import json
 import os
+import re
 import socket
 import subprocess
 import threading
 import time
 
-from . import ct, events, maps
+from . import ct, events, loader, maps
 from .manager import Manager, OpError
+
+MODE_RU = {"driver": "в драйвере", "generic": "общий", "offload": "в карте"}
 
 HOOK_NAMES = ("input", "forward", "output", "connect")
 VERDICT_NAMES = ("accept", "drop", "reject")
 SERIES_POINTS = 60
 SERIES_STEP = 5.0                      # секунд между точками графика
 EVENT_COLS = ("id", "ts", "kind", "hook", "verdict", "prefix", "family", "proto", "src", "sport", "dst",
-              "dport", "ifname", "pid", "uid", "comm", "path")
+              "dport", "ifname", "pid", "uid", "comm", "path", "domain")
 
 
 def hostport(addr: str, port: int, proto: str) -> str:
@@ -34,6 +38,11 @@ class Panel:
         self._last: tuple[int, int] | None = None
         self.lock = threading.Lock()
         self.exporter = None            # export.Exporter (этап 9), если настроен
+        # интерфейсы из настроек службы (этап 15); xdp_ifaces — тот же список, что у attach_missing
+        self.tc_ifaces: list[str] = []
+        self.xdp_ifaces: list[str] = []
+        self.trust = None               # apptrust.AppTrust (этап 17)
+        self.domains = None             # domains.DomainFilter (этап 18)
 
     @property
     def open_maps(self):
@@ -78,12 +87,64 @@ class Panel:
             ex.enabled = False
         return ex.status()
 
+    # ---------- ранний отсев XDP по интерфейсам (этап 15) ----------
+    def xdp_candidates(self, attached: list[str]) -> list[str]:
+        """Интерфейсы, для которых показывается переключатель: из настроек tc и xdp и уже подключённые."""
+        names = list(dict.fromkeys(list(self.tc_ifaces) + list(self.xdp_ifaces) + list(attached)))
+        return [n for n in names if os.path.exists(f"/sys/class/net/{n}") or n in attached]
+
+    def xdp_info(self) -> dict:
+        at = loader.attached()["xdp"]
+        syn_rate = syn_burst = 0
+        drop_bad = True
+        cnt = {"drop_syn": 0, "drop_bl": 0, "drop_bad_n": 0}
+        try:
+            with self.open_maps() as m:
+                c = m.get_config()
+                syn_rate, syn_burst, drop_bad = c.syn_rate, c.syn_burst, bool(c.flags & maps.CFG_DROP_BAD)
+                cnt = {"drop_syn": m.counter(maps.CNT_XDP_DROP_SYN).packets,
+                       "drop_bl": m.counter(maps.CNT_XDP_DROP_BL).packets,
+                       "drop_bad_n": m.counter(maps.CNT_XDP_DROP_BAD).packets}
+        except (OSError, AttributeError):
+            pass
+        return {"ifaces": [{"name": n, "on": n in at, "mode": loader.xdp_mode(n) if n in at else None}
+                           for n in self.xdp_candidates(at)],
+                "syn_rate": syn_rate, "syn_burst": syn_burst, "drop_bad": drop_bad, **cnt}
+
+    def set_xdp(self, iface: str, on: bool, who: str) -> dict:
+        """Подключить/снять XDP на интерфейсе; выбор сохраняется в БД (settings: xdp.ifaces) и действует
+        после перезапуска службы."""
+        at = loader.attached()["xdp"]
+        if iface not in self.xdp_candidates(at):
+            raise OpError(f"интерфейс «{iface}» не найден среди интерфейсов «Рубежа»")
+        with self.lock:
+            if on and iface not in at:
+                try:
+                    mode = loader.attach_xdp(iface)
+                except (OSError, RuntimeError) as e:
+                    raise OpError(f"не удалось подключить XDP к {iface}: {e}") from None
+                self.mgr.store.audit(who, "ранний отсев (XDP)", f"{iface}: включён, режим {MODE_RU.get(mode, mode)}")
+            elif not on and iface in at:
+                try:
+                    loader.detach_xdp(iface)
+                except (OSError, RuntimeError) as e:
+                    raise OpError(f"не удалось снять XDP с {iface}: {e}") from None
+                self.mgr.store.audit(who, "ранний отсев (XDP)", f"{iface}: выключен")
+            if on and iface not in self.xdp_ifaces:
+                self.xdp_ifaces.append(iface)
+            if not on:
+                while iface in self.xdp_ifaces:
+                    self.xdp_ifaces.remove(iface)
+            self.mgr.store.set_setting("xdp.ifaces", json.dumps(list(self.xdp_ifaces)))
+        return self.xdp_info()
+
     def status(self) -> dict:
         s = self.mgr.status()
         s["mode"] = self.mode()
         s["host"] = socket.gethostname()
         s["addrs"] = local_addrs()
         s["export"] = self.exporter.status() if self.exporter else None
+        s["early"] = self.xdp_info()
         return s
 
     # ---------- обзор ----------
@@ -122,6 +183,9 @@ class Panel:
                 nbl = len(m.blacklist_list())
             except (OSError, AttributeError):
                 nbl = 0
+            dom = {"enabled": self._domains().enabled(), "seen": m.counter(maps.CNT_DOM_SEEN).packets,
+                   "blocked": m.counter(maps.CNT_DOM_BLOCK).packets, "waiting": m.counter(maps.CNT_DOM_WAIT).packets,
+                   "quic": m.counter(maps.CNT_QUIC_BLOCK).packets}
         by_hook = collections.Counter(ct.HOOKS.get(c.hook, "?") for c in conns)
         with self.lock:
             series = list(self.series)
@@ -129,7 +193,7 @@ class Panel:
         top = [{"ip": r[0], "n": r[1], "why": r[2] or "правило"} for r in self.db.execute(
             "SELECT src, COUNT(*) n, MAX(prefix) FROM events WHERE ts > ? AND verdict IN ('drop', 'reject') "
             "AND hook != 'connect' GROUP BY src ORDER BY n DESC LIMIT 5", (since,))]
-        return {"hooks": hooks, "xdp": xdp,
+        return {"hooks": hooks, "xdp": xdp, "domains": dom,
                 "ct": {"total": len(conns), "by_hook": {k: by_hook.get(k, 0) for k in ("input", "forward", "output")}},
                 "blacklist": nbl, "series": series, "top": top, "events": self.journal(limit=8)["events"]}
 
@@ -153,7 +217,8 @@ class Panel:
                         "state": c.state, "tcp": ct.TCP_STATES.get(c.tcp_state, "-") if c.proto == 6 else "",
                         "pkts": sum(c.pkts), "bytes": sum(c.bytes),
                         "age": round((now - c.created) / 1e9), "idle": round((now - c.last) / 1e9),
-                        "pid": c.pid, "prog": os.path.basename(path) if path else ""})
+                        "pid": c.pid, "prog": os.path.basename(path) if path else "",
+                        "site": self._domains().name_of(str(c.dst)) if c.hook != 1 else ""})
         return {"conns": out}
 
     # сколько держится отметка «разорвано» (этап 12): за это время стороны получат сброс или бросят попытки
@@ -199,27 +264,158 @@ class Panel:
                              + (f"; {victim} в чёрный список" if block else ""))
         return {"killed": n, "blocked": victim if block else None}
 
-    # ---------- программы ----------
-    def apps(self) -> dict:
-        rows = self.db.execute(
-            "SELECT path, MAX(comm) comm, GROUP_CONCAT(DISTINCT uid) uids, MAX(ts) last, "
-            "SUM(verdict = 'accept') allowed, SUM(verdict != 'accept') blocked "
-            "FROM events WHERE path != '' GROUP BY path ORDER BY last DESC LIMIT 200").fetchall()
-        decs = self.mgr.prompts.decisions()
+    # ---------- сайты (этап 18) ----------
+    def _domains(self):
+        if self.domains is None:
+            from . import domains
+            self.domains = domains.DomainFilter(self.mgr.store, self.open_maps)
+            try:
+                self.domains.load()
+            except OSError:
+                pass
+        return self.domains
+
+    def sites(self) -> dict:
+        return self._domains().inventory()
+
+    def set_sites(self, on: bool, who: str) -> dict:
         try:
-            with self.open_maps() as m:
-                pids = collections.Counter(events.exe_of(c.pid) for c in self._conns(m) if c.pid)
-        except OSError:
-            pids = collections.Counter()
-        out = []
-        for r in rows:
-            d = next((d for d in decs if d["title"].startswith(r["path"] + " (")), None)
-            uids = sorted({int(u) for u in (r["uids"] or "").split(",") if u.strip().isdigit()})
-            out.append({"path": r["path"], "comm": r["comm"], "users": [events.user_of(u) for u in uids],
-                        "last": r["last"], "conns": pids.get(r["path"], 0),
-                        "allowed": r["allowed"] or 0, "blocked": r["blocked"] or 0,
-                        "decision": d["verdict"] if d else None, "decision_id": d["id"] if d else None})
-        return {"apps": out}
+            return self._domains().set_enabled(on, who)
+        except (OSError, RuntimeError) as e:
+            raise OpError(f"фильтр сайтов: {e}") from None
+
+    def site_options(self, who: str, noquic=None, nodoh=None) -> dict:
+        return self._domains().set_options(who, noquic, nodoh)
+
+    def site_trust(self, name: str, action: str, who: str) -> dict:
+        return self._domains().set_exception(name, action, who)
+
+    def site_trust_del(self, eid: int, who: str) -> dict:
+        return self._domains().del_exception(eid, who)
+
+    def site_protect(self, name: str, who: str) -> dict:
+        return self._domains().add_protect(name, who)
+
+    def site_protect_del(self, pid: int, who: str) -> dict:
+        return self._domains().del_protect(pid, who)
+
+    def site_source_add(self, name: str, url: str, fmt: str, who: str) -> dict:
+        return self._domains().add_source(name, url, fmt, who)
+
+    def site_source_toggle(self, sid: int, enabled: bool, who: str) -> dict:
+        return self._domains().toggle_source(sid, enabled, who)
+
+    def site_source_del(self, sid: int, who: str) -> dict:
+        return self._domains().del_source(sid, who)
+
+    def site_update(self, who: str) -> dict:
+        d = self._domains()
+        self.mgr.store.audit(who, "фильтр сайтов: обновление списков", "запущено")
+        return {"started": d.update_async(who), "updating": True}
+
+    def site_import(self, name: str, text: str, who: str) -> dict:
+        return self._domains().import_list(name, text, who)
+
+    def site_check(self, name: str) -> dict:
+        return self._domains().check(name)
+
+    # ---------- программы (этап 17) ----------
+    def _trust(self):
+        if self.trust is None:
+            from . import apptrust
+            self.trust = apptrust.AppTrust(self.mgr.store, self.open_maps,
+                                           cgroup_on=lambda: bool(loader.attached()["cgroup"]))
+        return self.trust
+
+    def apps_ctl(self) -> dict:
+        """Состояние раздела «Приложения»: фильтр программ, режим работы (он решает судьбу незнакомых)."""
+        on = bool(loader.attached()["cgroup"])
+        return {"cgroup": on, "mode": self.mode(), "source": "connect" if on else "ss",
+                "trusted": self._trust().last_reconcile}
+
+    def apps(self) -> dict:
+        t = self._trust()
+        items = t.inventory()
+        cur = self.mgr.store.current()
+        text = cur["text"] if cur else ""
+        dom = self._domains()
+        for a in items:
+            a["rule"] = f'app path "{a["path"]}"' in text
+            for x in a.get("dests") or []:
+                x["site"] = dom.name_of(x.get("dst", ""))     # этап 18: имя сайта по адресу, если известно
+        return {"apps": items, **self.apps_ctl(), "exceptions": t.exceptions(),
+                "modified": sum(a["origin"] == "modified" for a in items)}
+
+    def set_cgroup(self, on: bool, who: str) -> dict:
+        """Фильтр программ (cgroup connect/sendmsg): включить/выключить; выбор хранится в БД
+        (settings: cgroup.enabled) и действует после перезапуска службы. Перед включением служба записывает
+        решения для программ из пакетов — чтобы они не попали в «незнакомые»."""
+        with self.lock:
+            at = bool(loader.attached()["cgroup"])
+            if on and not at:
+                t = self._trust()
+                t.reconcile()
+                try:
+                    loader.attach_cgroup()
+                except (OSError, RuntimeError) as e:
+                    raise OpError(f"не удалось подключить фильтр программ: {e}") from None
+                r = t.last_reconcile
+                self.mgr.store.audit(who, "фильтр программ (cgroup)",
+                                     f"включён: из пакетов разрешено {r.get('allow', 0)}, запрещено изменённых "
+                                     f"{r.get('deny', 0)}; незнакомые — по режиму работы ({self.mode()})")
+                self.mgr.prompts.restore()
+            elif not on and at:
+                try:
+                    loader.detach_cgroup()
+                except (OSError, RuntimeError) as e:
+                    raise OpError(f"не удалось снять фильтр программ: {e}") from None
+                self.mgr.store.audit(who, "фильтр программ (cgroup)", "выключен: правила app … не действуют")
+            self.mgr.store.set_setting("cgroup.enabled", "1" if on else "0")
+        return self.apps_ctl()
+
+    def _apply_lines(self, add: list[str], who: str = "", comment: str = "") -> dict | None:
+        """Добавить строки в начало цепочки output и применить с подтверждением за 60 с. None — уже есть."""
+        from .rulegen import DuplicateRule, insert_rule
+        cur = self.mgr.store.current()
+        text = cur["text"] if cur else ""
+        try:
+            new, _ = insert_rule(text, "output", add, "top")
+        except DuplicateRule:
+            return None
+        return self.mgr.apply_text(new, "приложения", who, 60, comment)
+
+    def set_app_trust(self, scope: str, value: str, action: str, who: str) -> dict:
+        return self._trust().set_exception(scope, value, action, who)
+
+    def del_app_trust(self, eid: int, who: str) -> dict:
+        return self._trust().del_exception(eid, who)
+
+    def app_rules(self, items: list, who: str) -> dict:
+        """«Обучение → правила»: [{path|user, action: accept|drop}] → строки app path/app user в output,
+        применение с подтверждением за 60 с."""
+        lines = []
+        for it in items:
+            act = it.get("action")
+            if act not in ("accept", "drop"):
+                raise ValueError("действие: accept или drop")
+            if it.get("user"):
+                u = str(it["user"])
+                if not re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,31}", u):
+                    raise ValueError(f"недопустимое имя пользователя: {u}")
+                lines.append(f'app user "{u}" {act}')
+                continue
+            p = str(it.get("path") or "")
+            if not p.startswith("/") or any(c in p for c in '"\\\n') or len(p) > 1024:
+                raise ValueError(f"недопустимый путь: {p}")
+            if not os.path.exists(p):
+                raise ValueError(f"файла {p} нет — правило по программе нельзя создать")
+            lines.append(f'app path "{p}" {act}')
+        if not lines:
+            raise ValueError("не выбрано ни одной программы")
+        res = self._apply_lines(lines, who, f"правила для программ: {len(lines)}")
+        if res is None:
+            raise OpError("такие правила уже есть")
+        return {**res, "lines": lines}
 
     # ---------- чёрный список ----------
     def blacklist(self) -> dict:
@@ -263,8 +459,8 @@ class Panel:
             args.append(hook)
         if q:
             like = f"%{q}%"
-            sql += " AND (src LIKE ? OR dst LIKE ? OR prefix LIKE ? OR comm LIKE ? OR path LIKE ?)"
-            args += [like] * 5
+            sql += " AND (src LIKE ? OR dst LIKE ? OR prefix LIKE ? OR comm LIKE ? OR path LIKE ? OR domain LIKE ?)"
+            args += [like] * 6
         sql += " ORDER BY id DESC LIMIT ?"
         args.append(max(1, min(int(limit), 2000)))
         return {"events": [{k: r[k] for k in EVENT_COLS} for r in self.db.execute(sql, args)]}

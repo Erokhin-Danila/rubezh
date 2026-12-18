@@ -10,9 +10,9 @@ import threading
 import time
 from typing import Callable
 
-from . import codegen, loader, txn
+from . import codegen, ir, loader, txn
 from .lang import RbzError
-from .lang.compiler import Compiled, compile_text, default_ifindex
+from .lang.compiler import APP_CHAIN, Compiled, compile_text, default_ifindex
 from .lang.optimizer import analyze
 from .lang.parser import Parser
 from .lang.printer import fmt_chain, fmt_table
@@ -23,6 +23,23 @@ EMPTY = "table inet rubezh {\n}\n"
 
 
 IF_MISSING = 0xFFFFFFFF      # номер «нет такого интерфейса»: ifindex ядра никогда не бывает таким
+
+
+APP_DEFAULT_TEXT = "app unknown ask  # неявно: незнакомые программы — по режиму работы"
+
+
+def add_app_default(c: Compiled) -> None:
+    """Этап 17: в конец служебной цепочки @app (хук connect) — неявное «app unknown ask». Программы с решением
+    «разрешить» (из пакетов, по запросу, по исключению) «знакомы» и проходят по политике accept; остальные —
+    по режиму работы: обучение — пропуск и запись, интерактивный — запрос, строгий — запрет. Действует, только
+    когда включён фильтр программ (cgroup): без него цепочка @app не исполняется. Пустой набор правил (flush,
+    откат «правил не было») остаётся пустым: правил нет — пропускается всё."""
+    if not c.ruleset.chains:
+        return
+    ch = c.ruleset.chains.get(APP_CHAIN)
+    if ch is None:
+        ch = c.ruleset.chains[APP_CHAIN] = ir.Chain(APP_CHAIN, "connect", "accept")
+    ch.rules.append(ir.Rule([ir.Cmp("appknown", "==", 0), ir.Verdict("ask")], text=APP_DEFAULT_TEXT))
 
 
 def _iface_exists(resolve: Callable[[str], int], name: str) -> bool:
@@ -60,6 +77,7 @@ class Manager:
         """lenient — для восстановления сохранённых версий; при применении нового текста отсутствующий
         интерфейс — ошибка (как в nft: ловит опечатки)."""
         c = compile_text(text, src, self._lenient if lenient else self.ifindex)
+        add_app_default(c)
         if handles:
             for name, ch in c.table.chains.items():
                 hs = handles.get(name, [])
@@ -296,6 +314,17 @@ class Manager:
             prog = self._to_kernel(c, f"интерфейс появился: версия {a['id']}", a["id"])
             return {"version": a["id"], "gen": prog.gen, "appeared": sorted(was - self.missing_ifaces),
                     "missing": sorted(self.missing_ifaces)}
+
+    def recompile(self, why: str) -> dict | None:
+        """Перекомпилировать действующую версию (этап 17: после обновления пакетов у программ из правил
+        «app path» новые inode). Новой версии в истории не создаётся; при ожидающей подтверждения — пропуск."""
+        with self.lock:
+            a = self.store.active()
+            if not a or self.store.pending():
+                return None
+            c = self.compile(a["text"], f"версия {a['id']}", a["handles"], lenient=True)
+            prog = self._to_kernel(c, f"{why}: версия {a['id']}", a["id"])
+            return {"version": a["id"], "gen": prog.gen}
 
     # ---------- показ ----------
     def listing(self, chain: str | None = None, handles: bool = False) -> dict:

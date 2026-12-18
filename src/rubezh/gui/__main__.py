@@ -130,7 +130,7 @@ def env_login(args) -> tuple | None:
 
 
 def make_screenshots(app: QApplication, out_dir: str, live: tuple | None = None) -> list[str]:
-    """Служебный режим: каждый из 8 разделов → DIR/<раздел>.png, окно 1280×800. По умолчанию — демо-данные,
+    """Служебный режим: каждый из 9 разделов → DIR/<раздел>.png, окно 1280×800. По умолчанию — демо-данные,
     с live=(клиент, me) — живые данные службы."""
     os.makedirs(out_dir, exist_ok=True)
     if live:
