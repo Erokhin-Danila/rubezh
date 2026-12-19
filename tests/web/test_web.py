@@ -594,6 +594,20 @@ def test_domains_api(env, tmp_path):
         assert o.req("POST", path, body)[0] == 403, path
 
 
+def test_critical_deny_409_and_analysis(env):
+    """0.19.1: запрет интерпретатора без подтверждения — 409 с причиной; /api/rules отдаёт analysis."""
+    srv, mgr, a, fm, st = env
+    ad = Client(srv)
+    ad.login("admin", "admin-pass-1")
+    s, r = ad.req("POST", "/api/verdicts", {"kind": "app", "object": "/usr/bin/python3", "action": "deny"})
+    assert s == 409 and "интерпретатор" in r["confirm"] and r["error"].startswith("нужно подтверждение")
+    s, r = ad.req("POST", "/api/verdicts", {"kind": "app", "object": "/usr/bin/python3", "action": "deny",
+                                            "confirm": True})
+    assert s == 200 and r["action"] == "deny"
+    s, rules = ad.req("GET", "/api/rules")
+    assert s == 200 and isinstance(rules["analysis"], list)
+
+
 def test_verdicts_api(env):
     """Этап 20: /api/verdicts — решения вручную, «по режиму работы», удаление, права; настройки истечения."""
     srv, mgr, a, fm, st = env

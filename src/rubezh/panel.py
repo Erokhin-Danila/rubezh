@@ -31,6 +31,14 @@ def hostport(addr: str, port: int, proto: str) -> str:
     return f"[{addr}]:{port}" if ":" in addr else f"{addr}:{port}"
 
 
+class NeedConfirm(ValueError):
+    """Запрет программы, которая нужна многим (интерпретатор, системный компонент): нужно подтверждение."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"нужно подтверждение: {reason}")
+        self.reason = reason
+
+
 class Panel:
     def __init__(self, mgr: Manager):
         self.mgr = mgr
@@ -514,6 +522,11 @@ class Panel:
         if self._admin_only(kind, scope or "path", action) and role != "admin":
             raise PermissionError(self.ADMIN_ONLY)
         ttl = float(b.get("ttl") or 0)
+        if kind == "app" and action == "deny" and not b.get("confirm"):
+            from .apptrust import critical
+            why = critical(str(b.get("object", ""))) if (scope or "path") == "path" else ""
+            if why:
+                raise NeedConfirm(why)
         if action == "mode":                         # «по режиму работы» — снять решение
             sc, obj = self.mgr.verdicts.normalize(kind, scope, str(b.get("object", "")))
             v = self.mgr.verdicts.find(kind, obj, sc)
@@ -540,7 +553,8 @@ class Panel:
         with self.mgr.verdicts.batch(who):
             for it in items:
                 try:
-                    done.append(self.verdict_put({**it, "action": b.get("action"), "ttl": b.get("ttl")}, who, role))
+                    done.append(self.verdict_put({**it, "action": b.get("action"), "ttl": b.get("ttl"),
+                                                  "confirm": b.get("confirm")}, who, role))
                 except (ValueError, KeyError, PermissionError) as e:
                     errors.append({"object": it.get("object"), "error": str(e.args[0] if e.args else e)})
         return {"done": done, "errors": errors}

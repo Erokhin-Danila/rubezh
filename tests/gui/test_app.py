@@ -368,6 +368,212 @@ def test_rules_check_apply_rollback(app):
     close(win)
 
 
+def test_rules_analyzer_summary_text():
+    from rubezh.gui.pages.rules import analysis_items, analysis_summary
+    err, info = {"level": "error"}, {"level": "info"}
+    assert analysis_summary([err, info]) == "Анализатор: 1 ошибка · 1 к сведению"
+    assert analysis_summary([info, info, info]) == "Анализатор: 3 к сведению"
+    assert analysis_summary([err] * 2) == "Анализатор: 2 ошибки"
+    assert analysis_summary([err] * 5 + [info]) == "Анализатор: 5 ошибок · 1 к сведению"
+    assert analysis_summary([err] * 21) == "Анализатор: 21 ошибка" and analysis_summary([err] * 11) == "Анализатор: 11 ошибок"
+    # старая служба: только warnings — они становятся пунктами-ошибками
+    old = analysis_items({"warnings": ["Правило input №8 никогда не сработает"]})
+    assert len(old) == 1 and old[0]["level"] == "error" and old[0]["title"].startswith("Правило input №8")
+    assert analysis_items({}) == [] and analysis_items({"analysis": [], "warnings": ["x"]}) == []
+
+
+def test_rules_analyzer_is_compact_and_keeps_state(app):
+    from rubezh.gui.pages.rules import AnalysisItem
+    win = open_window()
+    rl = open_section(win, "rules")
+    wait_until(lambda: rl.data is not None and rl.an_box.isVisibleTo(rl))
+    assert rl.an_btn.text() == "Анализатор: 1 ошибка · 1 к сведению ▸"             # свёрнут: одна строка
+    assert not rl.an_card.isVisibleTo(rl) and rl.diag_card.isHidden()
+    assert rl.an_btn.property("tone") == "warn" and COLORS["warn"] in rl.an_btn.styleSheet()
+    rl.an_btn.click()
+    assert rl.an_card.isVisibleTo(rl) and rl.an_btn.text() == "Анализатор: 1 ошибка · 1 к сведению ▾"
+    items = rl.an_card.findChildren(AnalysisItem)
+    assert len(items) == 2
+    labels = [lb.text() for lb in items[0].findChildren(type(rl.summary))]
+    assert "▲" in labels and "Правило input №8 никогда не сработает" in labels
+    assert all(lb.wordWrap() for lb in items[0].findChildren(type(rl.summary)) if len(lb.text()) > 3)
+    assert "ⓘ" in [lb.text() for lb in items[1].findChildren(type(rl.summary))]
+    # обновление раздела не сворачивает список
+    rl.refresh()
+    wait_until(lambda: not rl.loading)
+    QTest.qWait(50)
+    assert rl.an_card.isVisibleTo(rl) and len(rl.an_card.findChildren(AnalysisItem)) == 2
+    # нажатие на пункт-ошибку: вкладка цепочки input и выделенная строка с handle 10
+    rl.view.set_value("text", True)
+    items[0].clicked.emit()
+    assert rl.view.value == "struct" and rl.chain == "input" and rl.stack.currentIndex() == 0
+    assert rl.rules_table.selected_key() == ("input", "10")
+    rl.an_btn.click()                                                              # повторное нажатие сворачивает
+    assert not rl.an_card.isVisibleTo(rl) and rl.an_btn.text().endswith("▸")
+    close(win)
+
+
+def test_rules_analyzer_neutral_when_only_info(app):
+    win = open_window()
+    rl = open_section(win, "rules")
+    wait_until(lambda: rl.data is not None)
+    info = [i for i in rl.data["analysis"] if i["level"] == "info"]
+    assert len(info) == 1 and "203.0.113.231" in info[0]["text"] and "нет решения за 120 с, запрос №11" in info[0]["text"]
+    rl.data = dict(rl.data, analysis=info)
+    rl.render_analysis()
+    assert rl.an_btn.text() == "Анализатор: 1 к сведению ▸" and rl.an_btn.property("tone") == "neutral"
+    assert COLORS["warn"] not in rl.an_btn.styleSheet() and COLORS["muted"] in rl.an_btn.styleSheet()
+    rl.data = dict(rl.data, analysis=[])                                           # пунктов нет — строки нет совсем
+    rl.render_analysis()
+    assert rl.an_box.isHidden()
+    rl.data = dict(rl.data, analysis=None, warnings=["Правило input №8 никогда не сработает"])    # старая служба
+    rl.render_analysis()
+    assert rl.an_btn.text() == "Анализатор: 1 ошибка ▸" and rl.an_btn.property("tone") == "warn"
+    close(win)
+
+
+def test_rules_analyzer_unban_and_open(app, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox, QPushButton
+    from rubezh.gui.pages.rules import UNBAN_ASK
+    win = open_window()
+    c = win.client
+    rl = open_section(win, "rules")
+    wait_until(lambda: rl.data is not None and rl.an_box.isVisibleTo(rl))
+    rl.an_btn.click()
+    buttons = lambda: [b.text() for b in rl.an_card.findChildren(QPushButton)]     # noqa: E731
+    assert buttons() == ["Снять запрет", "Открыть в чёрном списке"]
+    asked, notes = [], []
+    monkeypatch.setattr(win, "notify", lambda text, kind="ok", *a, **k: notes.append(text))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or QMessageBox.StandardButton.No)
+    next(b for b in rl.an_card.findChildren(QPushButton) if b.text() == "Снять запрет").click()
+    QTest.qWait(100)
+    assert asked == [UNBAN_ASK] and c._find("address", "", "203.0.113.231") is not None      # отказ — запрет на месте
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or QMessageBox.StandardButton.Yes)
+    next(b for b in rl.an_card.findChildren(QPushButton) if b.text() == "Снять запрет").click()
+    wait_until(lambda: c._find("address", "", "203.0.113.231") is None)
+    wait_until(lambda: rl.an_btn.text() == "Анализатор: 1 ошибка ▾")                # пункт «к сведению» исчез, список открыт
+    assert "Запрет снят" in notes and buttons() == []
+    assert not any(i["level"] == "info" for i in c.rules()["analysis"])
+    rl.data = dict(rl.data, analysis=[{"level": "info", "title": "t", "text": "x", "chain": "", "handle": None,
+                                       "actions": [{"action": "open", "section": "blacklist",
+                                                    "label": "Открыть в чёрном списке"}]}])
+    rl.an_sig = None
+    rl.render_analysis()
+    next(b for b in rl.an_card.findChildren(QPushButton) if b.text() == "Открыть в чёрном списке").click()
+    assert win.current == "blacklist"
+    close(win)
+
+
+def test_rules_analyzer_viewer_has_no_buttons(app):
+    from PyQt6.QtWidgets import QPushButton
+    win = open_window(role="viewer")
+    rl = open_section(win, "rules")
+    wait_until(lambda: rl.data is not None and rl.an_box.isVisibleTo(rl))
+    rl.an_btn.click()
+    assert rl.an_card.isVisibleTo(rl) and rl.an_card.findChildren(QPushButton) == []
+    assert "203.0.113.231" in " ".join(lb.text() for lb in rl.an_card.findChildren(type(rl.summary)))     # текст виден
+    close(win)
+
+
+def test_apps_critical_mark_and_confirmation(app, monkeypatch):
+    from rubezh.gui.pages import apps as apps_page
+    win = open_window()
+    c = win.client
+    ap = open_section(win, "apps")
+    wait_until(lambda: len(ap.table.keys) == 13)
+    rows = {k: i for i, k in enumerate(ap.table.keys)}
+    py = ap.table.item(rows["/usr/bin/python3.12"], 0)
+    assert py.text() == "⚠ python3.12" and "интерпретатор" in py.toolTip()
+    assert ap.table.item(rows["/usr/lib/systemd/systemd-resolved"], 0).toolTip().rstrip().endswith("перестанут открываться сайты по именам")
+    assert ap.table.item(rows["/usr/bin/curl"], 0).text() == "curl"                     # обычная программа — без пометки
+    asked = []
+    answer = [False]
+    monkeypatch.setattr(apps_page, "confirm_critical", lambda parent, lines: asked.append(lines) or answer[0])
+    # обычная программа — без вопроса
+    ap.table.select_keys(["/usr/bin/curl"])
+    ap.b_deny.click()
+    wait_until(lambda: c._find("app", "path", "/usr/bin/curl"))
+    assert asked == []
+    # важная: отказ — решение не меняется
+    ap.table.select_keys(["/usr/bin/python3.12", "/usr/lib/systemd/systemd-resolved"])
+    ap.b_deny.click()
+    QTest.qWait(150)
+    worker.wait_idle()
+    assert len(asked) == 1 and len(asked[0]) == 2 and asked[0][0].startswith("python3.12 — интерпретатор")
+    assert asked[0][1].startswith("systemd-resolved — системный компонент")
+    assert c._find("app", "path", "/usr/bin/python3.12")["action"] == "ask"
+    assert c._find("app", "path", "/usr/lib/systemd/systemd-resolved") is None
+    # согласие — запрещены
+    answer[0] = True
+    ap.b_deny.click()
+    wait_until(lambda: c._find("app", "path", "/usr/bin/python3.12")["action"] == "deny")
+    assert c._find("app", "path", "/usr/lib/systemd/systemd-resolved")["action"] == "deny" and len(asked) == 2
+    # «Разрешить» важной программы вопроса не вызывает
+    ap.table.select_keys(["/usr/bin/python3.12"])
+    ap.b_allow.click()
+    wait_until(lambda: c._find("app", "path", "/usr/bin/python3.12")["action"] == "allow")
+    assert len(asked) == 2
+    close(win)
+
+
+def test_apps_send_handles_service_confirm_replies(app, monkeypatch):
+    """Служба может ответить пунктом «нужно подтверждение» (verdicts/many) или HTTP 409 с полем confirm."""
+    from rubezh.gui.pages import apps as apps_page
+    win = open_window()
+    c = win.client
+    ap = open_section(win, "apps")
+    wait_until(lambda: len(ap.table.keys) == 13)
+    item = [{"kind": "app", "scope": "path", "object": "/usr/bin/python3.12"}]
+    asked, answer = [], [False]
+    monkeypatch.setattr(apps_page, "confirm_critical", lambda parent, lines: asked.append(lines) or answer[0])
+    ap.send("deny", item)                                                  # без confirm: ошибка в errors → вопрос
+    QTest.qWait(150)
+    worker.wait_idle()
+    assert len(asked) == 1 and asked[0][0].startswith("python3.12 — интерпретатор")
+    assert c._find("app", "path", "/usr/bin/python3.12")["action"] == "ask"
+    answer[0] = True
+    ap.send("deny", item)
+    wait_until(lambda: c._find("app", "path", "/usr/bin/python3.12")["action"] == "deny")
+    assert len(asked) == 2
+    real, calls = c.verdict_many, []
+
+    def many(action, items, ttl=None, confirm=False):
+        calls.append(confirm)
+        if not confirm:
+            raise ApiError(409, "нужно подтверждение: python3.12 — интерпретатор", {"confirm": "python3.12 — интерпретатор"})
+        return real(action, items, ttl, confirm)
+    monkeypatch.setattr(c, "verdict_many", many)
+    ap.send("deny", item)                                                  # 409 с confirm: вопрос и повтор с confirm
+    wait_until(lambda: calls == [False, True])
+    worker.wait_idle()
+    assert len(asked) == 3 and asked[2][0].startswith("python3.12 — интерпретатор")
+    answer[0] = False
+    ap.send("deny", item)                                                  # отказ — повтора нет
+    QTest.qWait(150)
+    worker.wait_idle()
+    assert calls == [False, True, False] and len(asked) == 4
+    close(win)
+
+
+def test_demo_critical_apps_need_confirm(app):
+    c = demo()
+    c.login("dorlov", "")
+    crit = {a["path"]: a["critical"] for a in c.apps()["apps"]}
+    assert crit["/usr/bin/python3.12"].startswith("python3.12 — интерпретатор") and "rubezh-gui" in crit["/usr/bin/python3.12"]
+    assert crit["/usr/lib/systemd/systemd-resolved"].startswith("systemd-resolved — системный компонент")
+    assert crit["/usr/bin/curl"] == ""
+    with pytest.raises(ApiError) as e:
+        c.verdict_put("app", "/usr/bin/python3.12", "deny")
+    assert e.value.status == 409 and e.value.data["confirm"] == crit["/usr/bin/python3.12"]
+    assert e.value.message.startswith("нужно подтверждение: ")
+    many = c.verdict_many("deny", [{"kind": "app", "object": "/usr/bin/python3.12"},
+                                   {"kind": "app", "object": "/usr/bin/curl"}])
+    assert [d["verdict"]["object"] for d in many["done"]] == ["/usr/bin/curl"]
+    assert many["errors"][0]["object"] == "/usr/bin/python3.12" and many["errors"][0]["error"].startswith("нужно подтверждение")
+    assert c.verdict_put("app", "/usr/bin/python3.12", "deny", confirm=True)["verdict"]["action"] == "deny"
+    assert c.verdict_put("app", "/usr/bin/python3.12", "allow")["verdict"]["action"] == "allow"
+
+
 def test_journal_filters_and_incremental(app):
     win = open_window()
     jr = open_section(win, "journal")

@@ -623,7 +623,7 @@ function ovTop() {
 /* =====================================================================
    Раздел «Правила»
    ===================================================================== */
-const RL = { view: 'struct', chain: null, data: null, dirty: false, draft: '', loadedVer: null, hist: false, check: null, err: null, goto: null };
+const RL = { view: 'struct', chain: null, data: null, dirty: false, draft: '', loadedVer: null, hist: false, check: null, err: null, goto: null, an: false, hl: null };
 const RULE_KEYS = new Set(['iifname', 'oifname', 'iif', 'oif', 'ip', 'ip6', 'tcp', 'udp', 'icmp', 'icmpv6', 'ct', 'meta', 'limit', 'app', 'ether', 'vlan', 'sctp', 'fib', 'socket', 'log', 'mark', 'meter', 'frag']);
 const VERBS = new Set(['accept', 'drop', 'reject', 'ask', 'jump', 'goto', 'return', 'continue']);
 
@@ -780,12 +780,55 @@ function rlRender(light) {
   const conflict = RL.dirty && RL.loadedVer != null && d.version !== RL.loadedVer;
   setHtml($('#rl-notice'), conflict ? `<div class="notice" role="status">${SVG_WARN}<div class="body"><strong>На сервере появилась новая версия правил v${esc(d.version)}.</strong><span class="muted">Ваши правки не потеряны и не перезаписаны.</span></div><button type="button" class="btn btn-sm" data-act="rl-reload" style="margin-left:auto">Загрузить версию с сервера</button></div>` : '');
   rlSummary();
-  const W = asList(d.warnings);
-  setHtml($('#rl-warn'), W.length ? `<div class="notice" role="status">${SVG_WARN}<div class="body"><strong>Анализатор правил: предупреждений — ${W.length}</strong><ul>${W.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div></div>` : '');
+  setHtml($('#rl-warn'), rlAnalysis(d));
   setHtml($('#rl-struct'), rlStruct(d));
   setHtml($('#rl-histbox'), rlHistory(d));
   setHtml($('#rl-managed'), rlManaged(d));
 }
+
+/* Анализатор правил: одна строка «Анализатор: 1 ошибка · 1 к сведению ▸»; список раскрывается по нажатию и не сворачивается
+   при обновлении раздела (RL.an). Служба присылает analysis; у старой службы — только warnings (пункты-ошибки). */
+const RL_AN_UNBAN = 'Решение будет удалено везде: в чёрном списке, правилах и разделах.';
+function rlAnItems(d) {
+  if (Array.isArray(d.analysis)) return d.analysis.filter(i => i && typeof i === 'object');
+  return asList(d.warnings).map(w => ({ level: 'error', title: String(w), text: '', chain: '', handle: null, line: 0, rule: '', actions: [] }));
+}
+function rlAnalysis(d) {
+  const items = rlAnItems(d);
+  if (!items.length) return '';
+  const errs = items.filter(i => i.level === 'error').length, info = items.length - errs;
+  const sum = 'Анализатор: ' + [errs ? `${errs} ${plural(errs, 'ошибка', 'ошибки', 'ошибок')}` : '', info ? `${info} к сведению` : ''].filter(Boolean).join(' · ');
+  const acts = can('ops');
+  const row = i => {
+    const err = i.level === 'error', go = i.chain && i.handle != null;
+    const mark = err ? '<span class="an-mark c-warn" aria-hidden="true">▲</span>' : '<span class="an-mark muted" aria-hidden="true">ⓘ</span>';
+    const main = `${mark}<div class="an-body"><strong>${esc(i.title || '')}</strong>${i.text ? `<span class="an-text muted">${esc(i.text)}</span>` : ''}</div>`;
+    const btns = acts ? asList(i.actions).map(a => `<button type="button" class="btn btn-sm" data-act="rl-an-act" data-kind="${esc(a.action)}" data-id="${a.id == null ? '' : esc(a.id)}" data-section="${esc(a.section || '')}">${esc(a.label || (a.action === 'verdict_del' ? 'Снять запрет' : 'Открыть'))}</button>`).join('') : '';
+    return `<li class="an-item an-${err ? 'error' : 'info'}"><div class="an-main${go ? ' an-go' : ''}"${go ? ` role="button" tabindex="0" title="Показать правило в таблице" data-act="rl-an-goto" data-chain="${esc(i.chain)}" data-handle="${esc(i.handle)}"` : ''}>${main}</div>${btns ? `<div class="an-acts">${btns}</div>` : ''}</li>`;
+  };
+  return `<div class="an"><button type="button" class="an-btn ${errs ? 'an-btn-warn' : ''}" data-act="rl-an" aria-expanded="${RL.an}" aria-controls="rl-an-list"><span>${esc(sum)}</span> <span aria-hidden="true">${RL.an ? '▾' : '▸'}</span></button>
+    <ul id="rl-an-list" class="an-list" ${RL.an ? '' : 'hidden'}>${items.map(row).join('')}</ul></div>`;
+}
+ACT['rl-an'] = () => { RL.an = !RL.an; setHtml($('#rl-warn'), rlAnalysis(RL.data)); };
+/* нажатие на пункт: вкладка его цепочки и выделенная строка с этим handle */
+ACT['rl-an-goto'] = el => {
+  const chain = el.dataset.chain, handle = el.dataset.handle;
+  if (!RL.data || !parseListing(RL.data.listing).some(c => c.name === chain)) return;
+  RL.view = 'struct'; rlViews(); RL.chain = chain; RL.hl = handle;
+  setHtml($('#rl-struct'), rlStruct(RL.data));
+  const tr = $$('#rl-struct tbody tr[data-handle]').find(t => t.dataset.handle === handle);
+  if (tr) tr.scrollIntoView({ block: 'center', behavior: 'smooth' });
+};
+document.addEventListener('keydown', e => {                       // пункт анализатора — «кнопка» и для клавиатуры
+  const t = e.target;
+  if ((e.key === 'Enter' || e.key === ' ') && t.matches && t.matches('.an-go[data-act]')) { e.preventDefault(); t.click(); }
+});
+ACT['rl-an-act'] = async el => {
+  if (el.dataset.kind === 'open') { location.hash = '#' + (el.dataset.section || 'blacklist'); return; }
+  if (el.dataset.kind === 'verdict_del' && el.dataset.id) {
+    if (await verdictDel(el.dataset.id, RL_AN_UNBAN, 'Запрет снят')) { await refreshStatus(); await SEC.rules.refresh(); }
+  }
+};
 
 /* блок «Решения — управляется Рубежом»: только чтение; снять решение можно кнопкой «Снять» */
 const MANAGED_NOTE = 'Запреты из «Запросов», «Чёрного списка», «Приложений» и «Сайтов» автоматически попадают сюда и в карты ядра; правится в тех разделах.';
@@ -833,7 +876,7 @@ function rlStruct(d) {
     }
     return `<td class="num" style="color:${r.pkts === 0 ? '#E7ECF2' : '#9AA7B6'}" ${r.pkts === 0 ? 'title="Правило ещё не срабатывало"' : ''}>${r.pkts == null ? '—' : fmtNum(r.pkts)}</td>`;
   };
-  const rows = ch.rules.map((r, i) => `<tr>
+  const rows = ch.rules.map((r, i) => `<tr${r.handle != null ? ` data-handle="${esc(r.handle)}"` : ''} aria-selected="${r.handle != null && String(r.handle) === String(RL.hl)}">
       <td class="num muted" style="text-align:left">${esc(r.handle != null ? r.handle : i + 1)}</td>
       <td>${cond(r)}</td>
       <td>${ruleVerdict(r)}</td>
@@ -901,7 +944,7 @@ ACT['rl-del-go'] = async () => {
   toast('Правило ' + d.handle + ' удалено из ' + d.chain + '. Подтвердите изменение в течение 60 с.', 'ok');
   await refreshStatus(); await SEC.rules.refresh();
 };
-ACT['rl-chain'] = el => { RL.chain = el.dataset.chain; rlRender(true); setHtml($('#rl-struct'), rlStruct(RL.data)); };
+ACT['rl-chain'] = el => { RL.chain = el.dataset.chain; RL.hl = null; rlRender(true); setHtml($('#rl-struct'), rlStruct(RL.data)); };
 
 const HIST_ST = { active: 'активна', old: 'прежняя', pending: 'ждёт подтверждения', superseded: 'заменена', rolled_back: 'откатана', reverted: 'откатана', rejected: 'отклонена', failed: 'не применена' };
 function rlHistory(d) {
@@ -1323,7 +1366,8 @@ async function verdictDel(id, ask = UNDO_ASK, done = 'Решение удале�
   toast(done, 'ok');
   return true;
 }
-const verdictMany = (action, items) => post('/api/verdicts/many', { action, items });
+/* confirm — подтверждение запрета важных программ (интерпретатор, системный компонент): без него служба их не запретит */
+const verdictMany = (action, items, confirm = false) => post('/api/verdicts/many', confirm ? { action, items, confirm: true } : { action, items });
 /* итог массового решения: «Запрещено: 3, ошибок: 1 — текст первой ошибки» */
 function verdictText(r, word) {
   const done = asList(r && r.done), errs = asList(r && r.errors);
@@ -1412,9 +1456,9 @@ function apRender() {
     ${b('ask', '', '<span aria-hidden="true">◆</span> Спросить', askTip, askOff)}${b('mode', '', '<span aria-hidden="true">○</span> По режиму работы', tip ? tip : 'Снять решение: программа обрабатывается по происхождению и режиму работы', off)}</span>`);
   setHtml($('#ap-body'), `<table class="tbl t-min-1000"><thead><tr><th scope="col" style="width:44px"><input type="checkbox" data-f="ap-all" aria-label="Выделить все показанные программы"${allOn ? ' checked' : ''}${shown.length ? '' : ' disabled'}></th><th scope="col">Название</th><th scope="col">Пакет</th><th scope="col">Происхождение</th><th scope="col">Состояние</th><th scope="col">Последняя активность</th><th scope="col">Куда</th></tr></thead>
     <tbody>${shown.map(a => {
-      const on = AP.sel.has(a.path), tipRow = [a.path, a.desc].filter(Boolean).join('\n');
+      const on = AP.sel.has(a.path), tipRow = [a.path, a.desc, a.critical ? '⚠ ' + a.critical : ''].filter(Boolean).join('\n');
       return `<tr data-id="${esc(a.path)}" aria-selected="${on}"><td><input type="checkbox" data-f="ap-row" data-id="${esc(a.path)}" aria-label="Выделить программу ${esc(apName(a))}"${on ? ' checked' : ''}></td>
-        <td title="${esc(tipRow)}"><div style="display:flex;flex-direction:column;line-height:1.3;min-width:0"><b>${esc(apName(a))}</b>${a.desc ? `<span class="muted xs">${esc(a.desc)}</span>` : ''}</div></td>
+        <td title="${esc(tipRow)}"><div style="display:flex;flex-direction:column;line-height:1.3;min-width:0"><b>${a.critical ? '<span class="c-warn" aria-label="Важная программа: запрет спросит подтверждение">⚠</span> ' : ''}${esc(apName(a))}</b>${a.desc ? `<span class="muted xs">${esc(a.desc)}</span>` : ''}</div></td>
         <td class="m xs">${esc(a.pkg || '—')}</td><td>${apOriginHtml(a)}</td><td>${apStateHtml(a)}</td>
         <td class="muted nowrap">${esc(a.last ? fmtDT(a.last) : '—')}</td><td class="m xs wrap-any" title="${esc(apDests(a, 6))}">${esc(apDests(a))}</td></tr>`;
     }).join('') || `<tr><td colspan="7" class="empty">${all.length ? 'Нет программ по фильтру.' : 'Программы ещё не выходили в сеть.'}</td></tr>`}</tbody></table>`);
@@ -1429,6 +1473,7 @@ function apDetail(a) {
     ['Подключений', `${fmtNum(a.conns)}${a.denied ? ` <span class="c-drop">(отказов: ${fmtNum(a.denied)})</span>` : ''}`], ['Впервые / последний раз', esc(`${a.first ? fmtDT(a.first) : '—'} / ${a.last ? fmtDT(a.last) : '—'}`)],
     ['Куда подключалась', dests.length ? dests.map(d => `<span class="mono">${esc(`${String(d.dst).includes(':') ? '[' + d.dst + ']' : d.dst}:${d.dport}/${d.proto}`)}</span>${d.site ? ' — ' + esc(d.site) : ''} <span class="muted">(${fmtNum(d.n)})</span>`).join('<br>') : '—'],
     ['Состояние', apStateHtml(a)], ['Решение', dec]];
+  if (a.critical) rows.push(['Важная программа', `<span class="c-warn">⚠</span> ${esc(a.critical)}`]);
   const open = a.state === 'pending' && a.prompt ? `<div class="actions-row"><button type="button" class="btn btn-primary" data-act="ap-open-rq" data-id="${esc(a.prompt.id)}">Открыть в «Запросах»</button><span class="muted sm">Программа ждёт решения оператора.</span></div>` : '';
   return `<article class="card card-col" aria-label="Подробности программы"><h3 class="rq-title">${esc(apName(a))}</h3>${a.desc ? `<p class="muted sm">${esc(a.desc)}</p>` : ''}
     <dl class="info-dl">${rows.map(([k, v2]) => `<dt>${esc(k)}</dt><dd>${v2}</dd>`).join('')}</dl>${open}</article>`;
@@ -1452,13 +1497,52 @@ ACT['ap-set'] = async el => {
   if (!paths.length || AP.busy) return;
   if (!can('ops')) { toast(denied(), 'err'); return; }
   if (a === 'ask' && !can('rules')) { toast(AP_ASK_TIP, 'err'); return; }
+  let confirmed = false;
+  if (a === 'deny') {                                   // интерпретатор или системный компонент — сначала спросить
+    const crit = apList().filter(x => AP.sel.has(x.path) && x.critical).map(x => apCritLine(apName(x), x.critical));
+    if (crit.length) { if (!await apConfirmCritical(crit)) return; confirmed = true; }
+  }
   AP.busy = true; apRender();
   try {
-    const r = await verdictMany(a, paths.map(p => ({ kind: 'app', scope: 'path', object: p })));
-    toast(verdictText(r, VERDICT_WORD[a]), asList(r.done).length || !asList(r.errors).length ? 'ok' : 'err');
+    const r = await apVerdicts(a, paths.map(p => ({ kind: 'app', scope: 'path', object: p })), confirmed);
+    if (r && (asList(r.done).length || asList(r.errors).length)) toast(verdictText(r, VERDICT_WORD[a]), asList(r.done).length || !asList(r.errors).length ? 'ok' : 'err');
   } finally { AP.busy = false; }
   await apAfter();
 };
+
+/* Запрет важных программ (0.19.1): диалог «Запретить важные программы?» со списком «название — причина».
+   Служба без confirm ответит 409 (одно решение) или пунктом errors «нужно подтверждение: …» (массовое) — тогда спрашиваем и повторяем. */
+const NEED_CONFIRM = 'нужно подтверждение:';
+const apCritLine = (name, why) => !name || String(why).toLowerCase().startsWith(String(name).toLowerCase()) ? String(why) : `${name} — ${why}`;
+const apObjName = path => { const a = apList().find(x => x.path === path); return a ? apName(a) : String(path || '').split('/').pop(); };
+let apCritAnswer = null;
+function apConfirmCritical(lines) {
+  return new Promise(resolve => {
+    let done = false;
+    const fin = v => { if (!done) { done = true; resolve(v); } };
+    apCritAnswer = fin;
+    openModal('Запретить важные программы?', `<p>Запрет может нарушить работу компьютера или самого межсетевого экрана:</p><ul class="crit-list">${lines.map(l => `<li>${esc(l)}</li>`).join('')}</ul>`,
+      '<button type="button" class="btn" data-act="modal-close" autofocus>Отмена</button><button type="button" class="btn btn-drop-solid" data-act="ap-crit-yes">Всё равно запретить</button>', { onClose: () => fin(false) });
+  });
+}
+ACT['ap-crit-yes'] = () => { if (apCritAnswer) apCritAnswer(true); closeModal(); };
+async function apVerdicts(a, items, confirmed) {
+  let r;
+  try { r = await verdictMany(a, items, confirmed); }
+  catch (e) {
+    if (e.status === 409 && e.data && e.data.confirm && !confirmed) {
+      if (!await apConfirmCritical([apCritLine(items.length === 1 ? apObjName(items[0].object) : '', e.data.confirm)])) return null;
+      return apVerdicts(a, items, true);
+    }
+    throw e;
+  }
+  const need = confirmed ? [] : asList(r.errors).filter(x => String(x.error || '').startsWith(NEED_CONFIRM));
+  if (!need.length) return r;
+  const rest = asList(r.errors).filter(x => !need.includes(x));
+  if (!await apConfirmCritical(need.map(x => apCritLine(apObjName(x.object), String(x.error).slice(NEED_CONFIRM.length).trim())))) return { done: asList(r.done), errors: rest };
+  const objs = new Set(need.map(x => x.object)), r2 = await verdictMany(a, items.filter(i => objs.has(i.object)), true);
+  return { done: asList(r.done).concat(asList(r2.done)), errors: rest.concat(asList(r2.errors)) };
+}
 ACT['ap-cgroup'] = el => {
   const on = el.dataset.on !== '1';
   if (on) { el.disabled = true; post('/api/cgroup', { enabled: true }).then(() => apAfter('Фильтр программ включён')).finally(() => { el.disabled = false; }); return; }
@@ -1506,8 +1590,8 @@ ACT['ap-add-go'] = async el => {
   if (!path) return;
   const it = asList(AP.add.items).find(i => i.path === path);
   closeModal();
-  const r = await verdictMany(a, [{ kind: 'app', scope: 'path', object: path }]);
-  toast(asList(r.errors).length ? verdictText(r, VERDICT_WORD[a]) : `${it ? it.name : path}: ${{ allow: 'разрешена', deny: 'запрещена', ask: 'спрашивать' }[a]}`, asList(r.errors).length ? 'err' : 'ok');
+  const r = await apVerdicts(a, [{ kind: 'app', scope: 'path', object: path }], false);
+  if (r) toast(asList(r.errors).length ? verdictText(r, VERDICT_WORD[a]) : `${it ? it.name : path}: ${{ allow: 'разрешена', deny: 'запрещена', ask: 'спрашивать' }[a]}`, asList(r.errors).length ? 'err' : 'ok');
   if (S.sec === 'apps') await apAfter();
 };
 
@@ -2511,9 +2595,23 @@ function demoCheck(kind, scope, obj, action) {
   }
   return [scope || 'input', obj];
 }
+/* программы, запрет которых задевает больше, чем кажется (как apptrust.critical службы) */
+const DEMO_INTERP = /^(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|php[0-9.]*|lua[0-9.]*|java|bash|sh|dash|zsh|ksh|fish|pwsh|tclsh[0-9.]*|wish[0-9.]*)$/;
+const DEMO_SYSTEM = { 'systemd-resolved': 'DNS всего компьютера — перестанут открываться сайты по именам', NetworkManager: 'управление сетью — Wi-Fi и проводные подключения', 'systemd-networkd': 'управление сетью', 'systemd-timesyncd': 'синхронизация времени', chronyd: 'синхронизация времени', dhclient: 'получение адреса по DHCP', sshd: 'удалённый доступ по SSH', snapd: 'установка и обновление snap-программ', rubezhd: 'сам межсетевой экран «Рубеж»' };
+function demoCritical(path) {
+  const base = String(path || '').split('/').pop();
+  if (DEMO_INTERP.test(base)) return `${base} — интерпретатор: запрет коснётся всех программ, написанных на нём${base.startsWith('python') ? ' — в том числе служебные программы Ubuntu и rubezh-gui' : ''}. Запретить конкретный скрипт по программе нельзя — используйте правило по пользователю или адресу`;
+  if (Object.prototype.hasOwnProperty.call(DEMO_SYSTEM, base)) return `${base} — системный компонент: ${DEMO_SYSTEM[base]}`;
+  if (String(path).startsWith('/usr/lib/apt/methods/')) return `${base} — загрузка пакетов apt: перестанут работать установка и обновления`;
+  return '';
+}
 function demoVerdictPut(b) {
   demoNeedOps();
   const [scope, obj] = demoCheck(b.kind, b.scope, b.object, b.action);
+  if (b.kind === 'app' && b.action === 'deny' && scope === 'path' && !b.confirm && demoCritical(obj)) {   // как служба: без confirm — 409
+    const why = demoCritical(obj);
+    throw new ApiError('нужно подтверждение: ' + why, 409, { error: 'нужно подтверждение: ' + why, confirm: why });
+  }
   const old = demoFind(b.kind, scope, obj);
   if (b.action === 'mode') { if (old) DV.list = DV.list.filter(v => v !== old); return { removed: old ? old.id : null }; }
   const v = demoPut(b.kind, scope, obj, b.action, 'manual', 'dorlov', null, { ttl: +b.ttl || 0, reason: String(b.reason || '').slice(0, 200) });
@@ -2524,7 +2622,7 @@ function demoVerdictMany(b) {
   demoNeedOps();
   const done = [], errors = [];
   for (const it of asList(b.items)) {
-    try { done.push(demoVerdictPut({ kind: it.kind, scope: it.scope, object: it.object, action: b.action, ttl: b.ttl })); }
+    try { done.push(demoVerdictPut({ kind: it.kind, scope: it.scope, object: it.object, action: b.action, ttl: b.ttl, confirm: b.confirm })); }
     catch (e) { if (!(e instanceof ApiError)) throw e; errors.push({ object: it.object || '', error: e.message }); }
   }
   return { done, errors };
@@ -2878,6 +2976,23 @@ const DEMO_RULE_SRC = {
   lan_out: [null, [['tcp dport { 80, 443 }', 'accept', 900, 'Веб из ЛВС'], ['', 'drop', 12, 'Остальное']]]
 };
 const DEMO_WARN = ['Правило input №8 никогда не сработает: его перекрывает правило №5 (tcp dport { 22, 8443 } на enp0s8 для любого источника).'];
+/* анализатор: ошибка — правило перекрыто правилом (handle 10); к сведению — правило «спросить» (handle 8) перекрыто решением
+   из чёрного списка, пока оно есть: после «Снять запрет» пункт исчезает */
+const DEMO_ASK_RULE = 'iifname "enp0s3" tcp dport 22 ct state new limit rate 10/minute ask', DEMO_ASK_ADDR = '203.0.113.231';
+function demoAnalysis() {
+  demoTick();
+  const out = [{ level: 'error', title: 'Правило input №8 никогда не сработает', chain: 'input', handle: 10, line: 0, rule: 'iifname "enp0s8" ip saddr 192.168.56.0/24 tcp dport 22 accept', actions: [],
+    text: 'Его перекрывает правило №5 (tcp dport { 22, 8443 } на enp0s8 для любого источника): оно пропускает те же пакеты раньше. Удалите правило №8 или поставьте его выше.' }];
+  const v = demoFind('address', '', DEMO_ASK_ADDR);
+  if (v && v.action === 'deny') {
+    const d = v.expires ? new Date(v.expires * 1000) : null, p2 = n => String(n).padStart(2, '0');
+    const until = d ? `до ${p2(d.getDate())}.${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())}` : 'бессрочно';
+    out.push({ level: 'info', title: `Правило «спросить» не срабатывает для адреса ${DEMO_ASK_ADDR}`, chain: 'input', handle: 8, line: 0, rule: DEMO_ASK_RULE,
+      text: `Адрес ${DEMO_ASK_ADDR} в чёрном списке ${until} (${v.origin_text}), поэтому правило «${DEMO_ASK_RULE}» для него сейчас не срабатывает.`,
+      actions: [{ action: 'verdict_del', id: v.id, label: 'Снять запрет' }, { action: 'open', section: 'blacklist', label: 'Открыть в чёрном списке' }] });
+  }
+  return out;
+}
 const DEMO_RULES_N = () => Object.values(DEMO_RULE_SRC).reduce((s, c) => s + c[1].length, 0);
 function demoRules(t) {
   let list = 'table inet rubezh {\n\tset blacklist {\n\t\ttype ipv4_addr\n\t\tflags interval,timeout\n\t\telements = { 203.0.113.47 timeout 1d, 198.51.100.0/24 }\n\t}\n', text = list, h = 2;
@@ -2891,7 +3006,7 @@ function demoRules(t) {
     list += '\t}\n'; text += '\t}\n';
   }
   list += '}\n'; text += '}\n';
-  return { text, listing: list, version: 42, status: QS.has('pending') ? 'pending' : 'active', deadline: QS.has('pending') ? t + 47 : null, warnings: DEMO_WARN, managed: demoManaged(),
+  return { text, listing: list, version: 42, status: QS.has('pending') ? 'pending' : 'active', deadline: QS.has('pending') ? t + 47 : null, warnings: DEMO_WARN, analysis: demoAnalysis(), managed: demoManaged(),
     history: [
       { id: 42, created: t - 2600, author: 'dorlov', source: 'панель', comment: '+ input №6 SSH из интернета — спросить', status: 'active' },
       { id: 41, created: t - 11000, author: 'dorlov', source: 'панель', comment: 'output: запрет /usr/bin/nc', status: 'superseded' },
@@ -2935,14 +3050,14 @@ function demoApps(t) {
       origin, origin_text: DEMO_ORIGIN_RU[origin], pkg, ver, state, state_auto: auto,
       dests: dests.map(([dst, dport, proto, n, site]) => ({ dst, dport, proto, n, site })),
       verdict: v ? { id: v.id, scope: v.scope, object: v.object, action: v.action, origin: v.origin, who: v.who, created: v.created, expires: v.expires } : null,
-      prompt: waiting[path] ? { id: waiting[path].id, created: waiting[path].created } : null };
+      prompt: waiting[path] ? { id: waiting[path].id, created: waiting[path].created } : null, critical: demoCritical(path) };
   });
   return { apps, cgroup: DEMO_APPS.cgroup, mode: QS.get('mode') || 'interactive', source: DEMO_APPS.cgroup ? 'connect' : 'ss', counts,
     exceptions: DV.list.filter(v => v.kind === 'app' && ['package', 'folder'].includes(v.scope)).map(demoVout), modified: DEMO_APP_LIST.filter(a => a[6] === 'modified').length };
 }
 function demoInstalled(q) {
   const s = String(q.get('q') || '').trim().toLowerCase();
-  return { items: DEMO_INSTALLED.filter(([n, p, pkg]) => !s || `${n} ${p} ${pkg}`.toLowerCase().includes(s)).map(([name, path, pkg, desc]) => ({ name, path, pkg, desc })) };
+  return { items: DEMO_INSTALLED.filter(([n, p, pkg]) => !s || `${n} ${p} ${pkg}`.toLowerCase().includes(s)).map(([name, path, pkg, desc]) => ({ name, path, pkg, desc, critical: demoCritical(path) })) };
 }
 
 /* =====================================================================

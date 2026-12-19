@@ -54,9 +54,10 @@ class Page(QWidget):
 
         worker.call(fn, ok, err)
 
-    def act(self, fn, done: str = "", then=None, failed=None) -> None:
+    def act(self, fn, done: str = "", then=None, failed=None, handle=None) -> None:
         """Действие оператора: fn() — в потоке; затем сообщение done, then(результат) и обновление окна.
-        При ошибке — failed() и сообщение об ошибке."""
+        При ошибке — failed() и сообщение об ошибке. handle(ошибка) → True: ошибку разобрал вызывающий
+        (например, показал вопрос «подтвердить?»), общего сообщения не будет."""
         def ok(res):
             self.win.set_online(True)
             if done:
@@ -66,6 +67,8 @@ class Page(QWidget):
             self.win.refresh_all()
 
         def err(e):
+            if handle and handle(e):
+                return
             if failed:
                 failed()
             self.win.on_error(e, show=True)

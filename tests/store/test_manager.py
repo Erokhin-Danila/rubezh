@@ -308,6 +308,56 @@ def test_verdicts_link_everywhere(env):
     assert "rzd_addr4" not in (st.current()["managed"] or "")
 
 
+def test_analysis_levels(env):
+    """0.19.1: анализатор — «ошибка» для перекрытия правилом пользователя, «к сведению» для перекрытия решением
+    (чёрный список), с понятным текстом и действиями; в warnings (rbz) — только ошибки."""
+    mgr, st, fm = env
+    text = ("table inet rubezh { chain input { type filter hook input priority 0; policy accept;\n"
+            "tcp dport 22 accept\n"
+            "tcp dport 22 ip saddr 10.0.0.0/8 drop\n"
+            "ip saddr 192.168.0.35 tcp dport 22 ct state new ask\n} }")
+    mgr.apply_text(text, "t.rbz", "admin")
+    c = mgr.compile(st.current()["text"], "t", st.current()["handles"])
+    an = mgr.analysis(c)
+    assert [a["level"] for a in an] == ["error", "error"]               # drop и ask перекрыты accept'ом
+    v = mgr.verdicts.put("address", "192.168.0.35", "deny", "rubezhd", origin="auto", prompt=65, ttl=600)
+    text2 = text.replace("tcp dport 22 accept\n", "").replace("tcp dport 22 ip saddr 10.0.0.0/8 drop\n", "")
+    mgr.apply_text(text2, "t.rbz", "admin")
+    cur = st.current()
+    c = mgr.compile(cur["text"], "t", cur["handles"])
+    an = mgr.analysis(c)
+    assert len(an) == 1 and an[0]["level"] == "info"
+    a = an[0]
+    assert a["text"].startswith("Адрес 192.168.0.35 в чёрном списке до ") and "нет решения за 120 с №65" in a["text"]
+    assert "@rzd" not in a["text"] and a["rule"].startswith("ip saddr 192.168.0.35")
+    assert [x["action"] for x in a["actions"]] == ["verdict_del", "open"] and a["actions"][0]["id"] == v["id"]
+    assert mgr.warnings(c, by_handle=True) == []                       # не ошибка правил
+    mgr.verdicts.remove(v["id"], "admin")
+    cur = st.current()
+    assert mgr.analysis(mgr.compile(cur["text"], "t", cur["handles"])) == []
+
+
+def test_critical_programs_need_confirm(env):
+    """0.19.1: запрет интерпретатора или системной программы — только с подтверждением."""
+    from rubezh import apptrust
+    from rubezh.panel import NeedConfirm, Panel
+    mgr, st, fm = env
+    assert "интерпретатор" in apptrust.critical("/usr/bin/python3.12")
+    assert "системный компонент" in apptrust.critical("/usr/lib/systemd/systemd-resolved")
+    assert apptrust.critical("/usr/bin/curl") == "" and apptrust.critical("/home/u/tool") == ""
+    pnl = Panel(mgr)
+    with pytest.raises(NeedConfirm) as e:
+        pnl.verdict_put({"kind": "app", "object": "/usr/bin/python3.12", "action": "deny"}, "admin", "admin")
+    assert "интерпретатор" in e.value.reason and mgr.verdicts.list(kind="app") == []
+    r = pnl.verdict_put({"kind": "app", "object": "/usr/bin/python3.12", "action": "deny", "confirm": True},
+                        "admin", "admin")
+    assert mgr.verdicts.get(r["id"])["action"] == "deny"
+    pnl.verdict_put({"kind": "app", "object": "/usr/bin/python3.12", "action": "allow"}, "admin", "admin")
+    m = pnl.verdict_many({"action": "deny", "items": [{"kind": "app", "object": "/usr/bin/bash"},
+                                                      {"kind": "app", "object": "/usr/bin/curl"}]}, "admin", "admin")
+    assert len(m["done"]) == 1 and "нужно подтверждение" in m["errors"][0]["error"]
+
+
 def test_migration_8_keeps_data(tmp_path):
     """Миграция 8: decisions / app_trust / dom_trust / blacklist → verdicts без потерь; представления читаются."""
     import sqlite3

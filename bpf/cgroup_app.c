@@ -45,6 +45,24 @@ struct {
 	__type(value, struct rz_seen_val);
 } app_seen SEC(".maps");
 
+/* «Рубеж» не блокирует сам себя (0.19.1). Служба записывает сюда свой PID и порт веб-API. Запрет
+ * программы не действует (1) на подключения самой службы — скачивание списков, отправка в SIEM — и
+ * (2) на подключения к её API на петле (127.0.0.0/8, ::1): иначе запрет интерпретатора (python3),
+ * на котором написаны служба и приложение rubezh-gui, отрезал бы управление межсетевым экраном.
+ * API без входа ничего не отдаёт, так что исключение не открывает доступа к чему-либо ещё. */
+struct rz_self_cfg {
+	__u32 tgid;      /* PID службы rubezhd, 0 — не задан */
+	__u16 api_port;  /* порт веб-API (порядок байтов узла), 0 — не задан */
+	__u16 pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct rz_self_cfg);
+} rz_self SEC(".maps");
+
 /* Поля контекста читаются в точке входа постоянными смещениями: верификатор запрещает
  * арифметику над указателем контекста, которую компилятор делает в подпрограммах. */
 struct rz_cg_in {
@@ -87,6 +105,25 @@ static __noinline int rz_seen(struct rz_cg_in *in, __u32 dev, __u64 ino, int all
 	return 0;
 }
 
+static __noinline int rz_is_self(struct rz_cg_in *in)
+{
+	struct rz_self_cfg *s;
+	__u32 k = 0;
+
+	if (!in)
+		return 0;
+	s = bpf_map_lookup_elem(&rz_self, &k);
+	if (!s)
+		return 0;
+	if (s->tgid && (__u32)(bpf_get_current_pid_tgid() >> 32) == s->tgid)
+		return 1;
+	if (!s->api_port || bpf_ntohs((__u16)in->port) != s->api_port)
+		return 0;
+	if (in->family == 4)
+		return (bpf_ntohl(in->ip[0]) >> 24) == 127;
+	return !in->ip[0] && !in->ip[1] && !in->ip[2] && in->ip[3] == bpf_htonl(1);
+}
+
 static __noinline int rz_cg(struct rz_cg_in *in)
 {
 	struct rz_pkt p = {};
@@ -98,6 +135,8 @@ static __noinline int rz_cg(struct rz_cg_in *in)
 	int v;
 
 	if (!in)
+		return RZ_CG_ALLOW;
+	if (rz_is_self(in))
 		return RZ_CG_ALLOW;
 	task = bpf_get_current_task_btf();
 	exe = BPF_CORE_READ(task, mm, exe_file);

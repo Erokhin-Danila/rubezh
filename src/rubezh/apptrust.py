@@ -61,6 +61,38 @@ def app_key(dev: int, ino: int) -> str:
     return ASK_KEY.pack(2, 0, 0, dev, ino, bytes(16)).hex()
 
 
+# Программы, запрет которых задевает больше, чем кажется (0.19.1): перед запретом интерфейс спрашивает
+# подтверждение, служба без него не запрещает (confirm).
+INTERPRETERS = re.compile(r"^(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|php[0-9.]*|lua[0-9.]*|java|"
+                          r"bash|sh|dash|zsh|ksh|fish|pwsh|tclsh[0-9.]*|wish[0-9.]*)$")
+SYSTEM_PROGS = {
+    "systemd-resolved": "DNS всего компьютера — перестанут открываться сайты по именам",
+    "NetworkManager": "управление сетью — Wi-Fi и проводные подключения",
+    "systemd-networkd": "управление сетью",
+    "systemd-timesyncd": "синхронизация времени",
+    "chronyd": "синхронизация времени",
+    "dhclient": "получение адреса по DHCP",
+    "sshd": "удалённый доступ по SSH",
+    "snapd": "установка и обновление snap-программ",
+    "rubezhd": "сам межсетевой экран «Рубеж»",
+}
+
+
+def critical(path: str) -> str:
+    """Почему запрет этой программы опасен; '' — обычная программа."""
+    real = os.path.realpath(path) if path.startswith("/") else path
+    base = os.path.basename(real)
+    if INTERPRETERS.match(base):
+        extra = " — в том числе служебные программы Ubuntu и rubezh-gui" if base.startswith("python") else ""
+        return (f"{base} — интерпретатор: запрет коснётся всех программ, написанных на нём{extra}. "
+                f"Запретить конкретный скрипт по программе нельзя — используйте правило по пользователю или адресу")
+    if base in SYSTEM_PROGS:
+        return f"{base} — системный компонент: {SYSTEM_PROGS[base]}"
+    if real.startswith("/usr/lib/apt/methods/"):
+        return f"{base} — загрузка пакетов apt: перестанут работать установка и обновления"
+    return ""
+
+
 def file_key(path: str) -> tuple[int, int] | None:
     try:
         st = os.stat(path)
@@ -796,7 +828,7 @@ class AppTrust:
                         "users": json.loads(r["users"] or "[]"), "first": r["first"], "last": r["last"],
                         "conns": r["conns"], "denied": r["denied"], "origin": org["status"],
                         "origin_text": ORIGIN_RU.get(org["status"], org["status"]), "pkg": org["pkg"], "ver": org["ver"],
-                        "state": state, "state_auto": auto, "dests": dests,
+                        "state": state, "state_auto": auto, "dests": dests, "critical": critical(path),
                         "verdict": ({"id": v["id"], "scope": v["scope"], "object": v["object"], "action": v["action"],
                                      "origin": v["origin"], "who": v["who"], "created": v["created"],
                                      "expires": v["expires"]} if v is not None else None),

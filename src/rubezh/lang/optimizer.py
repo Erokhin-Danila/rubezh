@@ -29,6 +29,8 @@ class Warning_:
     handle: int
     kind: str          # shadowed / contradiction
     text: str
+    by_handle: int | None = None     # handle правила, которое перекрывает (отрицательный — блок решений, этап 20)
+    by_text: str = ""
 
     def __str__(self) -> str:
         return f"строка {self.line}: {self.text}" if self.line else self.text
@@ -189,10 +191,12 @@ def analyze(rs: ir.Ruleset) -> list[Warning_]:
                     if bv in TERMINAL and bv != av:
                         out.append(Warning_(ch.name, idx, r.line, r.handle, "contradiction",
                                             f"противоречие: правило «{r.text}» ({bv}) никогда не сработает — "
-                                            f"все его пакеты раньше получает {where} с вердиктом {av}"))
+                                            f"все его пакеты раньше получает {where} с вердиктом {av}",
+                                            a.handle, a.text))
                     else:
                         out.append(Warning_(ch.name, idx, r.line, r.handle, "shadowed",
-                                            f"правило «{r.text}» затенено: его пакеты раньше получает {where}"))
+                                            f"правило «{r.text}» затенено: его пакеты раньше получает {where}",
+                                            a.handle, a.text))
                     break
             v = r.verdict
             if v and v.kind in TERMINAL and not cond[2]:

@@ -384,6 +384,25 @@ def test_sites_client_requests(monkeypatch):
         ("POST", "/api/domains/import", {"name": "my.txt", "text": "a.example\nb.example\n"})]
 
 
+def test_verdict_confirm_is_sent_only_when_asked(monkeypatch):
+    """0.19.1: подтверждение запрета важной программы идёт в теле как "confirm": true, а без него поля нет."""
+    calls = []
+    monkeypatch.setattr(ApiClient, "request", lambda self, method, path, body=None: calls.append((method, path, body)) or {})
+    c = ApiClient("http://127.0.0.1:1")
+    c.verdict_put("app", "/usr/bin/python3.12", "deny")
+    c.verdict_put("app", "/usr/bin/python3.12", "deny", confirm=True)
+    items = [{"kind": "app", "scope": "path", "object": "/usr/bin/python3.12"}]
+    c.verdict_many("deny", items)
+    c.verdict_many("deny", items, confirm=True)
+    c.verdict_del(7)
+    assert calls == [
+        ("POST", "/api/verdicts", {"kind": "app", "object": "/usr/bin/python3.12", "action": "deny"}),
+        ("POST", "/api/verdicts", {"kind": "app", "object": "/usr/bin/python3.12", "action": "deny", "confirm": True}),
+        ("POST", "/api/verdicts/many", {"action": "deny", "items": items}),
+        ("POST", "/api/verdicts/many", {"action": "deny", "items": items, "confirm": True}),
+        ("DELETE", "/api/verdicts/7", None)]
+
+
 def test_sites_changes_need_admin(env):
     """Менять фильтр сайтов может только администратор: оператор и наблюдатель получают 403 от службы."""
     srv, *_ = env

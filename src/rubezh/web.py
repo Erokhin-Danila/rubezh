@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .auth import Auth, AuthError, allowed
 from .lang import RbzError
 from .manager import Manager, OpError
-from .panel import Panel
+from .panel import NeedConfirm, Panel
 from .rulegen import RuleSpec, build_and_insert
 
 STATIC = os.path.join(os.path.dirname(__file__), "web")
@@ -98,7 +98,7 @@ def _rules(app, r):
     cur = m.store.current()
     if cur is None:
         return {"text": "", "listing": "", "version": None, "status": None, "deadline": None,
-                "warnings": [], "history": m.store.history(20), "managed": m.managed_info()}
+                "warnings": [], "analysis": [], "history": m.store.history(20), "managed": m.managed_info()}
     c = m.compile(cur["text"], f"версия {cur['id']}", cur["handles"])
     try:
         listing = m.listing(handles=True)["text"]
@@ -107,7 +107,7 @@ def _rules(app, r):
     hist = [{k: h[k] for k in ("id", "created", "author", "source", "comment", "status")}
             for h in m.store.history(20)]
     return {"text": cur["text"], "listing": listing, "version": cur["id"], "status": cur["status"],
-            "deadline": cur["deadline"], "warnings": m.warnings(c, by_handle=True), "history": hist,
+            "deadline": cur["deadline"], "warnings": m.warnings(c, by_handle=True), "analysis": m.analysis(c), "history": hist,
             "managed": m.managed_info()}
 
 
@@ -555,6 +555,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(e.code, {"error": e.msg, **extra}, hdr)
         except RbzError as e:
             self._json(400, {"error": e.msg, "line": e.line, "col": e.col})
+        except NeedConfirm as e:                     # 0.19.1: запрет интерпретатора / системной программы
+            self._json(409, {"error": str(e), "confirm": e.reason})
         except (OpError, ValueError, KeyError, TypeError) as e:
             msg = e.args[0] if isinstance(e, KeyError) and e.args else str(e)
             self._json(400, {"error": str(msg) or type(e).__name__})

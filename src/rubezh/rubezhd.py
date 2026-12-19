@@ -278,6 +278,16 @@ def apply_saved_xdp(cfg: dict, st) -> None:
                 log(f"не удалось снять xdp с {i}: {e}")
 
 
+def mark_self(api_port: int) -> None:
+    """«Рубеж» не блокирует сам себя (0.19.1): PID службы и порт веб-API → карта rz_self фильтра программ."""
+    try:
+        with loader.open_pinned() as m:
+            if m.set_self(os.getpid(), api_port):
+                log(f"фильтр программ: служба (PID {os.getpid()}) и её API на петле (порт {api_port}) не блокируются")
+    except Exception as e:                   # noqa: BLE001 — фильтр не загружен: исключать нечего
+        log(f"фильтр программ: исключение для службы не записано ({e})")
+
+
 def apply_saved_cgroup(cfg: dict, st) -> None:
     """Этап 17: фильтр программ включается/выключается из интерфейса (settings: cgroup.enabled); выбор
     важнее файла настроек. Выключен — закреплённые с прошлого запуска связи cgroup снимаются."""
@@ -450,6 +460,8 @@ def cmd_run(a) -> None:
         log(f"веб-интерфейс: https://{addr[0]}:{addr[1]}/")
         if web.publish_cert(w["tls_dir"]):
             log(f"сертификат для приложения rubezh-gui: {web.PUBLIC_CERT}")
+    api_port = web.parse_addr(w["listen"])[1] if w["listen"] else 0
+    mark_self(api_port)                      # 0.19.1: запрет программ не действует на саму службу и её API
     stop = threading.Event()
     threading.Thread(target=event_loop, args=(mgr, stop, exporter), name="events", daemon=True).start()
     threading.Thread(target=trust_task, args=(trust, mgr, stop), name="trust", daemon=True).start()
@@ -483,6 +495,7 @@ def cmd_run(a) -> None:
                         f"перекомпилирована, поколение {rl['gen']}")
                 with loader.open_pinned() as m:
                     netwatch.sync_local_addrs(m.need("local_addrs"))
+                    m.set_self(os.getpid(), api_port)      # фильтр программ могли включить из интерфейса
                     if n % 10 == 0:
                         ct.gc(m.need("ct_table"))
         except Exception as e:      # служба не должна падать из-за одной ошибки

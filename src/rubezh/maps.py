@@ -61,7 +61,7 @@ COUNTER_NAMES = [
 MAP_NAMES = ["counters", "rz_config", "blacklist_v4", "blacklist_v6", "syn_limit",
              "ct_table", "local_addrs", "rz_prog", "chain_index", "set_addr", "set_port",
              "limits", "events", "ask_dec", "ask_seen", "ct_killed", "app_seen",
-             "dom_dec", "dom_seen", "dom_pend", "dom_known"]
+             "dom_dec", "dom_seen", "dom_pend", "dom_known", "rz_self"]
 
 # Счётчики вердиктов: 24 + (хук − 1) · 3 + (вердикт − 1)
 CNT_VERDICT = 24
@@ -160,6 +160,15 @@ class Maps:
                 m.close()
             raise RuntimeError("фаервол не загружен (сначала xdp attach или tc attach)")
         return cls(opened)
+
+    def set_self(self, tgid: int, api_port: int) -> bool:
+        """«Рубеж» не блокирует сам себя (0.19.1): PID службы и порт веб-API → карта rz_self фильтра программ.
+        False — фильтр программ не загружен (карты нет), записывать некуда."""
+        m = self._maps.get("rz_self")
+        if m is None:
+            return False
+        m.update(struct.pack("<I", 0), struct.pack("<IHH", tgid, api_port, 0))
+        return True
 
     def need(self, name: str) -> libbpf.Map:
         m = self._maps.get(name)

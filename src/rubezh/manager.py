@@ -224,11 +224,86 @@ class Manager:
 
     @staticmethod
     def warnings(c: Compiled, by_handle: bool = False) -> list[str]:
+        """Ошибки в правилах пользователя (строками, для rbz и проверки). Перекрытие решением из блока «Рубежа»
+        сюда не входит — это не ошибка, а следствие решения (см. analysis)."""
         out = []
         for w in analyze(c.ruleset):
+            if w.by_handle is not None and w.by_handle < 0:
+                continue
             where = f"цепочка {w.chain}, handle {w.handle}" if by_handle or not w.line else f"строка {w.line}"
             out.append(f"{where}: {w.text}")
         return out
+
+    def analysis(self, c: Compiled) -> list[dict]:
+        """Анализатор для интерфейса (0.19.1): уровень, понятный текст, что можно сделать.
+        error — правило никогда не сработает из-за других правил пользователя;
+        info — правило сейчас перекрыто решением (чёрный список, запрет порта или программы): пройдёт само,
+        когда решение снимут или истечёт его срок."""
+        out = []
+        for w in analyze(c.ruleset):
+            ch = c.ruleset.chains.get(w.chain)
+            rule = ch.rules[w.index] if ch and w.index < len(ch.rules) else None
+            rtext = rule.text if rule else ""
+            item = {"chain": w.chain, "handle": w.handle, "line": w.line, "rule": rtext}
+            if w.by_handle is None or w.by_handle >= 0:
+                head = "противоречит другому правилу" if w.kind == "contradiction" else "никогда не сработает"
+                out.append({**item, "level": "error", "title": f"Правило «{rtext}» {head}",
+                            "text": w.text[0].upper() + w.text[1:], "actions": []})
+                continue
+            vs = self._decisions_for(rtext)
+            if vs:
+                v = vs[0]
+                more = f" (и ещё решений: {len(vs) - 1})" if len(vs) > 1 else ""
+                text = f"{self._decision_phrase(v)}{more}, поэтому правило «{rtext}» сейчас не срабатывает."
+                actions = [{"action": "verdict_del", "id": v["id"], "label": "Снять запрет"},
+                           {"action": "open", "section": "blacklist", "label": "Открыть в чёрном списке"}]
+            else:
+                text = f"Правило «{rtext}» сейчас перекрыто решением «Рубежа» ({w.by_text})."
+                actions = [{"action": "open", "section": "blacklist", "label": "Открыть в чёрном списке"}]
+            out.append({**item, "level": "info", "title": "Перекрыто решением из чёрного списка", "text": text,
+                        "actions": actions})
+        return out
+
+    def _decisions_for(self, rtext: str) -> list[dict]:
+        """Решения «запретить», которые касаются адресов/программы из текста правила."""
+        import re
+        nets = []
+        for tok in re.findall(r"[0-9a-fA-F:.]+(?:/\d+)?", rtext):
+            try:
+                nets.append(ipaddress.ip_network(tok, strict=False))
+            except ValueError:
+                pass
+        paths = re.findall(r'app path "([^"]+)"', rtext)
+        res = []
+        for v in self.verdicts.list(action="deny"):
+            try:
+                if v["kind"] == "address":
+                    n = ipaddress.ip_network(v["object"], strict=False)
+                    hit = any(n.version == x.version and n.overlaps(x) for x in nets)
+                elif v["kind"] == "port":
+                    src = ipaddress.ip_address(v["object"].split("|")[0])
+                    hit = any(src.version == x.version and src in x for x in nets)
+                elif v["kind"] == "app":
+                    hit = v["scope"] == "path" and v["object"] in paths
+                else:
+                    hit = False
+            except ValueError:
+                hit = False
+            if hit:
+                res.append(v)
+        return res
+
+    @staticmethod
+    def _decision_phrase(v: dict) -> str:
+        until = ("бессрочно" if not v["expires"]
+                 else "до " + time.strftime("%d.%m %H:%M", time.localtime(v["expires"])))
+        why = v["origin_text"]
+        if v["kind"] == "address":
+            net = v["object"][:-3] if v["object"].endswith(("/32", "/128")) else v["object"]
+            return f"Адрес {net} в чёрном списке {until} ({why})"
+        if v["kind"] == "port":
+            return f"{v['label'][0].upper()}{v['label'][1:]} — запрещено {until} ({why})"
+        return f"Программа {v['label']} запрещена {until} ({why})"
 
     def check(self, text: str, src: str, debug: bool = False) -> dict:
         c = self.compile(text, src)

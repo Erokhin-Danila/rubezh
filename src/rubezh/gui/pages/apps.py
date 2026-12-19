@@ -8,9 +8,10 @@ from __future__ import annotations
 import os
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QDialog, QGridLayout, QLineEdit, QVBoxLayout
+from PyQt6.QtWidgets import QDialog, QGridLayout, QLineEdit, QMessageBox, QVBoxLayout
 
 from .. import fmt, worker
+from ..client import ApiError
 from ..theme import COLORS
 from ..widgets import Cell, DataTable, Segmented, button, card, clear_layout, hbox, label, set_variant
 from .base import Page
@@ -31,6 +32,26 @@ FILTERS = [("all", "Все"), ("allow", "Разрешены"), ("deny", "Зап�
 ACTION_DONE = {"allow": "разрешены", "deny": "запрещены", "ask": "спросить", "mode": "по режиму работы"}
 SCOPE_RU = {"path": "программа", "package": "пакет", "folder": "папка", "file": "файл (один раз)"}
 ASK_TIP = "«Спросить» назначает только администратор"
+NEED_CONFIRM = "нужно подтверждение:"          # так служба помечает в /api/verdicts/many запрет важной программы
+
+
+def confirm_critical(parent, lines: list[str]) -> bool:
+    """Диалог «Запретить важные программы?»: список «название — причина»; True — «Всё равно запретить»."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle("Запретить важные программы?")
+    box.setText("Запрет может нарушить работу компьютера или самого межсетевого экрана:")
+    box.setInformativeText("\n\n".join(f"• {ln}" for ln in lines))
+    yes = box.addButton("Всё равно запретить", QMessageBox.ButtonRole.DestructiveRole)
+    cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(cancel)
+    box.exec()
+    return box.clickedButton() is yes
+
+
+def critical_line(name: str, why: str) -> str:
+    """«название — причина»; причина службы уже начинается с названия программы — тогда без повтора."""
+    return why if not name or why.lower().startswith(name.lower()) else f"{name} — {why}"
 
 
 def state_cell(a: dict) -> Cell:
@@ -61,7 +82,10 @@ def name_cell(a: dict) -> Cell:
         tip += f"\nкоманда: {a['comm']}"
     if a.get("first"):
         tip += f"\nвпервые: {fmt.fmt_dt(a['first'])}"
-    return Cell(a.get("name") or os.path.basename(str(a.get("path") or "")) or "?", bold=True, tip=tip.strip())
+    name = a.get("name") or os.path.basename(str(a.get("path") or "")) or "?"
+    if a.get("critical"):                     # важная программа: запрет спросит подтверждение
+        return Cell("⚠ " + name, bold=True, tip=f"{tip.strip()}\n\n⚠ {a['critical']}")
+    return Cell(name, bold=True, tip=tip.strip())
 
 
 def dest_text(d: dict) -> str:
@@ -330,19 +354,48 @@ class AppsPage(Page):
         if not sel:
             return
         items = [{"kind": "app", "scope": "path", "object": a["path"]} for a in sel]
-        self.send(action, items)
+        confirm = False
+        if action == "deny":
+            crit = [critical_line(a.get("name") or "", a["critical"]) for a in sel if a.get("critical")]
+            if crit:                                      # интерпретатор или системный компонент — сначала спросить
+                if not confirm_critical(self, crit):
+                    return
+                confirm = True
+        self.send(action, items, confirm)
 
-    def send(self, action: str, items: list[dict]) -> None:
+    def name_of(self, path: str) -> str:
+        a = next((x for x in self.apps() if x.get("path") == path), None)
+        return (a or {}).get("name") or os.path.basename(path)
+
+    def send(self, action: str, items: list[dict], confirm: bool = False) -> None:
+        def retry(lines: list[str], again: list[dict]) -> None:
+            if confirm_critical(self, lines):
+                self.send(action, again, True)
+
         def done(res):
             errs = (res or {}).get("errors") or []
             n = len((res or {}).get("done") or [])
+            # служба не стала запрещать важные программы без подтверждения — спросим и повторим только их
+            need = [e for e in errs if not confirm and str(e.get("error") or "").startswith(NEED_CONFIRM)]
+            errs = [e for e in errs if e not in need]
             if errs:
                 self.win.notify(f"Программ: {n}, ошибок: {len(errs)} — {errs[0].get('error') or 'ошибка'}",
                                 "err" if not n else "ok")
-            else:
+            elif n or not need:
                 self.win.notify(f"Программы — {ACTION_DONE[action]}: {n}", "ok")
+            if need:
+                objs = {e.get("object") for e in need}
+                retry([critical_line(self.name_of(str(e.get("object"))), str(e["error"])[len(NEED_CONFIRM):].strip())
+                       for e in need], [i for i in items if i["object"] in objs])
 
-        self.act(lambda: self.client.verdict_many(action, items), "", done)
+        def handle(e: Exception) -> bool:
+            if isinstance(e, ApiError) and e.status == 409 and e.data.get("confirm") and not confirm:
+                name = self.name_of(items[0]["object"]) if len(items) == 1 else ""
+                retry([critical_line(name, str(e.data["confirm"]))], items)
+                return True
+            return False
+
+        self.act(lambda: self.client.verdict_many(action, items, confirm=confirm), "", done, handle=handle)
 
     def add_app(self) -> None:
         dlg = AddAppDialog(self, self.client, self.allowed("mode"))

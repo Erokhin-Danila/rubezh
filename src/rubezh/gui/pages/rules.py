@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import re
 
-from PyQt6.QtCore import QRect, QSize, Qt
+from PyQt6.QtCore import QRect, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QTextCursor, QTextFormat
 from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
                              QPlainTextEdit, QSpinBox, QStackedWidget, QTabBar, QTextEdit, QVBoxLayout, QWidget)
@@ -17,8 +17,9 @@ from ..listing import early_text, parse_listing
 from ..rulebuilder import RuleBuilderDialog
 from ..rulegen import DuplicateRule, RuleSpec, build_rules, chain_name, insert_rule
 from ..theme import COLORS, mono_font, verdict_color
-from ..widgets import Cell, DataTable, Notice, Segmented, button, card, hbox, label
+from ..widgets import Cell, DataTable, Notice, Segmented, button, card, clear_layout, hbox, label
 from .base import Page
+from .requests import plural
 
 
 MANAGED_NOTE = ("Запреты из «Запросов», «Чёрного списка», «Приложений» и «Сайтов» автоматически попадают сюда и в "
@@ -26,6 +27,69 @@ MANAGED_NOTE = ("Запреты из «Запросов», «Чёрного сп
                 "цепочек при каждой компиляции и не возвращается откатом версии.")
 KIND_RU = {"address": "адрес", "port": "адрес → порт", "app": "программа", "site": "сайт"}
 SCOPE_RU = {"package": "пакет", "folder": "папка"}
+UNBAN_ASK = "Решение будет удалено везде: в чёрном списке, правилах и разделах."
+ACTION_LABEL = {"verdict_del": "Снять запрет", "open": "Открыть в чёрном списке"}
+
+
+def analysis_items(d: dict) -> list[dict]:
+    """Пункты анализатора из ответа службы: analysis; у старой службы — warnings как пункты-ошибки."""
+    items = d.get("analysis")
+    if isinstance(items, list):
+        return [i for i in items if isinstance(i, dict)]
+    return [{"level": "error", "title": str(w), "text": "", "chain": "", "handle": None, "line": 0, "rule": "",
+             "actions": []} for w in d.get("warnings") or []]
+
+
+def analysis_summary(items: list[dict]) -> str:
+    """«Анализатор: 1 ошибка · 2 к сведению» — только непустые части."""
+    errs = sum(1 for i in items if i.get("level") == "error")
+    info = len(items) - errs
+    parts = ([f"{errs} {plural(errs, 'ошибка', 'ошибки', 'ошибок')}"] if errs else []) + \
+            ([f"{info} к сведению"] if info else [])
+    return "Анализатор: " + " · ".join(parts)
+
+
+class AnalysisItem(QFrame):
+    """Один пункт анализатора: значок, заголовок, пояснение с переносом строк и кнопки действий.
+    Нажатие на сам пункт (не на кнопку) — сигнал clicked."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, it: dict, first: bool, can_act: bool, on_action):
+        super().__init__()
+        self.setObjectName("an_item")
+        err = it.get("level") == "error"
+        self.setStyleSheet("QFrame#an_item { border: none; " + ("" if first else f"border-top: 1px solid {COLORS['rowline']}; ")
+                           + "}")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(2, 8, 2, 8)
+        lay.setSpacing(10)
+        mark = label("▲" if err else "ⓘ", color=COLORS["warn"] if err else COLORS["muted"])
+        mark.setFixedWidth(18)
+        lay.addWidget(mark, 0, Qt.AlignmentFlag.AlignTop)
+        body = QVBoxLayout()
+        body.setSpacing(3)
+        body.addWidget(label(str(it.get("title") or ""), "h3", wrap=True))
+        if it.get("text"):
+            body.addWidget(label(str(it["text"]), "muted", wrap=True))
+        acts = [a for a in it.get("actions") or [] if isinstance(a, dict)] if can_act else []
+        if acts:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            for a in acts:
+                row.addWidget(button(a.get("label") or ACTION_LABEL.get(a.get("action"), "Выполнить"),
+                                     on_click=lambda a=a: on_action(a)))
+            row.addStretch(1)
+            body.addLayout(row)
+        lay.addLayout(body, 1)
+        if it.get("chain") and it.get("handle") is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip("Показать правило в таблице")
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(e)
 
 
 class _Numbers(QWidget):
@@ -126,7 +190,9 @@ class RulesPage(Page):
         self.loaded_ver = None
         self.chains: list[dict] = []
         self.chain = ""
-        self.diag_kind: str | None = None                # None — предупреждения службы; check / err — итог проверки
+        self.diag_kind: str | None = None                # None — нет итога проверки; check / err — итог проверки
+        self.an_open = False                                      # анализатор свёрнут; состояние живёт между обновлениями
+        self.an_sig = None
         self.pending_rule: tuple | None = None                    # правило из конструктора, ждущее загрузки текста
         lay = QVBoxLayout(self)
         lay.setContentsMargins(28, 18, 28, 18)
@@ -150,7 +216,21 @@ class RulesPage(Page):
         self.conflict_row.hide()
         lay.addWidget(self.conflict_row)
 
-        # предупреждения анализатора и ошибки проверки
+        # анализатор правил: строка-кнопка со счётчиком, список пунктов раскрывается по нажатию
+        self.an_box = QWidget()
+        al = QVBoxLayout(self.an_box)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(4)
+        self.an_btn = button("", on_click=self.toggle_analysis)
+        self.an_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        al.addLayout(hbox(self.an_btn, None))
+        self.an_card = card(QVBoxLayout(), margins=(14, 4, 14, 4), spacing=0)
+        self.an_lay = self.an_card.layout()
+        al.addWidget(self.an_card)
+        self.an_box.hide()
+        lay.addWidget(self.an_box)
+
+        # итог проверки текста и ошибки применения
         self.diag_card = QFrame()
         self.diag_card.setObjectName("card")
         dl = QVBoxLayout(self.diag_card)
@@ -348,12 +428,9 @@ class RulesPage(Page):
                                        "Ваши правки не потеряны и не перезаписаны.")
         self.conflict_row.setVisible(conflict)
         self.render_summary()
-        warns = d.get("warnings") or []
         if self.diag_kind is None:                        # результат проверки не затираем
-            if warns:
-                self.show_diag(f"Анализатор правил: предупреждений — {len(warns)}", [("warn", w) for w in warns])
-            else:
-                self.diag_card.hide()
+            self.diag_card.hide()
+        self.render_analysis()
         self.chains = parse_listing(d.get("listing") or "")
         self.render_chains()
         self.render_managed()
@@ -363,6 +440,59 @@ class RulesPage(Page):
                                 fmt.HIST_STATUS.get(h.get("status"), h.get("status") or "")] for h in hist],
                               [h["id"] for h in hist])
         self.update_buttons()
+
+    # ---------- анализатор правил ----------
+    def render_analysis(self) -> None:
+        """Строка «Анализатор: 1 ошибка · 1 к сведению ▸» и список пунктов под ней (если раскрыт)."""
+        items = analysis_items(self.data or {})
+        can_act = self.allowed("ops")
+        self.an_box.setVisible(bool(items))
+        if not items:
+            self.an_sig = None
+            return
+        has_err = any(i.get("level") == "error" for i in items)
+        color = COLORS["warn"] if has_err else COLORS["muted"]
+        self.an_btn.setText(f"{analysis_summary(items)} {'▾' if self.an_open else '▸'}")
+        self.an_btn.setProperty("tone", "warn" if has_err else "neutral")
+        self.an_btn.setStyleSheet(f"QPushButton {{ border: none; background: transparent; color: {color}; "
+                                  "text-align: left; padding: 4px 6px; }"
+                                  f"QPushButton:hover {{ color: {COLORS['text']}; }}")
+        self.an_btn.setToolTip("Свернуть список" if self.an_open else "Показать, какие правила затронуты и почему")
+        self.an_card.setVisible(self.an_open)
+        sig = repr((items, can_act))
+        if sig != self.an_sig:                                  # без перестройки, пока данные те же
+            self.an_sig = sig
+            clear_layout(self.an_lay)
+            for n, it in enumerate(items):
+                w = AnalysisItem(it, n == 0, can_act, self.analysis_action)
+                w.clicked.connect(lambda it=it: self.goto_analysis_rule(it))
+                self.an_lay.addWidget(w)
+
+    def toggle_analysis(self) -> None:
+        self.an_open = not self.an_open
+        self.render_analysis()
+
+    def analysis_action(self, a: dict) -> None:
+        if a.get("action") == "open":
+            self.win.show_section(a.get("section") or "blacklist")
+        elif a.get("action") == "verdict_del" and a.get("id") is not None and self.allowed("ops"):
+            vid = a["id"]
+            if QMessageBox.question(self, "Снять запрет", UNBAN_ASK) != QMessageBox.StandardButton.Yes:
+                return
+            self.act(lambda: self.client.verdict_del(vid), "Запрет снят", lambda _: self.refresh())
+
+    def goto_analysis_rule(self, it: dict) -> None:
+        """Нажатие на пункт: вкладка его цепочки и выделение строки с этим handle (если она есть)."""
+        chain, handle = it.get("chain") or "", it.get("handle")
+        if not chain or handle is None or chain not in [c["name"] for c in self.chains]:
+            return
+        self.view.set_value("struct", True)
+        if chain != self.chain:
+            self.tabs.setCurrentIndex([self.tabs.tabData(i) for i in range(self.tabs.count())].index(chain))
+        key = (chain, str(handle))
+        if key in self.rules_table.keys:
+            self.rules_table.select_keys([key])
+            self.rules_table.scrollToItem(self.rules_table.item(self.rules_table.keys.index(key), 0))
 
     def render_summary(self) -> None:
         d, st = self.data or {}, self.win.status or {}

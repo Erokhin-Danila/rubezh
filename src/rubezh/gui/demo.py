@@ -52,6 +52,39 @@ RULE_SRC = {
 }
 WARNINGS = ["Правило input №8 никогда не сработает: его перекрывает правило №5 "
             "(tcp dport { 22, 8443 } на enp0s8 для любого источника)."]
+# анализатор (0.19.1): ошибка — правило не сработает никогда; к сведению — правило перекрыто решением из чёрного списка
+ANALYSIS_ERROR = {
+    "level": "error", "title": "Правило input №8 никогда не сработает",
+    "text": "Его перекрывает правило №5 (tcp dport { 22, 8443 } на enp0s8 для любого источника): оно пропускает те же "
+            "пакеты раньше. Удалите правило №8 или поставьте его выше.",
+    "chain": "input", "handle": 10, "line": 0, "rule": 'iifname "enp0s8" ip saddr 192.168.56.0/24 tcp dport 22 accept',
+    "actions": []}
+ANALYSIS_ASK_RULE = 'iifname "enp0s3" tcp dport 22 ct state new limit rate 10/minute ask'
+ANALYSIS_ASK_ADDR = "203.0.113.231"
+# программы, запрет которых задевает больше, чем кажется (как apptrust.critical службы)
+INTERPRETERS = re.compile(r"^(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|php[0-9.]*|lua[0-9.]*|java|"
+                          r"bash|sh|dash|zsh|ksh|fish|pwsh|tclsh[0-9.]*|wish[0-9.]*)$")
+SYSTEM_PROGS = {
+    "systemd-resolved": "DNS всего компьютера — перестанут открываться сайты по именам",
+    "NetworkManager": "управление сетью — Wi-Fi и проводные подключения",
+    "systemd-networkd": "управление сетью", "systemd-timesyncd": "синхронизация времени",
+    "chronyd": "синхронизация времени", "dhclient": "получение адреса по DHCP", "sshd": "удалённый доступ по SSH",
+    "snapd": "установка и обновление snap-программ", "rubezhd": "сам межсетевой экран «Рубеж»"}
+NEED_CONFIRM = "нужно подтверждение: "
+
+
+def critical(path: str) -> str:
+    """Почему запрет этой программы опасен; '' — обычная программа."""
+    base = path.rsplit("/", 1)[-1]
+    if INTERPRETERS.match(base):
+        extra = " — в том числе служебные программы Ubuntu и rubezh-gui" if base.startswith("python") else ""
+        return (f"{base} — интерпретатор: запрет коснётся всех программ, написанных на нём{extra}. "
+                "Запретить конкретный скрипт по программе нельзя — используйте правило по пользователю или адресу")
+    if base in SYSTEM_PROGS:
+        return f"{base} — системный компонент: {SYSTEM_PROGS[base]}"
+    if path.startswith("/usr/lib/apt/methods/"):
+        return f"{base} — загрузка пакетов apt: перестанут работать установка и обновления"
+    return ""
 
 # (секунд назад, направление, вердикт, src, sport, dst, dport, интерфейс, программа, путь, правило, протокол)
 EVENTS = [
@@ -635,8 +668,24 @@ class DemoClient:
             listing = self._rules_text(True) if self.text == self.versions.get(42) and self.version == 42 \
                 else self.text
             return {"text": self.text, "listing": listing, "version": self.version, "status": self.status_,
-                    "deadline": self.deadline, "warnings": list(WARNINGS), "history": [dict(h) for h in self.history],
-                    "managed": self._managed()}
+                    "deadline": self.deadline, "warnings": list(WARNINGS), "analysis": self._analysis(),
+                    "history": [dict(h) for h in self.history], "managed": self._managed()}
+
+    def _analysis(self) -> list[dict]:
+        """Пункты анализатора: ошибка (правило перекрыто правилом) и к сведению (правило перекрыто решением
+        из чёрного списка — пока оно есть; после «Снять запрет» пункт исчезает)."""
+        out = [dict(ANALYSIS_ERROR, actions=[])]
+        v = self._find("address", "", ANALYSIS_ASK_ADDR)
+        if v and v["action"] == "deny":
+            until = ("до " + time.strftime("%d.%m %H:%M", time.localtime(v["expires"]))) if v["expires"] else "бессрочно"
+            out.append({
+                "level": "info", "title": f"Правило «спросить» не срабатывает для адреса {ANALYSIS_ASK_ADDR}",
+                "text": f"Адрес {ANALYSIS_ASK_ADDR} в чёрном списке {until} ({v['origin_text']}), поэтому правило "
+                        f"«{ANALYSIS_ASK_RULE}» для него сейчас не срабатывает.",
+                "chain": "input", "handle": 8, "line": 0, "rule": ANALYSIS_ASK_RULE,
+                "actions": [{"action": "verdict_del", "id": v["id"], "label": "Снять запрет"},
+                            {"action": "open", "section": "blacklist", "label": "Открыть в чёрном списке"}]})
+        return out
 
     def _tick(self) -> None:
         self._expire_prompts()
@@ -724,7 +773,7 @@ class DemoClient:
                             "first": t - 86400 * 3 - i * 5000, "last": t - 60 - i * 900, "conns": conns,
                             "denied": conns if origin == "modified" else 0, "origin": origin,
                             "origin_text": ORIGIN_RU[origin], "pkg": pkg, "ver": ver, "state": state,
-                            "state_auto": auto,
+                            "state_auto": auto, "critical": critical(path),
                             "dests": [{"dst": d, "dport": p, "proto": pr, "n": n, "site": s}
                                       for d, p, pr, n, s in dests],
                             "verdict": ({k: v[k] for k in ("id", "scope", "object", "action", "origin", "who",
@@ -740,7 +789,8 @@ class DemoClient:
 
     def apps_installed(self, q: str = "") -> dict:
         q = (q or "").strip().lower()
-        return {"items": [{"name": n, "path": p, "pkg": pkg, "desc": d} for n, p, pkg, d in INSTALLED
+        return {"items": [{"name": n, "path": p, "pkg": pkg, "desc": d, "critical": critical(p)}
+                          for n, p, pkg, d in INSTALLED
                           if not q or q in f"{n} {p} {pkg}".lower()]}
 
     def set_cgroup(self, enabled: bool) -> dict:
@@ -792,9 +842,12 @@ class DemoClient:
         return scope or "input", obj
 
     def verdict_put(self, kind: str, obj: str, action: str, scope: str = "", ttl: float | None = None,
-                    reason: str = "") -> dict:
+                    reason: str = "", confirm: bool = False) -> dict:
         self._need("operator")
         scope, obj = self._check_verdict(kind, scope, obj, action)
+        if kind == "app" and action == "deny" and scope == "path" and not confirm and critical(obj):
+            why = critical(obj)                           # как служба: без confirm запрет важной программы — 409
+            raise ApiError(409, NEED_CONFIRM + why, {"error": NEED_CONFIRM + why, "confirm": why})
         with self.lock:
             old = self._find(kind, scope, obj)
             if action == "mode":                              # «по режиму работы»: решение снимается
@@ -806,13 +859,13 @@ class DemoClient:
                 self.prompts_ = [p for p in self.prompts_ if not (p["kind"] == "app" and p["info"]["path"] == obj)]
             return {"id": v["id"], "verdict": self._vout(v)}
 
-    def verdict_many(self, action: str, items: list[dict], ttl: float | None = None) -> dict:
+    def verdict_many(self, action: str, items: list[dict], ttl: float | None = None, confirm: bool = False) -> dict:
         self._need("operator")
         done, errors = [], []
         for it in items or []:
             try:
                 done.append(self.verdict_put(it.get("kind", ""), it.get("object", ""), action,
-                                             it.get("scope", ""), ttl))
+                                             it.get("scope", ""), ttl, confirm=confirm))
             except ApiError as e:
                 errors.append({"object": it.get("object", ""), "error": e.message})
         return {"done": done, "errors": errors}

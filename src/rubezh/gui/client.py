@@ -390,8 +390,9 @@ class ApiClient:
         return self.get("/api/verdicts", kind=kind, action=action)
 
     def verdict_put(self, kind: str, obj: str, action: str, scope: str = "", ttl: float | None = None,
-                    reason: str = "") -> dict:
-        """Решение вручную. action: allow / deny / ask; mode — «по режиму работы» (решение снимается)."""
+                    reason: str = "", confirm: bool = False) -> dict:
+        """Решение вручную. action: allow / deny / ask; mode — «по режиму работы» (решение снимается).
+        confirm — подтверждение запрета важной программы (без него служба отвечает 409 с причиной)."""
         body: dict = {"kind": kind, "object": obj, "action": action}
         if scope:
             body["scope"] = scope
@@ -399,13 +400,18 @@ class ApiClient:
             body["ttl"] = ttl
         if reason:
             body["reason"] = reason
+        if confirm:
+            body["confirm"] = True
         return self.post("/api/verdicts", body)
 
-    def verdict_many(self, action: str, items: list[dict], ttl: float | None = None) -> dict:
-        """Одно решение для нескольких объектов: items — [{kind, scope?, object}]; {done, errors: [{object, error}]}."""
+    def verdict_many(self, action: str, items: list[dict], ttl: float | None = None, confirm: bool = False) -> dict:
+        """Одно решение для нескольких объектов: items — [{kind, scope?, object}]; {done, errors: [{object, error}]}.
+        confirm — подтверждение запрета важных программ."""
         body: dict = {"action": action, "items": items}
         if ttl is not None:
             body["ttl"] = ttl
+        if confirm:
+            body["confirm"] = True
         return self.post("/api/verdicts/many", body)
 
     def verdict_del(self, vid: int) -> dict:
