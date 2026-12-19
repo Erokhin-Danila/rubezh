@@ -58,10 +58,6 @@ class TrayService(QObject):
     def available(self) -> bool:
         return self.tray is not None
 
-    def notify(self, title: str, text: str) -> None:
-        if self.tray:
-            self.tray.showMessage(title, text, app_icon(), 8000)
-
     def _activated(self, reason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             self.open_requested.emit()

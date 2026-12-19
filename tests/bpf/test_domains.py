@@ -137,24 +137,15 @@ def test_admin_allow_beats_listed_child(d):
 
 
 def test_ask_modes(d):
+    """Этап 20: по сайтам оператора не спрашивают — в интерактивном режиме подозрительный сайт сразу сброшен."""
     d.put("gogle.com", 2, 7)
-    key = ASK_KEY.pack(3, 0, 0, 0, dhash("gogle.com"), bytes(16))
-    assert d.tls("www.gogle.com") == SHOT, "интерактивный: ждём решения (молча)"
+    assert d.tls("www.gogle.com") == REDIRECT, "интерактивный: сразу сброс, без запроса"
     ev = d.poll()
-    assert [e.kind for e in ev] == ["domask"] and ev[0].dhit == dhash("gogle.com")
-    assert d.again(client_hello("www.gogle.com")) == SHOT, "повтор до решения — снова ждём, без нового запроса"
-    assert d.poll() == []
-    for _ in range(15):                                # повторов больше лимита разбираемых пакетов — всё равно ждём
-        assert d.again(client_hello("www.gogle.com")) == SHOT
-    d.m.need("ask_dec").update(key, ASK_DEC.pack(0, 1, 0))
-    assert d.again(client_hello("www.gogle.com")) == OK, "оператор разрешил"
-    d.m.need("ask_dec").update(key, ASK_DEC.pack(0, 2, 0))
-    assert d.tls("gogle.com") == REDIRECT, "оператор запретил"
+    assert "domask" not in [e.kind for e in ev]
+    assert ev and ev[0].verdict == "reject" and events.prefix_of(ev[0], {}) == "сайт: подозр."
     d.flags(CFG_DROP_BAD | CFG_DOMAINS | CFG_STRICT)
-    d.m.need("ask_dec").delete(key)
     assert d.tls("gogle.com") == REDIRECT, "строгий"
     d.flags(CFG_DROP_BAD | CFG_DOMAINS | CFG_LEARNING)
-    d.m.need("ask_seen").delete(key)                  # запрос был меньше 5 с назад — событие ограничено
     d.poll()
     assert d.tls("mail.gogle.com") == OK, "обучение"
     ev = d.poll()

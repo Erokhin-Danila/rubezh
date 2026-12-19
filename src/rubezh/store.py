@@ -216,6 +216,82 @@ MIGRATIONS = [
         expires REAL                        -- время Unix; NULL — бессрочно
     );
     """,
+    # 8 — этап 20: единые решения. Одна таблица verdicts вместо decisions / app_trust / dom_trust / blacklist;
+    # на месте старых таблиц — представления с прежними столбцами (для чтения фильтрами программ и сайтов).
+    # Управляемый блок правил хранится в версии (столбец managed).
+    """
+    ALTER TABLE ruleset_versions ADD COLUMN managed TEXT NOT NULL DEFAULT '';
+    CREATE TABLE verdicts (
+        id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind    TEXT NOT NULL CHECK (kind IN ('address', 'port', 'app', 'site')),
+        scope   TEXT NOT NULL DEFAULT '',   -- port: input/forward; app: path/package/folder/file
+        object  TEXT NOT NULL,              -- сеть / «адрес|протокол|порт» / путь, пакет, папка, ключ / имя
+        action  TEXT NOT NULL CHECK (action IN ('allow', 'deny', 'ask')),
+        origin  TEXT NOT NULL,              -- prompt / manual / auto / kill
+        prompt  INTEGER,
+        who     TEXT NOT NULL,
+        created REAL NOT NULL,
+        expires REAL,                       -- время Unix; NULL — бессрочно
+        akey    TEXT,                       -- ключ ask_dec (порт, программа «один раз»)
+        title   TEXT NOT NULL DEFAULT '',
+        info    TEXT NOT NULL DEFAULT '{}',
+        reason  TEXT NOT NULL DEFAULT '',
+        UNIQUE (kind, scope, object)
+    );
+    CREATE INDEX verdicts_akey ON verdicts(akey);
+    INSERT OR IGNORE INTO verdicts (kind, scope, object, action, origin, who, created)
+        SELECT 'app', scope, value, action, 'manual', who, created FROM app_trust;
+    INSERT OR IGNORE INTO verdicts (kind, scope, object, action, origin, who, created)
+        SELECT 'site', '', name, action, 'manual', who, created FROM dom_trust WHERE action IN ('allow', 'deny');
+    INSERT OR IGNORE INTO verdicts (kind, scope, object, action, origin, prompt, who, created, expires, title, info, reason)
+        SELECT 'address', '', net, 'deny',
+            CASE WHEN source = 'разрыв соединения' THEN 'kill' WHEN source LIKE 'запрос №%' THEN 'prompt' ELSE 'manual' END,
+            CASE WHEN source LIKE 'запрос №%' THEN CAST(substr(source, 9) AS INTEGER) END,
+            who, created, expires, '', json_object('source', source), reason FROM blacklist;
+    INSERT OR IGNORE INTO verdicts (kind, scope, object, action, origin, prompt, who, created, expires, akey, title, info)
+        SELECT 'port', CASE WHEN json_extract(info, '$.hook') = 'forward' THEN 'forward' ELSE 'input' END,
+            json_extract(info, '$.src') || '|' || COALESCE(json_extract(info, '$.proto'), 'tcp') || '|'
+                || json_extract(info, '$.dport'),
+            CASE verdict WHEN 'accept' THEN 'allow' ELSE 'deny' END, 'prompt', prompt, who, created, expires, akey,
+            title, info
+        FROM decisions WHERE kind = 'input' AND json_extract(info, '$.src') IS NOT NULL
+            AND json_extract(info, '$.dport') IS NOT NULL;
+    INSERT OR IGNORE INTO verdicts (kind, scope, object, action, origin, prompt, who, created, expires, akey, title, info)
+        SELECT 'app', CASE WHEN COALESCE(json_extract(info, '$.path'), '') LIKE '/%' AND expires IS NULL
+                           THEN 'path' ELSE 'file' END,
+            CASE WHEN COALESCE(json_extract(info, '$.path'), '') LIKE '/%' AND expires IS NULL
+                 THEN json_extract(info, '$.path') ELSE akey END,
+            CASE verdict WHEN 'accept' THEN 'allow' ELSE 'deny' END, 'prompt', prompt, who, created, expires,
+            CASE WHEN COALESCE(json_extract(info, '$.path'), '') LIKE '/%' AND expires IS NULL THEN NULL ELSE akey END,
+            title, info
+        FROM decisions WHERE kind = 'app';
+    INSERT OR IGNORE INTO verdicts (kind, scope, object, action, origin, prompt, who, created, expires, title, info)
+        SELECT 'site', '', lower(COALESCE(json_extract(info, '$.registrable'), json_extract(info, '$.domain'))),
+            CASE verdict WHEN 'accept' THEN 'allow' ELSE 'deny' END, 'prompt', prompt, who, created, expires, title, info
+        FROM decisions WHERE kind = 'domain'
+            AND COALESCE(json_extract(info, '$.registrable'), json_extract(info, '$.domain')) IS NOT NULL;
+    DROP TABLE decisions;
+    DROP TABLE app_trust;
+    DROP TABLE dom_trust;
+    DROP TABLE blacklist;
+    CREATE VIEW decisions AS
+        SELECT id, created, who, akey, title, CASE action WHEN 'allow' THEN 'accept' ELSE 'drop' END AS verdict,
+               expires, CASE kind WHEN 'port' THEN 'input' ELSE kind END AS kind, info, prompt
+        FROM verdicts WHERE akey IS NOT NULL AND action IN ('allow', 'deny');
+    CREATE VIEW app_trust AS
+        SELECT id, scope, object AS value, action, who, created FROM verdicts
+        WHERE kind = 'app' AND scope IN ('path', 'package', 'folder')
+            AND (expires IS NULL OR expires > CAST(strftime('%s', 'now') AS REAL));
+    CREATE VIEW dom_trust AS
+        SELECT id, object AS name, action, who, created FROM verdicts
+        WHERE kind = 'site' AND (expires IS NULL OR expires > CAST(strftime('%s', 'now') AS REAL));
+    CREATE VIEW blacklist AS
+        SELECT object AS net, created, who,
+               CASE origin WHEN 'kill' THEN 'разрыв соединения' WHEN 'prompt' THEN 'запрос №' || prompt
+                           WHEN 'auto' THEN 'нет решения за 120 с, запрос №' || prompt ELSE 'вручную' END AS source,
+               reason, expires, id
+        FROM verdicts WHERE kind = 'address' AND action = 'deny';
+    """,
 ]
 
 
@@ -242,7 +318,7 @@ class Store:
 
     # ---------- версии ----------
     def add_version(self, author: str, source: str, text: str, handles: dict, next_handle: int,
-                    status: str, deadline: float | None = None, comment: str = "") -> int:
+                    status: str, deadline: float | None = None, comment: str = "", managed: str = "") -> int:
         """Новая версия. Статус active вытесняет прежнюю активную (→ old)."""
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
@@ -251,9 +327,9 @@ class Store:
                     self.db.execute("UPDATE ruleset_versions SET status = 'old' WHERE status = 'active'")
                 cur = self.db.execute(
                     "INSERT INTO ruleset_versions (created, author, source, comment, text, handles, "
-                    "next_handle, status, deadline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "next_handle, status, deadline, managed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (time.time(), author, source, comment, text, json.dumps(handles), next_handle,
-                     status, deadline))
+                     status, deadline, managed))
                 self.db.execute("COMMIT")
                 return cur.lastrowid
             except BaseException:

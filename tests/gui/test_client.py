@@ -36,6 +36,16 @@ class FakeMap(dict):
             raise OSError("нет ключа")
         del self[bytes(k)]
 
+    def update_batch(self, keys, values):                         # карта имён сайтов (dom_dec): ключ — 8 байт
+        n = len(keys) // 8
+        vs = len(values) // n if n else 0
+        for i in range(n):
+            self[bytes(keys[i * 8:i * 8 + 8])] = bytes(values[i * vs:i * vs + vs])
+
+    def delete_batch(self, keys):
+        for i in range(len(keys) // 8):
+            self.pop(bytes(keys[i * 8:i * 8 + 8]), None)
+
 
 class FakeMaps:
     def __init__(self):
@@ -235,11 +245,12 @@ def test_prompts_and_users(env):
     srv, fm, st = env
     now = time.time()
     st.db.execute("INSERT INTO prompts (created, last, akey, kind, title, info, status) "
-                  "VALUES (?, ?, ?, 'input', '10.0.0.5 → порт 22/tcp (input)', '{}', 'pending')",
-                  (now, now, "01" + "00" * 31))
+                  "VALUES (?, ?, ?, 'input', '10.0.0.5 → порт 22/tcp (input)', ?, 'pending')",
+                  (now, now, "01" + "00" * 31, json.dumps({"src": "10.0.0.5", "dport": 22, "proto": "tcp"})))
     c = login(srv, "oper", "oper-pass-1")
     p = c.prompts()
-    assert p["keep"] == 7 * 86400 and "ttl" not in p and len(p["prompts"]) == 1
+    assert p["ttl"] == 120 and len(p["prompts"]) == 1                  # этап 20: срок решения 120 с
+    assert p["prompts"][0]["deadline"] == pytest.approx(now + 120)
     r = c.decide(p["prompts"][0]["id"], "allow", 0)
     assert r["verdict"] == "accept" and r["expires"] is None
     with pytest.raises(ApiError) as e:
@@ -276,11 +287,12 @@ def test_decide_blacklist_and_decisions_filter(env):
     assert "192.168.0.35/32" in fm.bl
     bl = c.blacklist()
     assert bl["items"][0]["source"] == f"запрос №{p1}" and bl["items"][0]["who"] == "oper"
-    assert [d["id"] for d in bl["denied"]] == [d["id"] for d in c.decisions(verdict="drop")["decisions"]] != []
+    assert bl["items"][0]["id"] and bl["denied"] == []                # этап 20: адрес — решение «адрес», не «порт»
     r = c.decide(p2, "allow", 0)                                  # без blacklist — поле не отправляется
     assert r["blacklisted"] is None and r["where"] == "Соединения"
-    assert [d["verdict"] for d in c.decisions(kind="input")["decisions"]] == ["drop", "accept"]
+    assert [d["verdict"] for d in c.decisions(kind="input")["decisions"]] == ["accept"]
     assert [d["verdict"] for d in c.decisions(verdict="accept")["decisions"]] == ["accept"]
+    assert c.verdicts(kind="address")["verdicts"][0]["origin_text"] == f"по запросу №{p1}"
     assert c.decisions(kind="app")["decisions"] == []
     assert c.decisions()["decisions"][0]["object"] == "192.168.0.35 → порт 22/tcp"
     v = login(srv, "view", "view-pass-1")
@@ -301,7 +313,7 @@ def test_decide_many_and_blacklist_tabs(env):
                       "VALUES (?, ?, ?, 'input', ?, ?, 'pending')", (now, now + n, f"0{n}" + "00" * 31, f"ssh {ip}", info))
     c = login(srv, "oper", "oper-pass-1")
     p = c.prompts()
-    assert "ttl" not in p and p["keep"] == 7 * 86400
+    assert p["ttl"] == 120
     ids = [x["id"] for x in p["prompts"]]
     assert [x["last"] for x in p["prompts"]] == sorted((x["last"] for x in p["prompts"]), reverse=True)   # новые — первыми
     r = c.decide_many(ids + [9999], "deny", None, blacklist=True)
@@ -309,13 +321,19 @@ def test_decide_many_and_blacklist_tabs(env):
     assert c.prompts()["prompts"] == []
     bl = c.blacklist()
     assert {i["net"] for i in bl["items"]} == {"192.168.0.35/32", "192.168.0.36/32", "192.168.0.37/32"}
-    assert len(bl["ports"]) == 3 and bl["apps"] == [] and bl["sites"] == []
-    port = bl["ports"][0]
+    assert bl["ports"] == [] and bl["apps"] == [] and bl["sites"] == []      # этап 20: весь адрес, не порт
+    c.verdict_del(bl["items"][0]["id"])                           # снятие из «Чёрного списка» — решение удалено
+    assert len(c.blacklist()["items"]) == 2 and len(c.verdicts(kind="address")["verdicts"]) == 2
+    info = json.dumps({"src": "192.168.0.38", "dst": "10.0.0.1", "dport": 22, "proto": "tcp", "hook": "input"})
+    st.db.execute("INSERT INTO prompts (created, last, akey, kind, title, info, status) "
+                  "VALUES (?, ?, ?, 'input', 'ssh 192.168.0.38', ?, 'pending')", (now, now, "05" + "00" * 31, info))
+    c.decide_many([c.prompts()["prompts"][0]["id"]], "deny", None)  # «Запретить порт»
+    port = c.blacklist()["ports"][0]
     assert (port["device"], port["port"], port["proto"], port["target"], port["hook"]) == (
-        "192.168.0.37", 22, "tcp", "10.0.0.1", "input")
+        "192.168.0.38", 22, "tcp", "10.0.0.1", "input")
     assert port["where"] == "Чёрный список → Порты"
     c.forget(port["id"])
-    assert len(c.blacklist()["ports"]) == 2
+    assert c.blacklist()["ports"] == []
     v = login(srv, "view", "view-pass-1")
     with pytest.raises(ApiError) as e:
         v.decide_many([ids[0]], "deny")
@@ -461,3 +479,29 @@ def test_settings_roundtrip(tmp_path):
     assert load_settings(p)["pins"] == {"a:1": "ff"}
     (tmp_path / "x" / "gui.json").write_text("не json", encoding="utf-8")
     assert load_settings(p) == {}
+
+
+def test_unified_verdicts_client_methods(env):
+    """Этап 20: единые решения — путь и тело запросов клиента; права наблюдателя; удаление решения."""
+    srv, fm, st = env
+    c = login(srv, "oper", "oper-pass-1")
+    c.verdict_put("address", "203.0.113.77", "deny", ttl=600, reason="тест")
+    found = c.verdicts(kind="address", action="deny")["verdicts"]
+    assert [v["object"] for v in found] == ["203.0.113.77/32"] and found[0]["reason"] == "тест"
+    r = c.verdict_many("deny", [{"kind": "site", "object": "casino-bonus.top"}])
+    assert r["errors"] == [] and len(r["done"]) == 1
+    assert c.verdicts(kind="site")["verdicts"][0]["object"] == "casino-bonus.top"
+    assert "items" in c.apps_installed("")
+    tm = c.timeout_get()
+    assert tm["prompt_ttl"] == 120 and tm["input"] in ("blacklist", "port")
+    with pytest.raises(ApiError) as e:
+        c.timeout_set(input="port")                              # менять может только администратор
+    assert e.value.status == 403
+    v = login(srv, "view", "view-pass-1")
+    v.verdicts()                                               # просмотр — всем
+    with pytest.raises(ApiError) as e:
+        v.verdict_put("address", "203.0.113.78", "deny")
+    assert e.value.status == 403
+    for item in found + c.verdicts(kind="site")["verdicts"]:
+        c.verdict_del(item["id"])
+    assert c.verdicts()["verdicts"] == []

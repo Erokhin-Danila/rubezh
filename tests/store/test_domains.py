@@ -218,13 +218,9 @@ def test_prompt_for_domain(env):
     p.domain_title = f.title_of
     e = ev("domask", "www.gogle.com", flags=0, verdict="ask", hit=D.dhash("gogle.com"))
     p.on_event(e, "сайт: запрос")
-    pend = p.pending()
-    assert len(pend) == 1 and pend[0]["kind"] == "domain"
-    assert pend[0]["akey"] == ASK_KEY.pack(3, 0, 0, 0, D.dhash("gogle.com"), bytes(16)).hex()
-    p.decide(pend[0]["id"], "allow", "operator", 0)
-    v = fm.need("ask_dec")[bytes.fromhex(pend[0]["akey"])]
-    assert struct.unpack("<QII", v)[1] == 1
+    assert p.pending() == [], "этап 20: по сайтам оператора не спрашивают — только запись в журнал"
     assert st.db.execute("SELECT domain FROM events").fetchone()[0] == "www.gogle.com"
+    assert ASK_KEY and struct
 
 
 def test_bundled_reference_list(tmp_path):

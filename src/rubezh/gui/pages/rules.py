@@ -21,6 +21,13 @@ from ..widgets import Cell, DataTable, Notice, Segmented, button, card, hbox, la
 from .base import Page
 
 
+MANAGED_NOTE = ("Запреты из «Запросов», «Чёрного списка», «Приложений» и «Сайтов» автоматически попадают сюда и в "
+                "карты ядра; правится в тех разделах. Блок нельзя редактировать вручную: он подставляется в начало "
+                "цепочек при каждой компиляции и не возвращается откатом версии.")
+KIND_RU = {"address": "адрес", "port": "адрес → порт", "app": "программа", "site": "сайт"}
+SCOPE_RU = {"package": "пакет", "folder": "папка"}
+
+
 class _Numbers(QWidget):
     def __init__(self, editor: "CodeEditor"):
         super().__init__(editor)
@@ -128,8 +135,8 @@ class RulesPage(Page):
         # заголовок раздела: версия, состояние, история, вид
         self.summary = label("", "muted")
         self.hist_btn = button("История версий", "link", on_click=self.toggle_history)
-        self.view = Segmented([("struct", "Структура"), ("text", "Текст")])
-        self.view.changed.connect(lambda v: self.stack.setCurrentIndex(0 if v == "struct" else 1))
+        self.view = Segmented([("struct", "Структура"), ("text", "Текст"), ("managed", "Решения")])
+        self.view.changed.connect(lambda v: self.stack.setCurrentIndex(["struct", "text", "managed"].index(v)))
         self.add_btn = button("＋ Добавить правило", "primary", "Конструктор: направление, протокол, адреса, порты, "
                               "действие — без ручной правки текста", on_click=self.open_builder)
         lay.addLayout(hbox(self.summary, None, self.add_btn, self.hist_btn, self.view))
@@ -172,10 +179,40 @@ class RulesPage(Page):
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_struct())
         self.stack.addWidget(self._build_text())
+        self.stack.addWidget(self._build_managed())
         lay.addWidget(self.stack, 1)
         self.update_buttons()
 
     # ---------- построение ----------
+    def _build_managed(self) -> QWidget:
+        """Блок «Решения — управляется Рубежом»: только чтение; правится в «Запросах», «Чёрном списке» и т. д."""
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        lay.addWidget(label("Решения — управляется Рубежом", "h2"))
+        lay.addWidget(label(MANAGED_NOTE, "small", wrap=True))
+        self.managed_err = Notice()
+        lay.addWidget(self.managed_err)
+        self.managed_text = QPlainTextEdit()
+        self.managed_text.setObjectName("editor")
+        self.managed_text.setFont(mono_font(10))
+        self.managed_text.setReadOnly(True)
+        self.managed_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.managed_text.setMinimumHeight(140)
+        lay.addWidget(self.managed_text, 1)
+        self.managed_table = DataTable(["Вид", "Объект", "Происхождение", "Кто", "Срок"],
+                                       [130, None, 220, 110, 160], "Запретов из решений нет.")
+        self.managed_table.setMinimumHeight(140)
+        self.managed_table.itemSelectionChanged.connect(self.update_buttons)
+        box = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
+        box.layout().addWidget(self.managed_table)
+        lay.addWidget(box, 1)
+        self.managed_del = button("Снять", "drop", "Удалить решение везде: в чёрном списке, правилах и разделах",
+                                  on_click=self.remove_managed)
+        lay.addLayout(hbox(label("Выберите строку:", "small"), self.managed_del, None))
+        return w
+
     def _build_struct(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
@@ -319,6 +356,7 @@ class RulesPage(Page):
                 self.diag_card.hide()
         self.chains = parse_listing(d.get("listing") or "")
         self.render_chains()
+        self.render_managed()
         hist = d.get("history") or []
         self.history.set_rows([[f"v{h['id']}", fmt.fmt_dt(h.get("created")), h.get("author") or "",
                                 Cell(h.get("source") or "", color=COLORS["muted"]), h.get("comment") or "",
@@ -408,6 +446,40 @@ class RulesPage(Page):
         self.rules_table.set_rows(rows, [(ch["name"], r["handle"]) for r in ch["rules"]])
         self.update_buttons()
 
+    def managed(self) -> dict:
+        return (self.data or {}).get("managed") or {}
+
+    def render_managed(self) -> None:
+        m = self.managed()
+        vs = m.get("verdicts") or []
+        self.view.set_counts({"managed": len(vs)})
+        if m.get("error"):
+            self.managed_err.show_message("warn", "Блок решений не компилируется — запреты из решений в правилах "
+                                          "не действуют (в картах ядра они остались)", [str(m["error"])])
+        else:
+            self.managed_err.hide()
+        text = m.get("text") or ""
+        if self.managed_text.toPlainText() != text:
+            self.managed_text.setPlainText(text)
+        now = self.client.now()
+        self.managed_table.set_rows(
+            [[KIND_RU.get(v.get("kind"), v.get("kind") or "—") + (f" ({SCOPE_RU[v['scope']]})" if v.get("scope") in SCOPE_RU
+                                                                  else ""),
+              Cell(v.get("label") or "", mono=True), v.get("origin_text") or "—", Cell(v.get("who") or "", mono=True),
+              f"до {fmt.fmt_dt(v['expires'])}" if v.get("expires") else "бессрочно"] for v in vs],
+            [v["id"] for v in vs])
+        self.update_buttons()
+
+    def remove_managed(self) -> None:
+        vid = self.managed_table.selected_key()
+        if vid is None:
+            return
+        if QMessageBox.question(self, "Снять решение", "Решение будет удалено везде: в чёрном списке, правилах и "
+                                "разделах. Следующее подключение снова пойдёт по правилам и режиму работы.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.act(lambda: self.client.verdict_del(vid), "Решение снято везде", lambda _: self.refresh())
+
     @staticmethod
     def tab_title(c: dict) -> str:
         if c.get("hook") == "ingress":
@@ -451,6 +523,13 @@ class RulesPage(Page):
             self.del_btn.setEnabled(can_del)
             self.del_btn.setToolTip(tip or ("" if sel is None or sel[1] is not None
                                             else "Номер правила неизвестен — удалите строку в виде «Текст»"))
+        if hasattr(self, "managed_del"):
+            mv = next((v for v in self.managed().get("verdicts") or [] if v["id"] == self.managed_table.selected_key()),
+                      None)
+            adm_row = bool(mv and mv.get("scope") in ("package", "folder"))
+            can_m = self.allowed("ops") and mv is not None and (not adm_row or self.win.role == "admin")
+            self.managed_del.setEnabled(can_m)
+            self.managed_del.setToolTip("" if self.allowed("ops") else self.denied_tip())
         key, d = self.history.selected_key(), self.data or {}
         is_active = key is not None and d.get("version") == key and d.get("status") == "active"
         self.restore_btn.setEnabled(ok and key is not None and not is_active)

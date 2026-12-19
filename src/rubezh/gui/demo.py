@@ -14,7 +14,7 @@ import zlib
 from .client import ApiError
 
 HOOKS = ("input", "forward", "output", "connect")
-PROMPT_KEEP = 7 * 86400                      # запрос ждёт решения (как на службе), без истечения за минуты
+PROMPT_TTL = 120                             # запрос ждёт решения 120 с, затем — автоблокировка (как на службе)
 VERDICT_WORD = re.compile(r"\b(accept|drop|reject|ask)\b")
 
 # цепочка → (заголовок, [(условие, вердикт, пакетов, комментарий)])
@@ -93,29 +93,57 @@ CONNS = [
     ("chronyd", 701, "output", "192.168.56.102:123", "10.10.0.1:123", "udp", "ESTABLISHED", 1960, 1960),
 ]
 
-# (программа, путь, пользователь, подключений, решение, id решения, происхождение, пакет, версия, адреса)
+# (название, описание, команда, путь, пользователь, подключений, происхождение, пакет, версия,
+#  адреса [(адрес, порт, протокол, раз, сайт)])
 APPS = [
-    ("curl", "/usr/bin/curl", "danila", 14, None, None, "verified", "curl", "8.5.0-2ubuntu10.6",
-     [("93.184.216.34", 443, "tcp", 9), ("1.1.1.1", 443, "tcp", 5)]),
-    ("python3.12", "/usr/bin/python3.12", "danila", 27, None, None, "verified", "python3.12", "3.12.3-1ubuntu0.8",
-     [("10.20.0.2", 8081, "tcp", 21), ("151.101.0.223", 443, "tcp", 6)]),
-    ("firefox", "/snap/firefox/6738/usr/lib/firefox/firefox", "danila", 6104, "accept", 31, "snap", "firefox",
-     "6738", [("142.250.74.110", 443, "tcp", 2810), ("77.88.55.88", 443, "tcp", 1220)]),
-    ("apt", "/usr/lib/apt/methods/http", "_apt", 340, "accept", 32, "verified", "apt", "2.8.3",
-     [("91.189.91.81", 80, "tcp", 300), ("185.125.190.36", 80, "tcp", 40)]),
-    ("nc", "/usr/bin/nc.openbsd", "danila", 12, "drop", 33, "verified", "netcat-openbsd", "1.226-1ubuntu2",
-     [("203.0.113.9", 4444, "tcp", 12)]),
-    ("systemd-resolve", "/usr/lib/systemd/systemd-resolved", "systemd-resolve", 2200, None, None, "verified",
-     "systemd-resolved", "255.4-1ubuntu8.6", [("192.168.0.1", 53, "udp", 2150), ("8.8.8.8", 53, "udp", 50)]),
-    ("chronyd", "/usr/sbin/chronyd", "_chrony", 900, None, None, "verified", "chrony", "4.5-1ubuntu4.1",
-     [("185.125.190.57", 123, "udp", 900)]),
-    ("agent", "/opt/monitor/bin/agent", "root", 433, None, None, "foreign", "", "",
-     [("10.97.1.100", 1514, "tcp", 433)]),
-    ("sshd", "/usr/sbin/sshd", "root", 3, None, None, "modified", "openssh-server", "1:9.6p1-3ubuntu13.5",
-     [("198.51.100.23", 8443, "tcp", 3)]),
-    ("miner", "/home/danila/.cache/x/miner", "danila", 57, None, None, "foreign", "", "",
-     [("203.0.113.66", 3333, "tcp", 57)]),
+    ("Firefox", "Веб-браузер Mozilla Firefox", "firefox", "/snap/firefox/6738/usr/lib/firefox/firefox", "danila",
+     6104, "snap", "firefox", "6738",
+     [("142.250.74.110", 443, "tcp", 2810, "www.google.com"), ("77.88.55.88", 443, "tcp", 1220, "yandex.ru")]),
+    ("Терминал", "Эмулятор терминала GNOME", "gnome-terminal-", "/usr/libexec/gnome-terminal-server", "danila", 41,
+     "verified", "gnome-terminal", "3.52.0-1ubuntu2", [("91.189.91.81", 80, "tcp", 41, "archive.ubuntu.com")]),
+    ("curl", "Передача данных по URL", "curl", "/usr/bin/curl", "danila", 14, "verified", "curl", "8.5.0-2ubuntu10.6",
+     [("93.184.216.34", 443, "tcp", 9, "www.gogle.com"), ("1.1.1.1", 443, "tcp", 5, "")]),
+    ("python3.12", "Интерпретатор Python 3.12", "python3.12", "/usr/bin/python3.12", "danila", 27, "verified",
+     "python3.12", "3.12.3-1ubuntu0.8", [("10.20.0.2", 8081, "tcp", 21, ""), ("151.101.0.223", 443, "tcp", 6, "")]),
+    ("wazuh-modulesd", "Агент Wazuh: модули", "wazuh-modulesd", "/var/ossec/bin/wazuh-modulesd", "root", 433,
+     "foreign", "", "", [("10.97.1.100", 1514, "tcp", 433, "")]),
+    ("tool", "Неизвестная программа из домашней папки", "tool", "/home/danila/tool", "danila", 3, "foreign", "", "",
+     [("203.0.113.90", 8080, "tcp", 3, "")]),
+    ("netcat", "Сетевая утилита netcat (OpenBSD)", "nc", "/usr/bin/nc.openbsd", "danila", 12, "verified",
+     "netcat-openbsd", "1.226-1ubuntu2", [("203.0.113.9", 4444, "tcp", 12, "")]),
+    ("apt (http)", "Менеджер пакетов APT: загрузка по HTTP", "http", "/usr/lib/apt/methods/http", "_apt", 340,
+     "verified", "apt", "2.8.3", [("91.189.91.81", 80, "tcp", 300, "archive.ubuntu.com"),
+                                  ("185.125.190.36", 80, "tcp", 40, "")]),
+    ("systemd-resolved", "Служба разрешения имён", "systemd-resolve", "/usr/lib/systemd/systemd-resolved",
+     "systemd-resolve", 2200, "verified", "systemd-resolved", "255.4-1ubuntu8.6",
+     [("192.168.0.1", 53, "udp", 2150, ""), ("8.8.8.8", 53, "udp", 50, "dns.google")]),
+    ("chronyd", "Синхронизация времени", "chronyd", "/usr/sbin/chronyd", "_chrony", 900, "verified", "chrony",
+     "4.5-1ubuntu4.1", [("185.125.190.57", 123, "udp", 900, "")]),
+    ("Агент мониторинга", "Агент сбора метрик (из /opt/monitor)", "agent", "/opt/monitor/bin/agent", "root", 433,
+     "foreign", "", "", [("10.97.1.100", 1514, "tcp", 433, "")]),
+    ("sshd", "Сервер OpenSSH", "sshd", "/usr/sbin/sshd", "root", 3, "modified", "openssh-server",
+     "1:9.6p1-3ubuntu13.5", [("198.51.100.23", 8443, "tcp", 3, "")]),
+    ("miner", "Неизвестная программа из скрытой папки", "miner", "/home/danila/.cache/x/miner", "danila", 57,
+     "foreign", "", "", [("203.0.113.66", 3333, "tcp", 57, "")]),
 ]
+APP_NAMES = {a[3]: a[0] for a in APPS}
+# установленные программы для «Добавить программу…»: (название, путь, пакет, описание)
+INSTALLED = [
+    ("Firefox", "/snap/firefox/6738/usr/lib/firefox/firefox", "firefox", "Веб-браузер Mozilla Firefox"),
+    ("Thunderbird", "/snap/thunderbird/412/thunderbird", "thunderbird", "Почтовый клиент"),
+    ("LibreOffice Writer", "/usr/lib/libreoffice/program/soffice.bin", "libreoffice-core", "Текстовый процессор"),
+    ("Telegram", "/snap/telegram-desktop/6001/telegram-desktop", "telegram-desktop", "Мессенджер"),
+    ("Transmission", "/usr/bin/transmission-gtk", "transmission-gtk", "Торрент-клиент"),
+    ("VLC", "/usr/bin/vlc", "vlc", "Медиаплеер"),
+    ("Remmina", "/usr/bin/remmina", "remmina", "Клиент удалённого рабочего стола"),
+    ("Терминал", "/usr/libexec/gnome-terminal-server", "gnome-terminal", "Эмулятор терминала GNOME"),
+    ("curl", "/usr/bin/curl", "curl", "Передача данных по URL"),
+    ("wget", "/usr/bin/wget", "wget", "Загрузка файлов по HTTP и FTP"),
+    ("python3.12", "/usr/bin/python3.12", "python3.12", "Интерпретатор Python 3.12"),
+    ("Midnight Commander", "/usr/bin/mc", "mc", "Файловый менеджер"),
+]
+APP_COUNT_KEYS = ("allow", "deny", "ask", "mode", "pending")
+ORIGIN_TEXT = {"prompt": "по запросу", "manual": "вручную", "auto": "нет решения за 120 с", "kill": "разрыв соединения"}
 ORIGIN_RU = {"verified": "из пакета (проверена)", "modified": "из пакета, но изменена", "foreign": "не из пакета",
              "snap": "snap-пакет"}
 
@@ -132,7 +160,7 @@ SITES = [
     ("www.gogle.com", "gogle.com", "suspicious", "похож на google.com (пропущена буква)", "tls,dns", 900, 18, 3, 0,
      False, [("/snap/firefox/6738/usr/lib/firefox/firefox", 3)], None, None),
     ("sberbank-online.xyz", "sberbank-online.xyz", "suspicious", "содержит название sberbank.ru", "tls", 7200, 33,
-     2, 2, False, [("10.10.0.31", 2)], "drop", 51),
+     2, 2, False, [("10.10.0.31", 2)], None, None),
     ("dns.google", "dns.google", "doh", "известный сервер DNS-over-HTTPS", "tls", 86400, 47, 12, 12, False,
      [("/snap/firefox/6738/usr/lib/firefox/firefox", 12)], None, None),
     ("portal.zavod-rubezh.ru", "zavod-rubezh.ru", "normal", "защищаемое имя организации", "tls,dns", 86400 * 4, 120,
@@ -151,8 +179,8 @@ SITE_BY_IP = {"93.184.216.34": "www.gogle.com", "142.250.74.46": "www.google.com
 DOMAIN_EVENTS = [
     (6, "domain", "forward", "reject", "10.10.0.22", 52114, "203.0.113.77", 443, "enp0s9", "", "сайт: опасный", "tcp",
      "login.evil-bank.xyz"),
-    (18, "domask", "connect", "ask", "192.168.56.102", 51744, "93.184.216.34", 443, "enp0s3", "firefox",
-     "сайт: запрос", "tcp", "www.gogle.com"),
+    (18, "domain", "connect", "reject", "192.168.56.102", 51744, "93.184.216.34", 443, "enp0s3", "firefox",
+     "сайт: подозр.", "tcp", "www.gogle.com"),
     (33, "domain", "forward", "reject", "10.10.0.31", 40021, "203.0.113.78", 443, "enp0s9", "", "сайт: подозр.", "tcp",
      "sberbank-online.xyz"),
     (47, "domain", "connect", "reject", "192.168.56.102", 49002, "8.8.8.8", 443, "enp0s3", "firefox", "сайт: DoH",
@@ -176,25 +204,17 @@ SITE_NAME = re.compile(r"^(?!-)[\w-]{1,63}(\.[\w-]{1,63})+$")
 CAT_TEXT = {"listed": "опасный", "suspicious": "подозрительный", "doh": "сервер DoH", "exception": "исключение",
             "normal": "обычный"}
 VERDICT_TEXT = {"block": "соединение будет сброшено", "allow": "разрешён",
-                "allow+log": "режим «Обучение»: пропускается и записывается в журнал",
-                "ask": "режим «Интерактивный»: оператор получит запрос"}
+                "allow+log": "режим «Обучение»: пропускается и записывается в журнал"}
 MAX_IMPORT = 20 * 1024 * 1024
 
 
-KIND_WHERE = {"input": "Соединения", "app": "Приложения → Исключения", "domain": "Сайты → Исключения"}
-KIND_WHERE_DROP = {"input": "Чёрный список → Порты", "app": "Чёрный список → Приложения",
-                   "domain": "Чёрный список → Сайты"}
-
-
-def dec_object(kind: str, info: dict, title: str = "") -> str:
-    """Что разрешено или запрещено решением — коротко (как object_of на службе)."""
-    if kind == "input" and info.get("src"):
-        return f"{info['src']} → порт {info.get('dport')}/{info.get('proto', 'tcp')}"
-    if kind == "app":
-        return info.get("path") or info.get("comm") or title
-    if kind == "domain":
-        return info.get("registrable") or info.get("domain") or title
-    return title
+# где видно решение (поле where у /api/verdicts)
+WHERE = {("address", "deny"): "Чёрный список → Адреса · Правила", ("port", "deny"): "Чёрный список → Порты · Правила",
+         ("app", "deny"): "Приложения · Чёрный список → Приложения · Правила",
+         ("site", "deny"): "Сайты · Чёрный список → Сайты · Правила",
+         ("port", "allow"): "Соединения", ("app", "allow"): "Приложения", ("app", "ask"): "Приложения",
+         ("site", "allow"): "Сайты"}
+VERDICT_KINDS = ("address", "port", "app", "site")
 
 
 def site_parents(name: str) -> list[str]:
@@ -231,13 +251,13 @@ def site_classify(name: str) -> tuple[str, str, str]:
 
 def site_verdict(cat: str, ex: dict | None, dec: str | None, mode: str) -> str:
     """Что делает фильтр (так же, как на службе): исключение → списки и DoH → решение оператора → режим работы."""
-    by_mode = {"learning": "allow+log", "interactive": "ask", "strict": "block"}[mode]
+    by_mode = {"learning": "allow+log", "interactive": "block", "strict": "block"}[mode]   # сайт не «спрашивается»
     if ex:
         return {"allow": "allow", "deny": "block"}.get(ex["action"]) or by_mode
     if cat in ("listed", "doh"):
         return "block"
     if cat == "suspicious":
-        return by_mode if not dec else ("allow" if dec == "accept" else "block")
+        return by_mode
     return "allow"
 
 
@@ -268,84 +288,86 @@ class DemoClient:
         self.export_on = False
         self.xdp_on = ["enp0s3"]
         self.cgroup_on = True
-        self.app_ex = [{"id": 1, "scope": "folder", "value": "/opt/monitor/", "action": "allow", "who": "dorlov",
-                        "created": t - 7200},
-                       {"id": 2, "scope": "folder", "value": "/tmp/", "action": "deny", "who": "dorlov",
-                        "created": t - 50000}]
+        self.timeout = {"input": "blacklist", "ttl": 86400, "protect": ["10.10.0.5/32"], "protect_auto": True}
         self.prompts_ = [
-            {"id": 1, "created": t - 640, "last": t - 6, "hits": 9, "kind": "input",
+            {"id": 1, "created": t - 95, "last": t - 6, "hits": 9, "kind": "input",
              "title": "Пустить клиента к службе SSH?",
-             "info": {"src": "203.0.113.47", "sport": 51822, "dst": "192.168.56.102", "dport": 22, "proto": "tcp",
+             "info": {"src": "203.0.113.55", "sport": 51822, "dst": "192.168.56.102", "dport": 22, "proto": "tcp",
                       "hook": "input", "comm": "sshd", "pid": 812, "ifname": "enp0s3", "rule": "input №6"}},
             {"id": 2, "created": t - 9, "last": t - 9, "hits": 1, "kind": "app",
              "title": "/usr/bin/curl (danila) выходит в сеть",
              "info": {"path": "/usr/bin/curl", "comm": "curl", "user": "danila", "uid": 1000, "pid": 5127,
                       "dst": "93.184.216.34", "dport": 443, "proto": "tcp", "sha256": "9c1e7b…d2a04f",
                       "rule": "output №5"}},
-            {"id": 3, "created": t - 3600, "last": t - 41, "hits": 2, "kind": "input",
+            {"id": 3, "created": t - 60, "last": t - 41, "hits": 2, "kind": "input",
              "title": "Пустить клиента к PostgreSQL?",
              "info": {"src": "10.10.0.31", "sport": 60114, "dst": "192.168.56.102", "dport": 5432, "proto": "tcp",
                       "hook": "input", "comm": "postgres", "ifname": "enp0s9"}}]
-        # рассылка ботнета: подбор SSH с разных адресов (id 4–12), для каждого — свой запрос и своё число попыток
+        # рассылка ботнета: подбор SSH с разных адресов (id 4–12); у части запросов срок почти истёк
         for n, (ip, hits, first, last) in enumerate((
-                ("198.51.100.14", 5, 900, 25), ("198.51.100.77", 3, 760, 60), ("203.0.113.101", 12, 1500, 12),
-                ("203.0.113.102", 2, 300, 95), ("192.0.2.19", 7, 2100, 33), ("192.0.2.64", 1, 140, 140),
-                ("198.18.0.5", 4, 480, 71), ("198.18.0.6", 4, 470, 72), ("203.0.113.230", 15, 3200, 18))):
+                ("198.51.100.14", 5, 100, 25), ("198.51.100.77", 3, 76, 60), ("203.0.113.101", 12, 115, 12),
+                ("203.0.113.102", 2, 30, 25), ("192.0.2.19", 7, 84, 33), ("192.0.2.64", 1, 14, 14),
+                ("198.18.0.5", 4, 48, 40), ("198.18.0.6", 4, 47, 40), ("203.0.113.230", 15, 112, 18))):
             self.prompts_.append(
                 {"id": 4 + n, "created": t - first, "last": t - last, "hits": hits, "kind": "input",
                  "title": "Пустить клиента к службе SSH?",
                  "info": {"src": ip, "sport": 40000 + n * 713, "dst": "192.168.56.102", "dport": 22, "proto": "tcp",
                           "hook": "input", "comm": "sshd", "pid": 812, "ifname": "enp0s3", "rule": "input №6"}})
-        self.prompts_ += [
-            {"id": 13, "created": t - 1800, "last": t - 120, "hits": 3, "kind": "app",
-             "title": "/usr/bin/python3.12 (danila) выходит в сеть",
-             "info": {"path": "/usr/bin/python3.12", "comm": "python3.12", "user": "danila", "uid": 1000, "pid": 6044,
-                      "dst": "151.101.0.223", "dport": 443, "proto": "tcp", "rule": "output №5"}},
-            {"id": 14, "created": t - 2400, "last": t - 18, "hits": 6, "kind": "domain",
-             "title": "/usr/bin/firefox открывает www.gogle.com — похож на google.com (пропущена буква)",
-             "info": {"domain": "www.gogle.com", "registrable": "gogle.com",
-                      "reason": "похож на google.com (пропущена буква)", "client": "/usr/bin/firefox",
-                      "src": "192.168.56.102", "dst": "93.184.216.34", "dport": 443, "proto": "tcp",
-                      "hook": "connect", "via": "tls,dns"}},
-            {"id": 15, "created": t - 300, "last": t - 47, "hits": 2, "kind": "domain",
-             "title": "10.10.0.22 открывает free-vpn-gift.top — содержит слово «free»",
-             "info": {"domain": "free-vpn-gift.top", "registrable": "free-vpn-gift.top",
-                      "reason": "подозрительное имя", "client": "10.10.0.22", "src": "10.10.0.22",
-                      "dst": "203.0.113.90", "dport": 443, "proto": "tcp", "hook": "forward", "via": "tls"}}]
-        self.next_prompt = 16
-        self.decisions_ = [
-            self._dec(11, t - 1700, "dorlov", "Пустить клиента к nginx?", "accept", None, "input",
-                      {"src": "198.51.100.140", "dport": 443, "proto": "tcp"}, 8),
-            self._dec(12, t - 2000, "dorlov", "Пустить клиента к службе SSH?", "drop", t + 86400 - 2000, "input",
-                      {"src": "203.0.113.47", "dst": "192.168.56.102", "dport": 22, "proto": "tcp", "hook": "input"}, 12),
-            self._dec(15, t - 2600, "kmarina", "Пустить клиента к службе SSH?", "accept", t + 3000, "input",
-                      {"src": "192.168.56.1", "dport": 22, "proto": "tcp"}, 15),
-            self._dec(16, t - 3100, "kmarina", "Пустить клиента к PostgreSQL?", "drop", t + 7200, "input",
-                      {"src": "10.10.0.77", "dst": "10.10.0.20", "dport": 5432, "proto": "tcp", "hook": "forward"}, 16)]
-        self.next_decision = 40
+        self.prompts_.append(
+            {"id": 13, "created": t - 70, "last": t - 20, "hits": 3, "kind": "app",
+             "title": "/home/danila/tool (danila) выходит в сеть",
+             "info": {"path": "/home/danila/tool", "comm": "tool", "user": "danila", "uid": 1000, "pid": 6044,
+                      "dst": "203.0.113.90", "dport": 8080, "proto": "tcp", "rule": "output №5"}})
+        for p in self.prompts_:
+            p["deadline"] = p["created"] + PROMPT_TTL
+        self.next_prompt, self.last_refill = 16, t
+        # единая таблица решений (этап 20); разрешённые «один раз» живут минуту
+        self.verdicts_: list[dict] = []
+        self.next_vid = 1
+        for args in (
+                ("app", "path", "/snap/firefox/6738/usr/lib/firefox/firefox", "allow", "prompt", "dorlov", 31, 3600,
+                 None),
+                ("app", "path", "/usr/bin/nc.openbsd", "deny", "prompt", "kmarina", 33, 5400, None),
+                ("app", "folder", "/opt/monitor/", "allow", "manual", "dorlov", None, 7200, None),
+                ("app", "path", "/usr/bin/python3.12", "ask", "manual", "dorlov", None, 4000, None),
+                ("app", "path", "/home/danila/.cache/x/miner", "deny", "auto", "rubezhd", 27, 3000, None),
+                ("app", "folder", "/tmp/", "deny", "manual", "dorlov", None, 50000, None),
+                ("address", "", "203.0.113.47", "deny", "prompt", "dorlov", 12, 2000, t + 80000),
+                ("address", "", "192.0.2.88", "deny", "kill", "kmarina", None, 36000, None),
+                ("address", "", "203.0.113.9", "deny", "manual", "dorlov", None, 90000, t + 540000),
+                ("address", "", "2001:db8:4f::/48", "deny", "manual", "kmarina", None, 172800, None),
+                ("address", "", "203.0.113.128/25", "deny", "manual", "kmarina", None, 4100, t + 400000),
+                ("address", "", "203.0.113.231", "deny", "auto", "rubezhd", 11, 1500, t + 84900),
+                ("port", "forward", "10.10.0.77|tcp|5432", "deny", "prompt", "kmarina", 16, 3100, t + 7200),
+                ("port", "input", "198.51.100.140|tcp|443", "allow", "prompt", "dorlov", 8, 1700, None),
+                ("port", "input", "192.168.56.1|tcp|22", "allow", "prompt", "kmarina", 15, 2600, t + 3000),
+                ("port", "input", "10.10.0.5|tcp|22", "deny", "auto", "rubezhd", 9, 600, t + 85000),
+                ("site", "", "sberbank-online.xyz", "deny", "prompt", "kmarina", 14, 7000, None),
+                ("site", "", "vk.com", "allow", "manual", "dorlov", None, 5000, None),
+                ("site", "", "casino-bonus.top", "deny", "manual", "dorlov", None, 30000, None)):
+            kind, scope, obj, action, origin, who, prompt, ago, expires = args
+            self._put(kind, scope, obj, action, origin, who, prompt, created=t - ago, expires=expires, audit=False)
+        v = self._find("address", "", "203.0.113.47")
+        v["reason"], v["hits"] = "перебор паролей SSH", 18422
+        for v, why in ((self._find("address", "", "203.0.113.9"), "сервер управления майнера (цель nc)"),
+                       (self._find("address", "", "2001:db8:4f::/48"), "сканирование портов"),
+                       (self._find("address", "", "203.0.113.128/25"), "источник спама на 25/tcp"),
+                       (self._find("address", "", "192.0.2.88"), "tcp 192.0.2.88:61002 → 10.10.0.20:3389"),
+                       (self._find("address", "", "203.0.113.231"), "нет решения за 120 с, запрос №11")):
+            v["reason"] = why
+        for ip, hits in (("203.0.113.9", 412), ("2001:db8:4f::/48", 1077), ("203.0.113.128/25", 5903),
+                         ("192.0.2.88", 3210)):
+            self._find("address", "", ip)["hits"] = hits
         self.forgotten: set[int] = set()
         # сайты (этап 18)
         self.sites_on, self.noquic, self.nodoh = True, True, False
-        self.site_ex = [{"id": 1, "name": "vk.com", "action": "allow", "who": "dorlov", "created": t - 5000},
-                        {"id": 2, "name": "casino-bonus.top", "action": "deny", "who": "dorlov", "created": t - 30000}]
         self.site_prot = [{"id": 1, "name": "zavod-rubezh.ru", "who": "dorlov", "created": t - 86400 * 3}]
         self.site_src = [dict(s, updated=t - s["age"] if s["age"] else None) for s in SITE_SOURCES]
-        self.site_dec = {s[1]: (s[11], s[12]) for s in SITES if s[11]}      # основной домен → (решение, id)
         self.site_updating = 0.0                                          # время окончания обновления списков
-        self.bl = [
+        self.bl_raw = [                                                   # из правил и командной строки: без решения
             {"net": "198.51.100.0/24", "expires": t + 5400, "hits": 2186644},
-            {"net": "203.0.113.47", "expires": t + 80000, "hits": 18422, "who": "dorlov", "created": t - 2000,
-             "source": "запрос №12", "reason": "перебор паролей SSH"},
-            {"net": "192.0.2.88", "expires": None, "hits": 3210, "who": "kmarina", "created": t - 36000,
-             "source": "разрыв соединения", "reason": "tcp 192.0.2.88:61002 → 10.10.0.20:3389"},
-            {"net": "203.0.113.9", "expires": t + 540000, "hits": 412, "who": "dorlov", "created": t - 90000,
-             "source": "вручную", "reason": "сервер управления майнера (цель nc)"},
             {"net": "198.51.100.71", "expires": t + 6000, "hits": 902114},
-            {"net": "2001:db8:4f::/48", "expires": None, "hits": 1077, "who": "kmarina", "created": t - 172800,
-             "source": "вручную", "reason": "сканирование портов"},
-            {"net": "192.0.2.0/26", "expires": None, "hits": 644},
-            {"net": "203.0.113.128/25", "expires": t + 400000, "hits": 5903, "who": "kmarina", "created": t - 4100,
-             "source": "вручную", "reason": "источник спама на 25/tcp"}]
+            {"net": "192.0.2.0/26", "expires": None, "hits": 644}]
         rows = sorted([(r[0], r) for r in EVENTS] + [(r[0], r) for r in DOMAIN_EVENTS], key=lambda x: x[0])
         self.events = [(self._devent if len(r) > 12 else self._event)(1000 - i, t - r[0], r)
                        for i, (_, r) in enumerate(rows)]
@@ -366,13 +388,112 @@ class DemoClient:
             {"login": "audit", "role": "viewer", "created": t - 86400 * 5, "locked_until": t + 540}]
 
     # ---------- построение данных ----------
+    # ---------- единые решения (этап 20): одна таблица, удаление снимает везде ----------
     @staticmethod
-    def _dec(did: int, created: float, who: str, title: str, verdict: str, expires, kind: str, info: dict,
-             prompt: int = 0) -> dict:
-        """Решение оператора в форме /api/decisions: вид, подробности, объект и «где видно»."""
-        return {"id": did, "created": created, "who": who, "akey": f"{kind}:{did}", "title": title, "verdict": verdict,
-                "expires": expires, "kind": kind, "info": info, "object": dec_object(kind, info, title),
-                "where": (KIND_WHERE_DROP if verdict == "drop" else KIND_WHERE).get(kind, ""), "prompt": prompt}
+    def _label(kind: str, scope: str, obj: str) -> str:
+        if kind == "port":
+            a, proto, port = (obj.split("|") + ["", "", ""])[:3]
+            return f"{a} → порт {port}/{proto}"
+        if kind == "app":
+            if scope == "folder":
+                return f"папка {obj}"
+            if scope == "package":
+                return f"пакет {obj}"
+            return APP_NAMES.get(obj) or obj.rsplit("/", 1)[-1]
+        return obj
+
+    @staticmethod
+    def _origin_text(origin: str, prompt) -> str:
+        if origin == "prompt":
+            return f"по запросу №{prompt}" if prompt else "по запросу"
+        if origin == "auto":
+            return "нет решения за 120 с" + (f", запрос №{prompt}" if prompt else "")
+        return ORIGIN_TEXT.get(origin, origin)
+
+    @staticmethod
+    def _norm(kind: str, obj: str) -> str:
+        return str(ipaddress.ip_network(obj, strict=False)) if kind == "address" else obj
+
+    def _find(self, kind: str, scope: str, obj: str) -> dict | None:
+        obj = self._norm(kind, obj)
+        return next((v for v in self.verdicts_ if (v["kind"], v["scope"], v["object"]) == (kind, scope, obj)), None)
+
+    def _put(self, kind: str, scope: str, obj: str, action: str, origin: str, who: str, prompt=None, ttl=None,
+             created=None, expires=None, reason: str = "", audit: bool = True) -> dict:
+        """Записать решение (под self.lock). Прежнее решение по тому же объекту заменяется."""
+        now = created or time.time()
+        obj = self._norm(kind, obj)
+        if ttl:
+            expires = now + ttl
+        old = self._find(kind, scope, obj)
+        if old:
+            self.verdicts_.remove(old)
+        title = {"address": "Адрес", "port": "Порт", "app": "Программа", "site": "Сайт"}[kind]
+        v = {"id": self.next_vid, "kind": kind, "scope": scope, "object": obj, "action": action, "origin": origin,
+             "origin_text": self._origin_text(origin, prompt), "prompt": prompt, "who": who, "created": now,
+             "expires": expires, "title": f"{title} {self._label(kind, scope, obj)}", "info": {}, "reason": reason,
+             "label": self._label(kind, scope, obj), "where": WHERE.get((kind, action), ""), "hits": 0}
+        self.next_vid += 1
+        self.verdicts_.append(v)
+        if audit:
+            self._audit(who, "решение", f"{v['label']}: {action}" + (f" ({v['origin_text']})" if origin != "manual" else ""))
+        return v
+
+    def _remove(self, v: dict, who: str) -> None:
+        self.verdicts_.remove(v)
+        self._audit(who, "решение удалено", f"{v['label']} — снято в разделах, правилах и карте ядра")
+
+    def _expire_verdicts(self) -> None:
+        t = time.time()
+        self.verdicts_ = [v for v in self.verdicts_ if not v["expires"] or v["expires"] > t]
+
+    @staticmethod
+    def _vout(v: dict) -> dict:
+        return {k: val for k, val in v.items() if k != "hits"}
+
+    def _protected(self, addr: str) -> bool:
+        """Адрес в списке «никогда не блокировать автоматически» (свои записи и автоматические)."""
+        ip = ipaddress.ip_address(addr)
+        nets = list(self.timeout["protect"]) + ([a["net"] for a in self._auto_protect()]
+                                                  if self.timeout["protect_auto"] else [])
+        return any(ip in ipaddress.ip_network(n, strict=False) for n in nets)
+
+    @staticmethod
+    def _auto_protect() -> list[dict]:
+        return [{"net": "192.168.56.1/32", "why": "адрес входа администратора dorlov"},
+                {"net": "192.168.56.0/24", "why": "своя подсеть (enp0s8)"}]
+
+    def _auto_decide(self, p: dict) -> None:
+        """Истёк срок запроса: действие по умолчанию (как на службе, от имени rubezhd, происхождение auto)."""
+        if p["kind"] == "app":
+            self._put("app", "path", p["info"]["path"], "deny", "auto", "rubezhd", p["id"])
+        else:
+            i = p["info"]
+            net = ipaddress.ip_network(i["src"], strict=False)
+            port = f"{i['src']}|{i.get('proto', 'tcp')}|{i['dport']}"
+            if self.timeout["input"] == "port" or self._protected(i["src"]):
+                self._put("port", i.get("hook", "input"), port, "deny", "auto", "rubezhd", p["id"],
+                          ttl=self.timeout["ttl"])
+            else:
+                self._put("address", "", str(net), "deny", "auto", "rubezhd", p["id"], ttl=self.timeout["ttl"],
+                          reason=f"нет решения за 120 с, запрос №{p['id']}")
+        self.prompts_.remove(p)
+
+    def _expire_prompts(self) -> None:
+        """Просроченные запросы получают действие по истечении; очередь изредка пополняется (демонстрация)."""
+        t = time.time()
+        for p in [p for p in self.prompts_ if p["deadline"] <= t]:
+            self._auto_decide(p)
+        if self.mode == "interactive" and len(self.prompts_) < 4 and t - self.last_refill > 20:
+            n = self.next_prompt
+            self.next_prompt += 1
+            self.last_refill = t
+            self.prompts_.append(
+                {"id": n, "created": t, "last": t, "hits": 1, "kind": "input", "title": "Пустить клиента к службе SSH?",
+                 "deadline": t + PROMPT_TTL,
+                 "info": {"src": f"198.51.100.{100 + n % 100}", "sport": 40000 + n, "dst": "192.168.56.102",
+                          "dport": 22, "proto": "tcp", "hook": "input", "comm": "sshd", "pid": 812,
+                          "ifname": "enp0s3", "rule": "input №6"}})
 
     @staticmethod
     def _rules_text(listing: bool = False) -> str:
@@ -463,6 +584,7 @@ class DemoClient:
     def status(self) -> dict:
         with self.lock:
             self._expire_pending()
+            self._tick()
             return {"version": self.version, "status": self.status_, "deadline": self.deadline, "mode": self.mode,
                     "xdp": list(self.xdp_on), "tc": ["enp0s3", "enp0s8", "enp0s9"], "cgroup": ["/sys/fs/cgroup"] if self.cgroup_on else [],
                     "early": self._early(),
@@ -487,7 +609,8 @@ class DemoClient:
         with self.lock:
             self._grow()
             events = [dict(e) for e in self.events[:10]]
-            nbl = 214 + len(self.bl) - 8
+            nbl = 214 + len(self.bl_raw) + sum(v["kind"] == "address" and v["action"] == "deny"
+                                               for v in self.verdicts_) - 8
             by_hook = {"input": 27, "output": 64, "forward": 139}
         return {
             "hooks": {"input": {"accept": 1284112 + k, "drop": 18734 + k // 40, "reject": 312},
@@ -508,10 +631,47 @@ class DemoClient:
     def rules(self) -> dict:
         with self.lock:
             self._expire_pending()
+            self._tick()
             listing = self._rules_text(True) if self.text == self.versions.get(42) and self.version == 42 \
                 else self.text
             return {"text": self.text, "listing": listing, "version": self.version, "status": self.status_,
-                    "deadline": self.deadline, "warnings": list(WARNINGS), "history": [dict(h) for h in self.history]}
+                    "deadline": self.deadline, "warnings": list(WARNINGS), "history": [dict(h) for h in self.history],
+                    "managed": self._managed()}
+
+    def _tick(self) -> None:
+        self._expire_prompts()
+        self._expire_verdicts()
+
+    def _managed(self) -> dict:
+        """Блок «управляется Рубежом»: правила из запретов (только чтение) и список решений."""
+        deny = [v for v in self.verdicts_ if v["action"] == "deny"]
+        addr = [v["object"] for v in deny if v["kind"] == "address"]
+        inp = []
+        for v in deny:
+            if v["kind"] == "port":
+                a, proto, port = v["object"].split("|")
+                inp.append(f"ip saddr {a} {proto} dport {port} drop")
+        apps = [f'app path "{v["object"]}" reject' if v["scope"] == "path" else f'# app {v["scope"]} "{v["object"]}"'
+                for v in deny if v["kind"] == "app"]
+        sites = [v["object"] for v in deny if v["kind"] == "site"]
+        out = ["# управляется Рубежом — правится в «Запросах», «Чёрном списке», «Приложениях» и «Сайтах»",
+               "table inet rubezh {"]
+        if addr:
+            out += ["\tset rzd_addr4 {", "\t\ttype ipv4_addr", "\t\tflags interval,timeout",
+                    "\t\telements = { " + ", ".join(a for a in addr if ":" not in a) + " }", "\t}"]
+        if sites:
+            out += ["\tset rzd_sites {", "\t\ttype domain", "\t\telements = { " + ", ".join(sites) + " }", "\t}"]
+        chains = {"input": (["ip saddr @rzd_addr4 drop"] if addr else []) + inp,
+                  "output": apps + (["domain @rzd_sites reject"] if sites else []),
+                  "forward": (["ip saddr @rzd_addr4 drop"] if addr else [])}
+        for name, rules in chains.items():
+            if rules:
+                out += [f"\tchain {name} {{"] + [f"\t\t{r}" for r in rules] + ["\t}"]
+        out.append("}")
+        return {"text": "\n".join(out) + "\n", "error": None,
+                "verdicts": [{"id": v["id"], "kind": v["kind"], "scope": v["scope"], "label": v["label"],
+                              "origin_text": v["origin_text"], "who": v["who"], "created": v["created"],
+                              "expires": v["expires"]} for v in deny]}
 
     def connections(self) -> dict:
         with self.lock:
@@ -520,52 +680,68 @@ class DemoClient:
                               for c in self.conns]}
 
     def _conn_decision(self, c: dict) -> dict | None:
-        """Решение оператора, по которому пропущено соединение (разрешение «адрес и порт»), иначе None."""
+        """Решение оператора, по которому пропущено соединение (разрешение «адрес → порт»), иначе None."""
         src, dst = c["src"].rsplit(":", 1)[0], c["dst"].rsplit(":", 1)[-1]
         t = time.time()
-        for d in self.decisions_:
-            i = d["info"]
-            if (d["kind"] == "input" and d["verdict"] == "accept" and (not d["expires"] or d["expires"] > t)
-                    and i.get("src") == src and str(i.get("dport")) == dst):
-                return {"id": d["id"], "who": d["who"], "expires": d["expires"], "object": d["object"]}
+        for v in self.verdicts_:
+            if v["kind"] == "port" and v["action"] == "allow" and (not v["expires"] or v["expires"] > t):
+                a, _, port = v["object"].split("|")
+                if a == src and port == dst:
+                    return {"id": v["id"], "who": v["who"], "expires": v["expires"], "object": v["label"]}
         return None
 
-    def _resolve(self, path: str, origin: str, pkg: str) -> tuple[str | None, str]:
-        ex = {(e["scope"], e["value"]): e["action"] for e in self.app_ex}
-        if ("path", path) in ex:
-            return ex[("path", path)], "исключение для программы"
-        if origin == "modified":
-            return "deny", "файл изменён после установки пакета"
-        if pkg and origin == "verified" and ("package", pkg) in ex:
-            return ex[("package", pkg)], f"исключение для пакета {pkg}"
-        folders = sorted((v for s, v in ex if s == "folder" and path.startswith(v)), key=len, reverse=True)
-        if folders:
-            return ex[("folder", folders[0])], f"исключение для папки {folders[0]}"
-        if origin in ("verified", "snap"):
-            return "allow", ORIGIN_RU[origin]
-        return None, "незнакомая программа — по режиму работы"
+    def _app_verdict(self, path: str, pkg: str) -> dict | None:
+        """Решение, действующее на программу: по пути, затем по пакету, затем по папке (самой глубокой)."""
+        v = (self._find("app", "path", path) or self._find("app", "file", path)
+             or (self._find("app", "package", pkg) if pkg else None))
+        if v:
+            return v
+        folders = sorted((x for x in self.verdicts_ if x["kind"] == "app" and x["scope"] == "folder"
+                          and path.startswith(x["object"])), key=lambda x: -len(x["object"]))
+        return folders[0] if folders else None
 
     def apps(self) -> dict:
         t = time.time()
         with self.lock:
-            out = []
-            for i, a in enumerate(APPS):
-                dec, did = a[4], a[5]
-                if did in self.forgotten:
-                    dec, did = None, None              # решение забыли — у программы его больше нет
-                trust, why = self._resolve(a[1], a[6], a[7])
-                out.append({"path": a[1], "comm": a[0], "users": [a[2]], "first": t - 86400 * 3 - i * 5000,
-                            "last": t - 60 - i * 900, "conns": a[3], "denied": a[3] if a[6] == "modified" else 0,
-                            "origin": a[6], "origin_text": ORIGIN_RU[a[6]], "pkg": a[7], "ver": a[8],
-                            "dests": [{"dst": d, "dport": p, "proto": pr, "n": n} for d, p, pr, n in a[9]],
-                            "trust": trust, "trust_why": why, "seeded": None,
-                            "rule": f'app path "{a[1]}"' in self.text,
-                            "decision": dec, "decision_id": did})
+            self._tick()
+            out, counts = [], dict.fromkeys(APP_COUNT_KEYS, 0)
+            waiting = {p["info"]["path"]: p for p in self.prompts_ if p["kind"] == "app"}
+            for i, (name, desc, comm, path, user, conns, origin, pkg, ver, dests) in enumerate(APPS):
+                v = self._app_verdict(path, pkg if origin == "verified" else "")
+                auto = False
+                if v:
+                    state = v["action"]
+                elif origin == "modified":
+                    state, auto = "deny", True
+                elif path in waiting:
+                    state = "pending"
+                elif origin in ("verified", "snap"):
+                    state, auto = "allow", True
+                else:
+                    state = "mode"
+                counts[state] += 1
+                out.append({"name": name, "desc": desc, "path": path, "comm": comm, "users": [user],
+                            "first": t - 86400 * 3 - i * 5000, "last": t - 60 - i * 900, "conns": conns,
+                            "denied": conns if origin == "modified" else 0, "origin": origin,
+                            "origin_text": ORIGIN_RU[origin], "pkg": pkg, "ver": ver, "state": state,
+                            "state_auto": auto,
+                            "dests": [{"dst": d, "dport": p, "proto": pr, "n": n, "site": s}
+                                      for d, p, pr, n, s in dests],
+                            "verdict": ({k: v[k] for k in ("id", "scope", "object", "action", "origin", "who",
+                                                           "created", "expires")} if v else None),
+                            "prompt": ({"id": waiting[path]["id"], "created": waiting[path]["created"]}
+                                       if path in waiting else None)})
             return {"apps": out, "cgroup": self.cgroup_on, "mode": self.mode,
                     "source": "connect" if self.cgroup_on else "ss",
-                    "trusted": {"allow": 2817, "deny": 1} if self.cgroup_on else {},
-                    "exceptions": [dict(e) for e in self.app_ex],
+                    "counts": counts,
+                    "exceptions": [self._vout(v) for v in self.verdicts_
+                                   if v["kind"] == "app" and v["scope"] in ("package", "folder")],
                     "modified": sum(a[6] == "modified" for a in APPS)}
+
+    def apps_installed(self, q: str = "") -> dict:
+        q = (q or "").strip().lower()
+        return {"items": [{"name": n, "path": p, "pkg": pkg, "desc": d} for n, p, pkg, d in INSTALLED
+                          if not q or q in f"{n} {p} {pkg}".lower()]}
 
     def set_cgroup(self, enabled: bool) -> dict:
         self._need("admin")
@@ -577,28 +753,90 @@ class DemoClient:
                             f"работы ({self.mode})" if enabled else "выключен: правила app … не действуют")
             return {"cgroup": self.cgroup_on, "mode": self.mode}
 
+    # ---------- единые решения: API ----------
+    def verdicts(self, kind: str = "", action: str = "") -> dict:
+        with self.lock:
+            self._tick()
+            return {"verdicts": [self._vout(v) for v in sorted(self.verdicts_, key=lambda v: -v["created"])
+                                 if (not kind or v["kind"] == kind) and (not action or v["action"] == action)]}
+
+    def _check_verdict(self, kind: str, scope: str, obj: str, action: str) -> tuple[str, str]:
+        """Проверка запроса на решение; возвращает (область, объект) в нормальном виде."""
+        if kind not in VERDICT_KINDS:
+            raise ApiError(400, "вид решения: address, port, app или site")
+        if action not in ("allow", "deny", "ask", "mode"):
+            raise ApiError(400, "действие: allow, deny, ask или mode")
+        obj = str(obj or "").strip()
+        if not obj:
+            raise ApiError(400, "укажите объект решения")
+        if kind == "address":
+            if action != "deny":
+                raise ApiError(400, "для адреса возможен только запрет")
+            try:
+                return "", str(ipaddress.ip_network(obj, strict=False))
+            except ValueError as e:
+                raise ApiError(400, str(e)) from None
+        if kind == "site":
+            if action == "ask":
+                raise ApiError(400, "по сайтам оператору не задают вопросов")
+            return "", site_norm(obj)
+        if kind == "app":
+            scope = scope or "path"
+            if scope not in ("path", "package", "folder"):
+                raise ApiError(400, "область программы: path, package или folder")
+            if (scope != "path" or action == "ask") and self.role != "admin":
+                raise ApiError(403, "решения по пакету, папке и «спросить» принимает только администратор")
+            if scope == "folder":
+                obj = obj.rstrip("/") + "/"
+            return scope, obj
+        return scope or "input", obj
+
+    def verdict_put(self, kind: str, obj: str, action: str, scope: str = "", ttl: float | None = None,
+                    reason: str = "") -> dict:
+        self._need("operator")
+        scope, obj = self._check_verdict(kind, scope, obj, action)
+        with self.lock:
+            old = self._find(kind, scope, obj)
+            if action == "mode":                              # «по режиму работы»: решение снимается
+                if old:
+                    self._remove(old, self.me_login)
+                return {"removed": old["id"] if old else None}
+            v = self._put(kind, scope, obj, action, "manual", self.me_login, ttl=ttl, reason=reason)
+            if kind == "app" and scope == "path":            # решение по программе закрывает её ожидающий запрос
+                self.prompts_ = [p for p in self.prompts_ if not (p["kind"] == "app" and p["info"]["path"] == obj)]
+            return {"id": v["id"], "verdict": self._vout(v)}
+
+    def verdict_many(self, action: str, items: list[dict], ttl: float | None = None) -> dict:
+        self._need("operator")
+        done, errors = [], []
+        for it in items or []:
+            try:
+                done.append(self.verdict_put(it.get("kind", ""), it.get("object", ""), action,
+                                             it.get("scope", ""), ttl))
+            except ApiError as e:
+                errors.append({"object": it.get("object", ""), "error": e.message})
+        return {"done": done, "errors": errors}
+
+    def verdict_del(self, vid: int) -> dict:
+        self._need("operator")
+        with self.lock:
+            v = next((v for v in self.verdicts_ if v["id"] == int(vid)), None)
+            if v is None:
+                raise ApiError(400, f"нет решения {vid}")
+            if (v["scope"] in ("package", "folder") or v["action"] == "ask") and self.role != "admin":
+                raise ApiError(403, "решения по пакету, папке и «спросить» удаляет только администратор")
+            self._remove(v, self.me_login)
+            return {"deleted": int(vid)}
+
+    # старые пути (совместимость): работают через единые решения
     def app_trust(self, scope: str, value: str, action: str) -> dict:
         self._need("admin")
-        if scope not in ("path", "package", "folder") or action not in ("allow", "deny", "ask"):
-            raise ApiError(400, "область: path/package/folder, действие: allow/deny/ask")
-        if scope == "folder":
-            value = value.rstrip("/") + "/"
-        with self.lock:
-            self.app_ex = [e for e in self.app_ex if (e["scope"], e["value"]) != (scope, value)]
-            self.app_ex.append({"id": max([e["id"] for e in self.app_ex] + [0]) + 1, "scope": scope, "value": value,
-                                "action": action, "who": self.me_login, "created": time.time()})
-            self._audit(self.me_login, "доверие программам: исключение", f"{scope} {value}: {action}")
-            return {"scope": scope, "value": value, "action": action}
+        r = self.verdict_put("app", value, "mode" if action == "ask" else action, scope)
+        return {"scope": scope, "value": value, "action": action, **r}
 
     def app_trust_del(self, eid: int) -> dict:
         self._need("admin")
-        with self.lock:
-            e = next((e for e in self.app_ex if e["id"] == int(eid)), None)
-            if e is None:
-                raise ApiError(400, f"нет исключения {eid}")
-            self.app_ex.remove(e)
-            self._audit(self.me_login, "доверие программам: исключение удалено", f"{e['scope']} {e['value']}")
-            return {"deleted": int(eid)}
+        return self.verdict_del(eid)
 
     def app_rules(self, items: list) -> dict:
         self._need("admin")
@@ -629,26 +867,26 @@ class DemoClient:
                     s["updated"], s["status"] = time.time(), "ok"
 
     def _site_exception(self, name: str) -> dict | None:
-        ex = {e["name"]: e for e in self.site_ex}
-        return next((ex[p] for p in site_parents(name) if p in ex), None)
+        """Решение по сайту (имя и поддомены) в форме поля exception службы: {id, name, action}."""
+        ex = {v["object"]: v for v in self.verdicts_ if v["kind"] == "site"}
+        v = next((ex[p] for p in site_parents(name) if p in ex), None)
+        return {"id": v["id"], "name": v["object"], "action": v["action"]} if v else None
 
     def sites(self) -> dict:
         t = time.time()
         with self.lock:
             self._site_tick()
+            self._tick()
             out = []
             for name, reg, cat, reason, via, first, last, n, denied, ech, clients, _, _ in SITES:
                 ex = self._site_exception(name)
-                dec = self.site_dec.get(reg)
                 shown = "exception" if ex else cat
                 out.append({"name": name, "registrable": reg, "cat": shown, "cat_text": CAT_TEXT[shown],
                             "reason": reason, "via": via, "first": t - first, "last": t - last, "n": n,
                             "denied": denied, "ech": ech,
                             "clients": [{"client": c, "n": k, "last": t - last - i * 60}
                                         for i, (c, k) in enumerate(clients)],
-                            "verdict": site_verdict(cat, ex, dec[0] if dec else None, self.mode),
-                            "decision": dec[0] if dec else None, "decision_id": dec[1] if dec else None,
-                            "exception": {"id": ex["id"], "name": ex["name"], "action": ex["action"]} if ex else None})
+                            "verdict": site_verdict(cat, ex, None, self.mode), "exception": ex})
             srcs = [{k: s[k] for k in ("id", "name", "url", "fmt", "enabled", "builtin", "updated", "count", "status",
                                        "license")} for s in self.site_src]
             upd = [s["updated"] for s in self.site_src if s["updated"]]
@@ -657,7 +895,9 @@ class DemoClient:
                               "updating": bool(self.site_updating), "updated": max(upd) if upd else None,
                               "sources": srcs},
                     "psl": True, "refs": 10000, "ref_list": {"source": "Tranco", "list_id": "N4J7W", "date": "2026-12-17", "count": 10000, "url": "https://tranco-list.eu/list/N4J7W/10000"}, "doh_hosts": 37,
-                    "protect": [dict(p) for p in self.site_prot], "exceptions": [dict(e) for e in self.site_ex],
+                    "protect": [dict(p) for p in self.site_prot], "exceptions": [{"id": v["id"], "name": v["object"], "action": v["action"], "who": v["who"],
+                                     "created": v["created"], "expires": v["expires"], "origin_text": v["origin_text"]}
+                                    for v in self.verdicts_ if v["kind"] == "site"],
                     "domains": out, "counters": {"seen": 2814, "blocked": 41, "waiting": 1, "quic": 17},
                     "blocked24h": 36}
 
@@ -692,26 +932,12 @@ class DemoClient:
             return {"noquic": self.noquic, "nodoh": self.nodoh}
 
     def site_trust(self, name: str, action: str) -> dict:
-        self._need("admin")
-        if action not in ("allow", "deny", "ask"):
-            raise ApiError(400, "действие: allow, deny или ask")
-        n = site_norm(name)
-        with self.lock:
-            self.site_ex = [e for e in self.site_ex if e["name"] != n]
-            self.site_ex.append({"id": max([e["id"] for e in self.site_ex] + [0]) + 1, "name": n, "action": action,
-                                 "who": self.me_login, "created": time.time()})
-            self._audit(self.me_login, "фильтр сайтов: исключение", f"{n}: {action}")
-            return {"name": n, "action": action}
+        """Старый путь: «ask» теперь означает «по режиму работы» (решение снимается)."""
+        r = self.verdict_put("site", name, "mode" if action == "ask" else action)
+        return {"name": site_norm(name), "action": action, **r}
 
     def site_trust_del(self, eid: int) -> dict:
-        self._need("admin")
-        with self.lock:
-            e = next((e for e in self.site_ex if e["id"] == int(eid)), None)
-            if e is None:
-                raise ApiError(400, f"нет исключения {eid}")
-            self.site_ex.remove(e)
-            self._audit(self.me_login, "фильтр сайтов: исключение удалено", e["name"])
-            return {"deleted": int(eid)}
+        return self.verdict_del(eid)
 
     def site_protect(self, name: str) -> dict:
         self._need("admin")
@@ -801,53 +1027,90 @@ class DemoClient:
             return {"id": s["id"], "count": len(names)}
 
     def prompts(self) -> dict:
-        t = time.time()
         with self.lock:
-            self.prompts_ = [p for p in self.prompts_ if t - p["last"] < PROMPT_KEEP]
+            self._tick()
             lst = sorted(self.prompts_, key=lambda p: (-p["last"], -p["id"]))      # последние попытки — первыми
-            return {"keep": PROMPT_KEEP, "prompts": [] if self.mode == "strict" else [dict(p) for p in lst]}
-
-    def _all_decisions(self) -> list[dict]:
-        """Все действующие решения: принятые в демо, а также решения, привязанные к программам и сайтам из примеров."""
-        t = time.time()
-        out = [d for d in self.decisions_ if not d["expires"] or d["expires"] > t]
-        for k, a in enumerate(APPS):
-            if a[5] is not None and a[5] not in self.forgotten:
-                out.append(self._dec(a[5], self.t0 - 3600 * (k + 2), "dorlov" if k % 2 else "kmarina",
-                                     f"{a[1]} выходит в сеть", a[4], None, "app", {"path": a[1], "comm": a[0]}))
-        for k, (reg, (verdict, did)) in enumerate(self.site_dec.items()):
-            out.append(self._dec(did, self.t0 - 1800 * (k + 1), "kmarina", f"Сайт {reg}", verdict, None, "domain",
-                                 {"domain": reg, "registrable": reg}))
-        return sorted(out, key=lambda d: d["id"])
+            return {"ttl": PROMPT_TTL, "prompts": [] if self.mode == "strict" else [dict(p) for p in lst]}
 
     def decisions(self, kind: str = "", verdict: str = "") -> dict:
+        """Старый путь /api/decisions: решения в прежней форме (вид input / app / domain, вердикт accept / drop)."""
+        names = {"port": "input", "app": "app", "site": "domain"}
         with self.lock:
-            return {"decisions": [dict(d) for d in self._all_decisions()
-                                  if (not kind or d["kind"] == kind) and (not verdict or d["verdict"] == verdict)]}
+            out = [{"id": v["id"], "created": v["created"], "who": v["who"], "title": v["title"],
+                    "verdict": "accept" if v["action"] == "allow" else "drop", "expires": v["expires"],
+                    "kind": names[v["kind"]], "info": {}, "object": v["label"], "where": v["where"],
+                    "prompt": v["prompt"] or 0}
+                   for v in self.verdicts_ if v["kind"] in names and v["action"] in ("allow", "deny")]
+            return {"decisions": [d for d in out if (not kind or d["kind"] == kind)
+                                  and (not verdict or d["verdict"] == verdict)]}
 
     def blacklist(self) -> dict:
         with self.lock:
-            denied = [dict(d) for d in self._all_decisions() if d["verdict"] == "drop"]
-            ports, apps, sites = [], [], []
-            for d in denied:
-                i = d["info"]
-                if d["kind"] == "input":
-                    ports.append(dict(d, device=i.get("src", ""), port=i.get("dport"), proto=i.get("proto", "tcp"),
-                                      target=i.get("dst", ""), hook=i.get("hook", "input")))
-                elif d["kind"] == "app":
-                    apps.append({"src": "operator", "id": d["id"], "object": d["object"], "scope": "path",
-                                 "user": i.get("user", ""), "who": d["who"], "created": d["created"],
-                                 "expires": d["expires"], "prompt": d["prompt"] or None})
-                elif d["kind"] == "domain":
-                    sites.append({"src": "operator", "id": d["id"], "object": d["object"], "who": d["who"],
-                                  "created": d["created"], "expires": d["expires"], "prompt": d["prompt"] or None})
-            apps += [{"src": "admin", "id": e["id"], "object": e["value"], "scope": e["scope"], "user": "",
-                      "who": e["who"], "created": e["created"], "expires": None, "prompt": None}
-                     for e in self.app_ex if e["action"] == "deny"]
-            sites += [{"src": "admin", "id": e["id"], "object": e["name"], "who": e["who"], "created": e["created"],
-                       "expires": None, "prompt": None} for e in self.site_ex if e["action"] == "deny"]
-            return {"items": [dict(i) for i in self.bl], "ports": ports, "apps": apps, "sites": sites,
-                    "denied": denied}
+            self._tick()
+            items, ports, apps, sites, denied = [], [], [], [], []
+            for v in sorted(self.verdicts_, key=lambda v: -v["created"]):
+                if v["action"] != "deny":
+                    continue
+                denied.append(self._vout(v))
+                if v["kind"] == "address":
+                    items.append({"net": v["object"], "expires": v["expires"], "hits": v["hits"], "who": v["who"],
+                                  "created": v["created"], "source": v["origin_text"], "reason": v["reason"],
+                                  "id": v["id"]})
+                elif v["kind"] == "port":
+                    a, proto, port = v["object"].split("|")
+                    ports.append({"id": v["id"], "device": a, "port": int(port), "proto": proto, "target": "192.168.56.102"
+                                  if v["scope"] == "input" else "10.10.0.20", "hook": v["scope"], "label": v["label"],
+                                  "origin_text": v["origin_text"], "prompt": v["prompt"], "who": v["who"],
+                                  "created": v["created"], "expires": v["expires"], "reason": v["reason"]})
+                elif v["kind"] == "app":
+                    path = v["object"]
+                    user = next((a[4] for a in APPS if a[3] == path), "")
+                    apps.append({"id": v["id"], "name": v["label"], "path": path, "scope": v["scope"],
+                                 "label": v["label"], "user": user, "src": "operator" if v["scope"] == "path" else "admin",
+                                 "origin_text": v["origin_text"], "who": v["who"], "created": v["created"],
+                                 "expires": v["expires"]})
+                else:
+                    sites.append({"id": v["id"], "object": v["object"], "label": v["label"],
+                                  "origin_text": v["origin_text"], "who": v["who"], "created": v["created"],
+                                  "expires": v["expires"]})
+            items += [dict(i, who="", created=None, source="", reason="", id=None) for i in self.bl_raw]
+            return {"items": items, "ports": ports, "apps": apps, "sites": sites, "denied": denied}
+
+    # ---------- настройки «Нет решения за 120 с» ----------
+    def timeout_get(self) -> dict:
+        with self.lock:
+            tm = self.timeout
+            return {"input": tm["input"], "ttl": tm["ttl"], "protect": list(tm["protect"]),
+                    "protect_auto": tm["protect_auto"], "auto": self._auto_protect(), "prompt_ttl": PROMPT_TTL}
+
+    def timeout_set(self, **fields) -> dict:
+        self._need("admin")
+        with self.lock:
+            if "input" in fields:
+                if fields["input"] not in ("blacklist", "port"):
+                    raise ApiError(400, "действие для входящих: blacklist или port")
+                self.timeout["input"] = fields["input"]
+            if "ttl" in fields:
+                try:
+                    ttl = int(fields["ttl"])
+                except (TypeError, ValueError):
+                    raise ApiError(400, "срок — число секунд") from None
+                if ttl < 0:
+                    raise ApiError(400, "срок не может быть отрицательным")
+                self.timeout["ttl"] = ttl
+            if "protect" in fields:
+                nets = []
+                for n in fields["protect"] or []:
+                    try:
+                        nets.append(str(ipaddress.ip_network(str(n).strip(), strict=False)))
+                    except ValueError as e:
+                        raise ApiError(400, str(e)) from None
+                self.timeout["protect"] = nets
+            if "protect_auto" in fields:
+                self.timeout["protect_auto"] = bool(fields["protect_auto"])
+            self._audit(self.me_login, "настройка: нет решения за 120 с",
+                        f"{self.timeout['input']}, срок {self.timeout['ttl']} с")
+        return self.timeout_get()
 
     def journal(self, kind: str | None = None, verdict: str | None = None, q: str | None = None,
                 hook: str | None = None, limit: int = 200, after: int = 0) -> dict:
@@ -1023,9 +1286,8 @@ class DemoClient:
                     self.conns.remove(c)
                     victim = block_addr or host(src if c["hook"] == "input" else dst)
                     if block:
-                        self.bl.insert(0, {"net": victim, "expires": None, "hits": 0, "who": self.me_login,
-                                           "created": time.time(), "source": "разрыв соединения",
-                                           "reason": f"{proto} {src} → {dst}"})
+                        self._put("address", "", str(ipaddress.ip_network(victim, strict=False)), "deny", "kill",
+                                  self.me_login, reason=f"{proto} {src} → {dst}", audit=False)
                     self._audit(self.me_login, "разрыв соединения", f"{proto} {src} → {dst}"
                                 + (f"; {victim} в чёрный список" if block else ""))
                     return {"killed": 1, "blocked": victim if block else None}
@@ -1043,22 +1305,22 @@ class DemoClient:
                 raise ApiError(400, "в чёрный список вносится только адрес источника запрещённого входящего запроса")
             if duration is None:
                 duration = 60 if action == "allow" else 0
-            verdict = "accept" if action == "allow" else "drop"
-            exp = time.time() + duration if duration else None
+            i, once = p["info"], action == "allow" and duration == 60
+            res = {"prompt": int(pid), "verdict": "accept" if action == "allow" else "drop",
+                   "expires": time.time() + duration if duration else None, "blacklisted": None}
+            if p["kind"] == "app":
+                v = self._put("app", "file" if once else "path", i["path"], action, "prompt", self.me_login, int(pid),
+                              ttl=duration or None)
+            elif blacklist:
+                net = str(ipaddress.ip_network(i["src"], strict=False))
+                v = self._put("address", "", net, "deny", "prompt", self.me_login, int(pid), ttl=duration or None,
+                              reason=p["title"])
+                res["blacklisted"] = net
+            else:
+                v = self._put("port", i.get("hook", "input"), f"{i['src']}|{i.get('proto', 'tcp')}|{i['dport']}",
+                              action, "prompt", self.me_login, int(pid), ttl=duration or None)
             self.prompts_.remove(p)
-            d = self._dec(self.next_decision, time.time(), self.me_login, p["title"], verdict, exp, p["kind"],
-                          dict(p["info"]), int(pid))
-            self.decisions_ = [x for x in self.decisions_ if (x["kind"], x["object"]) != (d["kind"], d["object"])]
-            self.decisions_.append(d)
-            self.next_decision += 1
-            self._audit(self.me_login, "решение по запросу", f"{p['title']}: {verdict}"
-                        + (f" на {duration:g} с" if duration else " бессрочно"))
-            res = {"prompt": int(pid), "verdict": verdict, "expires": exp, "kind": d["kind"], "where": d["where"],
-                   "blacklisted": None}
-            if blacklist:
-                net = str(ipaddress.ip_network(p["info"]["src"], strict=False))
-                self._bl_put(net, duration, p["title"], f"запрос №{pid}")
-                res["blacklisted"], res["where"] = net, "Чёрный список → Адреса"
+            res.update({"kind": v["kind"], "where": WHERE.get((v["kind"], action), ""), "id": v["id"]})
             return res
 
     def decide_many(self, ids, action: str, duration: float | None = None, blacklist: bool = False) -> dict:
@@ -1074,54 +1336,32 @@ class DemoClient:
                 errors.append({"id": pid, "error": e.message})
         return {"done": done, "errors": errors}
 
-    def _bl_put(self, net: str, ttl: float, reason: str, source: str) -> None:
-        """Запись чёрного списка с автором, временем и источником (вызывать под self.lock)."""
-        self.bl = [i for i in self.bl if str(ipaddress.ip_network(i["net"], strict=False)) != net]
-        self.bl.insert(0, {"net": net, "expires": time.time() + ttl if ttl else None, "hits": 0,
-                           "who": self.me_login, "created": time.time(), "source": source, "reason": reason})
-        self._audit(self.me_login, "чёрный список: добавлен", f"{net}" + (f" на {ttl:g} с" if ttl else " бессрочно")
-                    + (f" — {reason}" if reason else ""))
-
     def forget(self, did: int) -> dict:
-        self._need("operator")
-        with self.lock:
-            d = next((d for d in self.decisions_ if d["id"] == int(did)), None)
-            if d is not None:
-                self.decisions_.remove(d)
-            elif any(i == int(did) for _, i in self.site_dec.values()):
-                key = next(k for k, (_, i) in self.site_dec.items() if i == int(did))
-                del self.site_dec[key]                    # решение по сайту: оно привязано к основному домену
-                d = {"title": f"сайт {key}"}
-            elif int(did) in {a[5] for a in APPS if a[5] is not None} - self.forgotten:
-                self.forgotten.add(int(did))             # решение, привязанное к программе из списка «Приложения»
-                d = {"title": next(a[1] for a in APPS if a[5] == int(did))}
-            else:
-                raise ApiError(400, f"нет решения {did}")
-            self._audit(self.me_login, "отмена решения", d["title"])
-            return {"forgot": int(did)}
+        """Старый путь: удалить решение (теперь — везде)."""
+        self.verdict_del(did)
+        return {"forgot": int(did)}
 
     def blacklist_add(self, net: str, ttl: float = 0, reason: str = "") -> dict:
-        self._need("operator")
-        try:
-            n = ipaddress.ip_network(net, strict=False)
-        except ValueError as e:
-            raise ApiError(400, str(e)) from None
-        with self.lock:
-            self._bl_put(str(n), ttl, reason, "вручную")
-        return {"net": str(n)}
+        r = self.verdict_put("address", net, "deny", ttl=ttl or None, reason=reason)
+        return {"net": r["verdict"]["object"], "id": r["id"]}
 
     def blacklist_del(self, net: str) -> dict:
+        """Снять адрес без решения (из правил и командной строки) или адрес решения."""
         self._need("operator")
         try:
             n = str(ipaddress.ip_network(net, strict=False))
         except ValueError as e:
             raise ApiError(400, str(e)) from None
         with self.lock:
-            left = [i for i in self.bl if i["net"] != n]
-            if len(left) == len(self.bl):
+            raw = [i for i in self.bl_raw if i["net"] != n]
+            if len(raw) != len(self.bl_raw):
+                self.bl_raw = raw
+                self._audit(self.me_login, "чёрный список: удалён", n)
+                return {"net": n}
+            v = self._find("address", "", n)
+            if v is None:
                 raise ApiError(400, f"{n} нет в чёрном списке")
-            self.bl = left
-            self._audit(self.me_login, "чёрный список: удалён", n)
+            self._remove(v, self.me_login)
         return {"net": n}
 
     def useradd(self, login: str, password: str, role: str) -> dict:

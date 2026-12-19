@@ -42,7 +42,7 @@ PROTOS = {6: "tcp", 17: "udp", 1: "icmp", 58: "icmpv6"}
 
 ORIGIN_RU = {"verified": "из пакета (проверена)", "modified": "из пакета, но изменена",
              "foreign": "не из пакета", "snap": "snap-пакет", "missing": "файла нет", "unknown": "—"}
-ACTION_RU = {"allow": "разрешить", "deny": "запретить", "ask": "по режиму работы"}
+ACTION_RU = {"allow": "разрешить", "deny": "запретить", "ask": "спросить"}
 SCOPES = ("path", "package", "folder")
 
 DPKG_INFO = "/var/lib/dpkg/info"
@@ -79,6 +79,7 @@ class Dpkg:
         self.owner: dict[str, str] = {}
         self.stem: dict[str, str] = {}      # пакет → имя файла в info (с архитектурой)
         self.ver: dict[str, str] = {}
+        self.desc: dict[str, str] = {}      # пакет → краткое описание (первая строка Description)
         self._md5: dict[str, dict[str, str]] = {}
         self.indexed_at = 0.0
 
@@ -115,6 +116,7 @@ class Dpkg:
             except OSError:
                 continue
         ver: dict[str, str] = {}
+        desc: dict[str, str] = {}
         try:
             with open(self.root + DPKG_STATUS, encoding="utf-8", errors="replace") as fh:
                 pkg = ""
@@ -123,9 +125,11 @@ class Dpkg:
                         pkg = line[9:].strip()
                     elif line.startswith("Version: ") and pkg:
                         ver[pkg] = line[9:].strip()
+                    elif line.startswith("Description: ") and pkg:
+                        desc[pkg] = line[13:].strip()
         except OSError:
             pass
-        self.owner, self.stem, self.ver, self.stamp = owner, stem, ver, st
+        self.owner, self.stem, self.ver, self.desc, self.stamp = owner, stem, ver, desc, st
         self._md5.clear()
         self.indexed_at = time.time()
         return True
@@ -157,6 +161,141 @@ class Dpkg:
             elif p.startswith(_EXEC_NODOT) and "." not in os.path.basename(p) and p.count("/") <= 5:
                 out.append(p)
         return out
+
+
+DESKTOP_DIRS = ("/usr/share/applications", "/usr/local/share/applications", "/var/lib/snapd/desktop/applications")
+BIN_DIRS = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/games")
+
+
+def parse_desktop(path: str) -> dict | None:
+    """[Desktop Entry] → {name, name_ru, exec, icon}; None — не приложение или скрыто."""
+    d: dict[str, str] = {}
+    sect = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("["):
+                    sect = line
+                    continue
+                if sect != "[Desktop Entry]" or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                d.setdefault(k.strip(), v.strip())
+    except OSError:
+        return None
+    if d.get("Type", "Application") != "Application" or not d.get("Exec") or not d.get("Name"):
+        return None
+    return {"name": d["Name"], "name_ru": d.get("Name[ru]") or d.get("Name[ru_RU]") or "", "exec": d["Exec"],
+            "icon": d.get("Icon", ""), "hidden": d.get("NoDisplay", "").lower() == "true", "file": path}
+
+
+def exec_target(cmd: str) -> str:
+    """Первая программа строки Exec= (без env, кавычек и %-полей) → абсолютный путь или ''."""
+    parts = [x.strip('"') for x in cmd.split()]
+    while parts and (parts[0] == "env" or ("=" in parts[0] and not parts[0].startswith("/"))):
+        parts.pop(0)
+    if not parts:
+        return ""
+    prog = parts[0]
+    if not prog.startswith("/"):
+        for d in BIN_DIRS:
+            if os.path.exists(os.path.join(d, prog)):
+                prog = os.path.join(d, prog)
+                break
+        else:
+            return ""
+    try:
+        return os.path.realpath(prog)
+    except OSError:
+        return prog
+
+
+class AppNames:
+    """Понятные названия программ: .desktop (Name[ru] / Name) по Exec, по snap-пакету или по пакету dpkg;
+    иначе — имя файла; описание — краткое описание пакета. Индекс перечитывается раз в 5 минут."""
+
+    def __init__(self, dpkg: Dpkg, dirs=DESKTOP_DIRS):
+        self.dpkg, self.dirs = dpkg, dirs
+        self.ts = 0.0
+        self.by_path: dict[str, dict] = {}
+        self.by_pkg: dict[str, list[dict]] = {}
+        self.by_snap: dict[str, list[dict]] = {}
+        self.entries: list[dict] = []
+
+    def _dirs(self) -> list[str]:
+        return list(self.dirs) + sorted(glob.glob("/home/*/.local/share/applications"))
+
+    def refresh(self, now: float | None = None) -> None:
+        now = now or time.time()
+        if now - self.ts < 300:
+            return
+        self.ts = now
+        by_path, by_pkg, by_snap, entries = {}, {}, {}, []
+        for d in self._dirs():
+            for f in sorted(glob.glob(os.path.join(d, "*.desktop"))):
+                e = parse_desktop(f)
+                if e is None:
+                    continue
+                e["path"] = exec_target(e["exec"])
+                base = os.path.basename(f)
+                if "/snapd/" in f and "_" in base:
+                    by_snap.setdefault(base.split("_", 1)[0], []).append(e)
+                pkg = self.dpkg.package(f)
+                if pkg:
+                    by_pkg.setdefault(pkg, []).append(e)
+                    e["pkg"] = pkg
+                if e["path"] and not e["path"].endswith("/snap"):
+                    by_path.setdefault(e["path"], e)
+                entries.append(e)
+        self.by_path, self.by_pkg, self.by_snap, self.entries = by_path, by_pkg, by_snap, entries
+
+    @staticmethod
+    def _title(e: dict) -> str:
+        return e.get("name_ru") or e["name"]
+
+    def name(self, path: str, pkg: str = "") -> tuple[str, str]:
+        """(название, описание) программы."""
+        self.refresh()
+        base = os.path.basename(path.rstrip("/")) or path
+        desc = self.dpkg.desc.get(pkg, "") if pkg else ""
+        e = self.by_path.get(path)
+        if e is None and path.startswith("/snap/"):
+            parts = path.split("/")
+            cand = self.by_snap.get(parts[2] if len(parts) > 2 else "", [])
+            e = next((c for c in cand if not c["hidden"]), cand[0] if cand else None)
+            desc = desc or f"snap-пакет {parts[2] if len(parts) > 2 else ''}"
+        if e is None and pkg:
+            cand = [c for c in self.by_pkg.get(pkg, []) if not c["hidden"]]
+            e = next((c for c in cand if os.path.basename(c["path"]) == base), cand[0] if len(cand) == 1 else None)
+        return (self._title(e) if e else base), desc
+
+    def search(self, q: str, limit: int = 50) -> list[dict]:
+        """Установленные программы по названию, имени файла или пакету — для решения заранее."""
+        self.refresh()
+        q = q.strip().lower()
+        out, seen = [], set()
+        for e in self.entries:
+            if e["hidden"] or not e["path"] or e["path"].endswith("/snap"):
+                continue
+            text = f"{e['name']} {e['name_ru']} {e['path']} {e.get('pkg', '')}".lower()
+            if q and q not in text:
+                continue
+            if e["path"] in seen:
+                continue
+            seen.add(e["path"])
+            out.append({"name": self._title(e), "path": e["path"], "pkg": e.get("pkg", ""),
+                        "desc": self.dpkg.desc.get(e.get("pkg", ""), "")})
+        if q:
+            for p in self.dpkg.executables():
+                if len(out) >= limit:
+                    break
+                if p in seen or q not in os.path.basename(p).lower():
+                    continue
+                seen.add(p)
+                pkg = self.dpkg.package(p) or ""
+                out.append({"name": os.path.basename(p), "path": p, "pkg": pkg, "desc": self.dpkg.desc.get(pkg, "")})
+        return sorted(out, key=lambda x: x["name"].lower())[:limit]
 
 
 def is_elf_exec(path: str) -> bool:
@@ -191,6 +330,8 @@ class AppTrust:
         self.reconciled_stamp: int | None = None     # отпечаток dpkg/status, по которому сделана перепроверка
         self._miss: dict[tuple[int, int], float] = {}
         self.last_reconcile: dict = {}
+        self.verdicts = None        # verdicts.Verdicts (этап 20)
+        self.names = AppNames(self.dpkg)
 
     @property
     def db(self):
@@ -200,36 +341,59 @@ class AppTrust:
     def exceptions(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM app_trust ORDER BY scope, value")]
 
+    def _v(self):
+        """Единые решения (этап 20). В службе задаёт Panel (общий экземпляр Manager.verdicts)."""
+        if self.verdicts is None:
+            from .verdicts import Verdicts
+            self.verdicts = Verdicts(self.store, self.open_maps)
+            self.verdicts.trust_of = lambda: self
+        return self.verdicts
+
     def set_exception(self, scope: str, value: str, action: str, who: str) -> dict:
+        """Решение по программе, пакету или папке (этап 20: строка verdicts, происхождение «вручную»)."""
         if scope not in SCOPES:
             raise ValueError("область исключения: path, package или folder")
         if action not in ACTION_RU:
             raise ValueError("действие: allow, deny или ask")
-        value = str(value).strip()
-        if not value or len(value) > 4096 or "\n" in value:
-            raise ValueError("пустое или слишком длинное значение")
-        if scope in ("path", "folder") and not value.startswith("/"):
-            raise ValueError("путь должен быть абсолютным")
-        if scope == "folder":
-            value = value.rstrip("/") + "/"
-        with self.store.lock:
-            self.db.execute("INSERT INTO app_trust (scope, value, action, who, created) VALUES (?,?,?,?,?) "
-                            "ON CONFLICT(scope, value) DO UPDATE SET action = excluded.action, who = excluded.who, "
-                            "created = excluded.created", (scope, value, action, who, time.time()))
-        what = {"path": "программа", "package": "пакет", "folder": "папка"}[scope]
-        self.store.audit(who, "доверие программам: исключение", f"{what} {value}: {ACTION_RU[action]}")
-        self.reconcile()
-        return {"scope": scope, "value": value, "action": action}
+        v = self._v().put("app", value, action, who, scope=scope, origin="manual")
+        return {"scope": scope, "value": v["object"], "action": action, "id": v["id"]}
 
     def del_exception(self, eid: int, who: str) -> dict:
-        r = self.db.execute("SELECT * FROM app_trust WHERE id = ?", (eid,)).fetchone()
-        if r is None:
+        v = self._v().get(eid)
+        if v is None or v["kind"] != "app":
             raise KeyError(f"нет исключения {eid}")
-        with self.store.lock:
-            self.db.execute("DELETE FROM app_trust WHERE id = ?", (eid,))
-        self.store.audit(who, "доверие программам: исключение удалено", f"{r['scope']} {r['value']}")
-        self.reconcile()
+        self._v().remove(eid, who)
         return {"deleted": eid}
+
+    def refresh_scope(self, scope: str, value: str) -> None:
+        """Решение по программе изменилось: путь — пересчитать один файл; пакет или папка — все программы."""
+        if scope == "path":
+            self.refresh_path(value)
+        else:
+            self.reconcile()
+
+    def refresh_path(self, path: str) -> None:
+        """Пересчитать решение доверия для одного файла (по происхождению и решениям) → ask_dec и app_seed.
+        Ключ, записанный решением по запросу (decisions.akey), не трогается."""
+        fk = file_key(path)
+        if fk is None:
+            return
+        k = app_key(*fk)
+        self.ino_path[fk] = path
+        if self.db.execute("SELECT 1 FROM decisions WHERE akey = ?", (k,)).fetchone():
+            return
+        action, _ = self.resolve(path, self.origin(path))
+        verdict = {"allow": "accept", "deny": "drop"}.get(action)
+        try:
+            self._write_map(k, verdict)
+        except (OSError, RuntimeError):
+            pass
+        with self.store.lock:
+            if verdict:
+                self.db.execute("INSERT OR REPLACE INTO app_seed (akey, verdict, path) VALUES (?,?,?)",
+                                (k, verdict, path))
+            else:
+                self.db.execute("DELETE FROM app_seed WHERE akey = ?", (k,))
 
     def resolve(self, path: str, origin: dict) -> tuple[str | None, str]:
         """Действие для программы: allow / deny или None — «незнакомая», решает режим работы (обучение,
@@ -586,6 +750,60 @@ class AppTrust:
         return items
 
     # ---------- для интерфейса ----------
+    def programs(self, limit: int = 300) -> list[dict]:
+        """Этап 20: «Приложения» — одна таблица программ (выходили в сеть или есть решение) с понятным названием
+        и состоянием: allow / deny / ask (решение), mode (по режиму работы), pending (ждёт решения оператора).
+        state_auto — состояние по происхождению (из пакета — разрешена, изменена — запрещена), без решения."""
+        with self.lock:
+            self.dpkg.refresh()
+        rows = {r["path"]: dict(r) for r in self.db.execute("SELECT * FROM apps ORDER BY last DESC LIMIT ?", (limit,))}
+        dec = {(r["scope"], r["object"]): r for r in self.db.execute(
+            "SELECT * FROM verdicts WHERE kind = 'app' AND (expires IS NULL OR expires > ?)", (time.time(),))}
+        for (scope, obj) in dec:
+            if scope == "path" and obj not in rows:
+                rows[obj] = {"path": obj, "comm": os.path.basename(obj), "users": "[]", "first": None, "last": None,
+                             "conns": 0, "denied": 0}
+        pending: dict[str, dict] = {}
+        for r in self.db.execute("SELECT id, info, created FROM prompts WHERE status = 'pending' AND kind = 'app'"):
+            path = (json.loads(r["info"] or "{}")).get("path") or ""
+            if path:
+                pending.setdefault(path, {"id": r["id"], "created": r["created"]})
+                rows.setdefault(path, {"path": path, "comm": os.path.basename(path), "users": "[]", "first": r["created"],
+                                       "last": r["created"], "conns": 0, "denied": 0})
+        out = []
+        for path, r in rows.items():
+            org = self.origin(path)
+            name, desc = self.names.name(path, org["pkg"]) if path.startswith("/") else (r["comm"] or path, "")
+            v = dec.get(("path", path))
+            if v is None and org["pkg"] and org["status"] == "verified":
+                v = dec.get(("package", org["pkg"]))
+            if v is None:
+                folders = sorted((o for s, o in dec if s == "folder" and path.startswith(o)), key=len, reverse=True)
+                v = dec.get(("folder", folders[0])) if folders else None
+            if path in pending:
+                state, auto = "pending", False
+            elif v is not None:
+                state, auto = v["action"], False
+            elif org["status"] in ("verified", "snap"):
+                state, auto = "allow", True
+            elif org["status"] == "modified":
+                state, auto = "deny", True
+            else:
+                state, auto = "mode", False
+            dests = [{"dst": x["dst"], "dport": x["dport"], "proto": x["proto"], "n": x["n"]} for x in self.db.execute(
+                "SELECT * FROM app_dests WHERE path = ? ORDER BY n DESC LIMIT 5", (path,))]
+            out.append({"name": name, "desc": desc, "path": path, "comm": r["comm"],
+                        "users": json.loads(r["users"] or "[]"), "first": r["first"], "last": r["last"],
+                        "conns": r["conns"], "denied": r["denied"], "origin": org["status"],
+                        "origin_text": ORIGIN_RU.get(org["status"], org["status"]), "pkg": org["pkg"], "ver": org["ver"],
+                        "state": state, "state_auto": auto, "dests": dests,
+                        "verdict": ({"id": v["id"], "scope": v["scope"], "object": v["object"], "action": v["action"],
+                                     "origin": v["origin"], "who": v["who"], "created": v["created"],
+                                     "expires": v["expires"]} if v is not None else None),
+                        "prompt": pending.get(path)})
+        out.sort(key=lambda a: (a["state"] != "pending", -(a["last"] or 0)))
+        return out
+
     def inventory(self, limit: int = 300) -> list[dict]:
         decs = {r["akey"]: r for r in self.db.execute("SELECT akey, verdict, id FROM decisions")}
         seeds = {r["akey"]: r["verdict"] for r in self.db.execute("SELECT akey, verdict FROM app_seed")}

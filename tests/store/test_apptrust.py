@@ -88,7 +88,8 @@ def test_reconcile_and_package_update(env):
     for k in ("good", "bad", "foreign"):
         st.db.execute("INSERT INTO apps (path, first, last) VALUES (?, 0, 0)", (p[k],))
     kg, kb, kf = (apptrust.app_key(*apptrust.file_key(p[k])) for k in ("good", "bad", "foreign"))
-    st.db.execute("INSERT INTO decisions (created, who, akey, title, verdict) VALUES (0, 'op', ?, 'x', 'accept')",
+    st.db.execute("INSERT INTO verdicts (kind, scope, object, action, origin, who, created, akey) "
+                  "VALUES ('app', 'file', ?1, 'allow', 'prompt', 'op', 0, ?1)",
                   (kf,))
     r = t.reconcile()
     dec = fm.need("ask_dec")
@@ -121,13 +122,14 @@ def test_seed_new(env):
     незнакомая и программа с решением оператора не трогаются."""
     t, st, fm, p = env
     kg, kb, kf = (apptrust.app_key(*apptrust.file_key(p[k])) for k in ("good", "bad", "foreign"))
-    st.db.execute("INSERT INTO decisions (created, who, akey, title, verdict) VALUES (0, 'op', ?, 'x', 'drop')",
+    st.db.execute("INSERT INTO verdicts (kind, scope, object, action, origin, who, created, akey) "
+                  "VALUES ('app', 'file', ?1, 'deny', 'prompt', 'op', 0, ?1)",
                   (kg,))
     assert t.seed_new([p["good"], p["bad"], p["foreign"], "comm-only"]) == 1
     dec = fm.need("ask_dec")
     assert bytes.fromhex(kg) not in dec and bytes.fromhex(kf) not in dec
     assert prompts.ASK_DEC.unpack(dec[bytes.fromhex(kb)])[1] == prompts.V_DROP
-    st.db.execute("DELETE FROM decisions")
+    st.db.execute("DELETE FROM verdicts WHERE scope = 'file'")
     assert t.seed_new([p["good"], p["bad"]]) == 1                     # bad уже записана
     assert prompts.ASK_DEC.unpack(dec[bytes.fromhex(kg)])[1] == prompts.V_ACCEPT
 
@@ -238,7 +240,7 @@ def test_implicit_rule_and_app_rules(panel, tmp_path):
         pnl.app_rules([{"path": str(exe), "action": "jump"}], "admin")
     a = pnl.apps()
     assert a["mode"] in ("learning", "interactive", "strict") and "profile" not in a
-    assert a["apps"] == [] and "exceptions" in a and json.dumps(a)
+    assert a["apps"] == [] and "counts" in a and json.dumps(a)
 
 
 def test_path_of_short_lived(env, monkeypatch):

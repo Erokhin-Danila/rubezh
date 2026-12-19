@@ -205,6 +205,7 @@ function tickClock() {
     const left = Math.max(0, Math.ceil(+el.dataset.end - t));
     const txt = el.dataset.fmt === 'mmss' ? fmtMMSS(left) : String(left);
     if (el.textContent !== txt) el.textContent = txt;
+    if (el.dataset.alert) el.classList.toggle('c-drop', left < +el.dataset.alert);
   }
 }
 setInterval(tickClock, 1000);
@@ -540,7 +541,7 @@ function ovSites() {
   const d = OV.ov.domains;
   if (!d) return '';
   return `<div class="row" style="gap:8px 18px"><h2 class="h2">Сайты</h2>${d.enabled
-    ? `<span class="big-n c-drop">${fmtNum(d.blocked)}</span><span class="muted sm">заблокировано · ожидают решения: ${fmtNum(d.waiting)} · распознано имён: ${fmtNum(d.seen)} · отклонено QUIC: ${fmtNum(d.quic)}</span>`
+    ? `<span class="big-n c-drop">${fmtNum(d.blocked)}</span><span class="muted sm">заблокировано · распознано имён: ${fmtNum(d.seen)} · отклонено QUIC: ${fmtNum(d.quic)}</span>`
     : '<span class="muted sm">фильтр сайтов выключен</span>'}
     <a class="btn btn-link row-end" href="#sites" style="text-decoration:none">Открыть раздел →</a></div>`;
 }
@@ -577,11 +578,10 @@ function ovChart() {
     </div>`;
 }
 
-const INFO_L = { src: 'Откуда', dst: 'Куда', sport: 'Порт источника', dport: 'Порт назначения', proto: 'Протокол', comm: 'Программа', path: 'Путь к файлу', pid: 'PID', uid: 'UID', user: 'Пользователь', ifname: 'Интерфейс', iface: 'Интерфейс', service: 'Служба', port: 'Порт', addr: 'Адрес', sha256: 'SHA-256', hash: 'SHA-256', parent: 'Родительский процесс', rule: 'Сработавшее правило', family: 'Семейство', hook: 'Точка перехвата', domain: 'Сайт', registrable: 'Основной домен', reason: 'Причина', client: 'Кто обращается', via: 'Имя получено из' };
-const KIND_L = { input: 'Входящее соединение', app: 'Новая программа', domain: 'Сайт' };
+const INFO_L = { src: 'Откуда', dst: 'Куда', sport: 'Порт источника', dport: 'Порт назначения', proto: 'Протокол', comm: 'Программа', path: 'Путь к файлу', pid: 'PID', uid: 'UID', user: 'Пользователь', ifname: 'Интерфейс', iface: 'Интерфейс', service: 'Служба', port: 'Порт', addr: 'Адрес', sha256: 'SHA-256', hash: 'SHA-256', parent: 'Родительский процесс', rule: 'Сработавшее правило', family: 'Семейство', hook: 'Точка перехвата' };
+const KIND_L = { input: 'Входящее соединение', app: 'Новая программа' };
 function infoLine(p) {
   const i = p.info || {};
-  if (p.kind === 'domain') return [i.client, i.domain].filter(Boolean).join(' → ');
   if (i.src || i.dst) return addr(i.src, i.sport) + ' → ' + addr(i.dst, i.dport) + (i.proto ? '/' + i.proto : '');
   return Object.values(i).filter(v => v != null && typeof v !== 'object').slice(0, 2).join(' · ');
 }
@@ -712,7 +712,8 @@ SEC.rules = {
           <button type="button" class="btn btn-drop" data-act="rl-apply0"${dis('rules')}>Применить без подтверждения</button>
         </div>
         <p class="muted sm" style="max-width:820px">После применения с подтверждением у вас 60 секунд, чтобы подтвердить изменения. Если подтверждения не будет — например, новые правила закрыли вам доступ — фаервол сам вернётся к предыдущей версии.</p>
-      </div></div>`;
+      </div>
+      <div id="rl-managed" class="stack-sm" ${RL.view === 'managed' ? '' : 'hidden'}></div></div>`;
     const ta = $('#rl-ta');
     if (RL.dirty) ta.value = RL.draft;
     ta.addEventListener('scroll', () => { $('#rl-gut').scrollTop = ta.scrollTop; rlHl(); });
@@ -725,10 +726,11 @@ SEC.rules = {
 };
 
 function rlViews() {
-  setHtml($('#rl-views'), [['struct', 'Структура'], ['text', 'Текст']].map(([id, l]) =>
+  setHtml($('#rl-views'), [['struct', 'Структура'], ['text', 'Текст'], ['managed', 'Решения']].map(([id, l]) =>
     `<button type="button" role="radio" class="seg-btn" aria-checked="${RL.view === id}" data-act="rl-view" data-view="${id}">${l}</button>`).join(''));
   $('#rl-struct').hidden = RL.view !== 'struct';
   $('#rl-text').hidden = RL.view !== 'text';
+  $('#rl-managed').hidden = RL.view !== 'managed';
 }
 ACT['rl-view'] = el => { RL.view = el.dataset.view; rlViews(); if (RL.view === 'text') { rlGutter(); } };
 ACT['rl-hist'] = () => {
@@ -782,7 +784,23 @@ function rlRender(light) {
   setHtml($('#rl-warn'), W.length ? `<div class="notice" role="status">${SVG_WARN}<div class="body"><strong>Анализатор правил: предупреждений — ${W.length}</strong><ul>${W.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div></div>` : '');
   setHtml($('#rl-struct'), rlStruct(d));
   setHtml($('#rl-histbox'), rlHistory(d));
+  setHtml($('#rl-managed'), rlManaged(d));
 }
+
+/* блок «Решения — управляется Рубежом»: только чтение; снять решение можно кнопкой «Снять» */
+const MANAGED_NOTE = 'Запреты из «Запросов», «Чёрного списка», «Приложений» и «Сайтов» автоматически попадают сюда и в карты ядра; правится в тех разделах.';
+function rlManaged(d) {
+  const m = d.managed || { text: '', verdicts: [], error: '' }, list = asList(m.verdicts);
+  return `<section class="card card-col" aria-labelledby="rl-mh"><h2 id="rl-mh" class="h2">Решения — управляется Рубежом</h2>
+    <p class="muted sm" style="max-width:860px">${esc(MANAGED_NOTE)}</p>
+    ${m.error ? `<div class="notice" role="status">${SVG_WARN}<div class="body"><strong>Блок решений собран с ошибкой</strong><span class="muted">${esc(m.error)}</span></div></div>` : ''}
+    <pre class="mono managed-text" tabindex="0" aria-label="Текст блока решений (только чтение)">${esc(m.text || '— решений нет —')}</pre></section>
+    <section class="card card-flush" aria-labelledby="rl-mth"><div class="card-head"><h2 id="rl-mth" class="h2">Решения · ${list.length}</h2></div>
+    <div class="tbl-wrap"><table class="tbl t-min-900"><thead><tr><th scope="col">Вид</th><th scope="col">Объект</th><th scope="col">Происхождение</th><th scope="col">Кто</th><th scope="col">Срок</th><th scope="col"><span class="vh">Действия</span></th></tr></thead>
+    <tbody>${list.map(v => { const blk = verdictBlock(Object.assign({ action: 'deny' }, v)); return `<tr><td>${esc(VK_L[v.kind] || v.kind || '—')}</td><td>${decObj(v)}</td><td class="sm">${esc(v.origin_text || '—')}</td><td class="m">${esc(v.who || '—')}</td><td class="nowrap">${esc(decUntil(v))}</td>
+      <td><div class="act"><button type="button" class="btn btn-sm" data-act="rl-mdel" data-id="${esc(v.id)}"${blk ? ` disabled title="${esc(blk)}"` : ''}>Снять</button></div></td></tr>`; }).join('') || '<tr><td colspan="6" class="empty">Решений нет.</td></tr>'}</tbody></table></div></section>`;
+}
+ACT['rl-mdel'] = async el => { if (await verdictDel(el.dataset.id, UNDO_ASK, 'Решение снято')) await SEC.rules.refresh(); };
 
 function ruleVerdict(r) {
   const k = vNorm(r.verb);
@@ -1286,219 +1304,237 @@ ACT['st-export'] = async el => {
 };
 
 /* =====================================================================
+   Единые решения (этап 20): общие помощники «Запросов», «Приложений», «Сайтов», «Чёрного списка» и «Правил».
+   Решение — одна запись (адрес, порт, программа или сайт); удаление снимает его везде.
+   ===================================================================== */
+const VK_L = { address: 'адрес', port: 'порт', app: 'программа', site: 'сайт' };
+const V_ACT = { allow: ['v-accept', '●', 'разрешено'], deny: ['v-drop', '■', 'запрещено'], ask: ['v-ask', '◆', 'спросить'] };
+const vAct = a => { const k = V_ACT[a] || ['v-none', '', a || '—']; return `<span class="vd ${k[0]}"><span aria-hidden="true">${k[1]}</span> ${esc(k[2])}</span>`; };
+const decUntil = d => d.expires ? fmtDT(d.expires) : 'бессрочно';
+const decObj = d => `<span class="mono wrap-any" title="${esc(d.title || d.object || '')}">${esc(d.label || d.object || '')}</span>`;
+const UNDO_ASK = 'Решение будет удалено везде: в чёрном списке, правилах и разделах. Следующее подключение снова пойдёт по правилам и режиму работы.';
+const VERDICT_ADMIN_TIP = 'Решения по пакету, папке и «спросить» снимает администратор';
+const verdictAdmin = v => (v.kind === 'app' && ['package', 'folder'].includes(v.scope)) || v.action === 'ask';
+/* почему кнопка снятия решения недоступна (пустая строка — доступна) */
+const verdictBlock = v => !can('ops') ? denied() : (verdictAdmin(v) && !can('rules')) ? VERDICT_ADMIN_TIP : '';
+async function verdictDel(id, ask = UNDO_ASK, done = 'Решение удалено') {
+  if (!confirm(ask)) return false;
+  await api('DELETE', '/api/verdicts/' + encodeURIComponent(id));
+  toast(done, 'ok');
+  return true;
+}
+const verdictMany = (action, items) => post('/api/verdicts/many', { action, items });
+/* итог массового решения: «Запрещено: 3, ошибок: 1 — текст первой ошибки» */
+function verdictText(r, word) {
+  const done = asList(r && r.done), errs = asList(r && r.errors);
+  return `${word}: ${done.length}` + (errs.length ? `, ошибок: ${errs.length} — ${errs[0].error || 'ошибка'}` : '');
+}
+const VERDICT_WORD = { allow: 'Разрешено', deny: 'Запрещено', ask: 'Спрашивать', mode: 'По режиму работы' };
+/* срок автоблокировки: «на 24 ч», «на 7 суток», «бессрочно» */
+const ttlText = s => !s ? 'бессрочно' : s % 604800 === 0 ? `на ${s / 604800 === 1 ? '7 суток' : (s / 86400) + ' суток'}` : s % 86400 === 0 ? `на ${s / 86400 === 1 ? '24 ч' : (s / 86400) + ' суток'}` : 'на ' + fmtDur(s);
+/* пояснение над очередью запросов: что будет без решения */
+function timeoutNote(tm) {
+  if (!tm) return '';
+  const inp = tm.input === 'port' ? 'входящее — запрет только порта' : `входящее — адрес источника в чёрный список ${ttlText(tm.ttl)}`;
+  return `Без решения через ${tm.prompt_ttl || 120} с: ${inp}; программа — запрет. Адреса администратора и своей подсети блокируются только по порту. Настройка — в «Настройках».`;
+}
+
+/* =====================================================================
    Раздел «Приложения»
    ===================================================================== */
-const AP = { view: 'apps', f: 'all', data: null, decs: [], sel: null, on: {}, act: {} };
+const AP = { f: 'all', q: '', data: null, sel: new Set(), busy: false, add: { q: '', items: null, sel: null, seq: 0 } };
 const AP_MODE = {
-  learning: ['Обучение', 'незнакомые программы пропускаются и записываются — потом их можно разрешить или запретить на вкладке «Обучение → правила»'],
+  learning: ['Обучение', 'незнакомые программы пропускаются и записываются — их можно разрешить или запретить здесь же'],
   interactive: ['Интерактивный', 'о незнакомой программе спрашивается оператор (раздел «Запросы»)'],
   strict: ['Строгий', 'незнакомые программы запрещены без вопросов']
 };
-const AP_ACT = { allow: 'разрешить', deny: 'запретить', ask: 'по режиму работы' };
-const AP_SCOPE = { path: 'программа', package: 'пакет', folder: 'папка' };
 const AP_ORIGIN_C = { verified: 'c-accept', snap: 'c-accept', modified: 'c-drop', foreign: 'c-ask' };
+const AP_STATE = { allow: ['v-accept', '●', 'разрешена'], deny: ['v-drop', '■', 'запрещена'], ask: ['v-ask', '◆', 'спросить'], mode: ['v-none', '○', 'по режиму работы'], pending: ['v-warn', '⏱', 'ждёт решения'] };
+const AP_FILTERS = [['all', 'Все'], ['allow', 'Разрешены'], ['deny', 'Запрещены'], ['ask', 'Спросить'], ['mode', 'По режиму'], ['pending', 'Ждут решения']];
+const AP_ASK_TIP = 'Решение «спросить» принимает только администратор';
+const VO_L = { prompt: 'по запросу', manual: 'вручную', auto: 'автоматически — нет решения за 120 с', kill: 'разрыв соединения' };
 SEC.apps = {
   title: 'Приложения',
-  sub: () => 'Программы этого компьютера, которые выходят в сеть, их происхождение и доверие',
+  sub: () => 'Программы этого компьютера, которые выходят в сеть: разрешить, запретить или спросить',
   mount(root) {
     root.innerHTML = `<div class="stack-sm">
       <section class="card card-col" aria-labelledby="ap-ctl-h"><h2 id="ap-ctl-h" class="vh">Фильтр программ</h2><div id="ap-ctl"></div></section>
       <div id="ap-alarm"></div>
-      <div class="row"><div id="ap-views" class="seg" role="radiogroup" aria-label="Вид"></div><div id="ap-filters" class="seg row-end" role="radiogroup" aria-label="Показать"></div></div>
-      <div class="row cn-acts" id="ap-acts"></div>
+      <div class="row"><div id="ap-filters" class="seg seg-wrap" role="radiogroup" aria-label="Показать"></div></div>
+      <div class="row"><label class="search"><span class="vh">Поиск по программам</span>${SVG_SEARCH}<input type="search" id="ap-q" data-f="ap-q" placeholder="Название, путь, пакет" value="${esc(AP.q)}" autocomplete="off"></label>
+        <button type="button" class="btn row-end" id="ap-addbtn" data-act="ap-add">Добавить программу…</button></div>
+      <div class="rq-bar" id="ap-acts"></div>
       <div class="card" style="padding:0"><div id="ap-body" class="tbl-wrap"></div></div>
-      <section id="ap-dec" class="card card-flush" aria-label="Решения оператора по программам" hidden></section></div>`;
+      <div id="ap-detail"></div></div>`;
     apRender();
   },
   async refresh() {
-    const [a, d] = await Promise.all([api('GET', '/api/apps'), api('GET', '/api/decisions?kind=app')]);
-    AP.data = a; AP.decs = asList(d.decisions);
+    AP.data = await api('GET', '/api/apps');
+    const paths = new Set(asList(AP.data.apps).map(a => a.path));
+    for (const p of AP.sel) if (!paths.has(p)) AP.sel.delete(p);
     apRender();
   }
 };
 const apList = () => asList(AP.data && AP.data.apps);
-const apName = a => a.comm || String(a.path || '?').split('/').pop();
-const apOrigin = a => `<span class="${AP_ORIGIN_C[a.origin] || 'muted'}">${a.origin === 'modified' ? '<span aria-hidden="true">⚠</span> ' : ''}${esc(a.origin_text || '—')}</span>${a.pkg ? `<br><span class="muted xs mono">${esc(a.pkg)}${a.ver ? ' ' + esc(a.ver) : ''}</span>` : ''}`;
-const apDests = (a, n = 2) => asList(a.dests).slice(0, n).map(d => `${String(d.dst).includes(':') ? '[' + d.dst + ']' : d.dst}:${d.dport}/${d.proto}`).join(', ') || '—';
-function apTrust(a) {
-  if (a.decision) return a.decision === 'accept' ? '<span class="vd v-accept"><span aria-hidden="true">●</span> разрешена</span> <span class="muted xs">решение по запросу</span>' : '<span class="vd v-drop"><span aria-hidden="true">■</span> запрещена</span> <span class="muted xs">решение по запросу</span>';
-  const T = { allow: ['v-accept', '●', 'разрешена'], deny: ['v-drop', '■', 'запрещена'] }[a.trust] || ['v-ask', '◆', 'по режиму работы'];
-  return `<span class="vd ${T[0]}" title="${esc(a.trust_why || '')}"><span aria-hidden="true">${T[1]}</span> ${T[2]}</span>`;
+const apName = a => a.name || a.comm || String(a.path || '?').split('/').pop();
+const apDests = (a, n = 2) => asList(a.dests).slice(0, n).map(d => d.site || `${String(d.dst).includes(':') ? '[' + d.dst + ']' : d.dst}:${d.dport}/${d.proto}`).join(', ') || '—';
+const apOriginHtml = a => `<span class="${AP_ORIGIN_C[a.origin] || 'muted'}">${a.origin === 'modified' ? '<span aria-hidden="true">⚠</span> ' : ''}${esc(a.origin_text || '—')}</span>`;
+function apStateHtml(a) {
+  const k = AP_STATE[a.state] || AP_STATE.mode, note = a.state_auto ? (a.state === 'deny' ? 'изменена' : 'из пакета') : '';
+  return `<span class="vd ${k[0]}"><span aria-hidden="true">${k[1]}</span> ${esc(k[2])}</span>${note ? ` <span class="muted xs">(${note})</span>` : ''}`;
 }
-const apLearnRows = () => apList().filter(a => String(a.path || '').startsWith('/') && !a.rule && a.origin !== 'missing');
+function apShown() {
+  const q = AP.q.trim().toLowerCase();
+  return apList().filter(a => (AP.f === 'all' || a.state === AP.f) && (!q || `${apName(a)} ${a.path} ${a.pkg || ''} ${a.desc || ''}`.toLowerCase().includes(q)));
+}
 function apRender() {
   if (!$('#ap-body')) return;
-  const d = AP.data || {}, adm = can('mode'), cg = !!d.cgroup;
+  const d = AP.data || {}, cg = !!d.cgroup;
   const [mName, mWhat] = AP_MODE[d.mode || (S.status && S.status.mode)] || AP_MODE.interactive;
   const hint = cg ? `Программы из пакетов (сверены с контрольными суммами dpkg) — разрешены, изменённые после установки — запрещены. Режим работы «${mName}»: ${mWhat}. Режим меняется в «Обзоре» и «Настройках».`
-    : 'Выключен — программы выходят в сеть без проверки, правила «app …» не действуют. Учёт ведётся опросом сокетов раз в 5 с (короткие соединения могут не попасть).';
+    : 'Выключен — программы выходят в сеть без проверки, решения по программам не действуют. Учёт ведётся опросом сокетов раз в 5 с (короткие соединения могут не попасть).';
   setHtml($('#ap-ctl'), `<div class="st-exp-row"><span class="st-exp-state ${cg ? 'c-accept' : 'muted'}">${cg ? '● Фильтр программ включён' : '○ Фильтр программ выключен'}</span>
     <button class="btn ${cg ? 'btn-drop' : 'btn-primary'} st-exp-btn" data-act="ap-cgroup" data-on="${cg ? 1 : 0}" aria-pressed="${cg}"${AP.data ? dis('mode') : ' disabled'}>${cg ? 'Выключить фильтр программ' : 'Включить фильтр программ'}</button></div>
     <p class="muted sm">${esc(hint)}</p>`);
   const mod = d.modified || 0;
   setHtml($('#ap-alarm'), mod ? `<p class="c-drop" style="font-weight:600"><span aria-hidden="true">⚠</span> Изменённых программ из пакетов: ${mod}. Их подключения запрещены, записи — в журнале аудита. Проверьте систему (переустановите пакет: apt install --reinstall …).</p>` : '');
-  setHtml($('#ap-views'), [['apps', 'Программы'], ['learn', 'Обучение → правила'], ['ex', 'Исключения']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${AP.view === k}" data-act="ap-view" data-v="${k}">${l}</button>`).join(''));
-  $('#ap-dec').hidden = AP.view !== 'ex' || !AP.data;
-  if (!AP.data) { setHtml($('#ap-body'), '<p class="empty">Загрузка…</p>'); setHtml($('#ap-filters'), ''); setHtml($('#ap-acts'), ''); return; }
-  if (AP.view === 'apps') apRenderApps(); else if (AP.view === 'learn') apRenderLearn(); else apRenderEx();
+  $('#ap-addbtn').disabled = !can('ops');
+  if (!can('ops')) $('#ap-addbtn').title = denied(); else $('#ap-addbtn').removeAttribute('title');
+  if (!AP.data) { setHtml($('#ap-body'), '<p class="empty">Загрузка…</p>'); setHtml($('#ap-filters'), ''); setHtml($('#ap-acts'), ''); setHtml($('#ap-detail'), ''); return; }
+  const all = apList();
+  setHtml($('#ap-filters'), AP_FILTERS.map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${AP.f === k}" data-act="ap-filter" data-f="${k}">${l}<span class="n">${k === 'all' ? all.length : all.filter(a => a.state === k).length}</span></button>`).join(''));
+  const shown = apShown(), allOn = shown.length > 0 && shown.every(a => AP.sel.has(a.path)), n = AP.sel.size;
+  const b = (act, cls, text, tip, off) => `<button type="button" class="btn ${cls}" data-act="ap-set" data-a="${act}"${off ? ` disabled title="${esc(tip)}"` : tip ? ` title="${esc(tip)}"` : ''}>${text}</button>`;
+  const off = !can('ops') || n === 0 || AP.busy, tip = !can('ops') ? denied() : n === 0 ? 'Выделите программы в таблице' : '';
+  const askOff = off || !can('rules'), askTip = !can('rules') ? AP_ASK_TIP : tip;
+  setHtml($('#ap-acts'), `<span class="muted sm rq-sel-n">${n ? 'Выделено: ' + n : 'Выделите программы в таблице'}</span><span class="rq-btns">
+    ${b('allow', 'btn-ok', '<span aria-hidden="true">●</span> Разрешить', tip, off)}${b('deny', 'btn-drop', '<span aria-hidden="true">■</span> Запретить', tip, off)}
+    ${b('ask', '', '<span aria-hidden="true">◆</span> Спросить', askTip, askOff)}${b('mode', '', '<span aria-hidden="true">○</span> По режиму работы', tip ? tip : 'Снять решение: программа обрабатывается по происхождению и режиму работы', off)}</span>`);
+  setHtml($('#ap-body'), `<table class="tbl t-min-1000"><thead><tr><th scope="col" style="width:44px"><input type="checkbox" data-f="ap-all" aria-label="Выделить все показанные программы"${allOn ? ' checked' : ''}${shown.length ? '' : ' disabled'}></th><th scope="col">Название</th><th scope="col">Пакет</th><th scope="col">Происхождение</th><th scope="col">Состояние</th><th scope="col">Последняя активность</th><th scope="col">Куда</th></tr></thead>
+    <tbody>${shown.map(a => {
+      const on = AP.sel.has(a.path), tipRow = [a.path, a.desc].filter(Boolean).join('\n');
+      return `<tr data-id="${esc(a.path)}" aria-selected="${on}"><td><input type="checkbox" data-f="ap-row" data-id="${esc(a.path)}" aria-label="Выделить программу ${esc(apName(a))}"${on ? ' checked' : ''}></td>
+        <td title="${esc(tipRow)}"><div style="display:flex;flex-direction:column;line-height:1.3;min-width:0"><b>${esc(apName(a))}</b>${a.desc ? `<span class="muted xs">${esc(a.desc)}</span>` : ''}</div></td>
+        <td class="m xs">${esc(a.pkg || '—')}</td><td>${apOriginHtml(a)}</td><td>${apStateHtml(a)}</td>
+        <td class="muted nowrap">${esc(a.last ? fmtDT(a.last) : '—')}</td><td class="m xs wrap-any" title="${esc(apDests(a, 6))}">${esc(apDests(a))}</td></tr>`;
+    }).join('') || `<tr><td colspan="7" class="empty">${all.length ? 'Нет программ по фильтру.' : 'Программы ещё не выходили в сеть.'}</td></tr>`}</tbody></table>`);
+  const one = n === 1 ? all.find(a => AP.sel.has(a.path)) : null;
+  setHtml($('#ap-detail'), one ? apDetail(one) : '');
 }
-const AP_PICK = { all: () => true, pkg: a => ['verified', 'snap'].includes(a.origin), foreign: a => a.origin === 'foreign', modified: a => a.origin === 'modified' };
-function apRenderApps() {
-  const all = apList(), adm = can('mode');
-  setHtml($('#ap-filters'), [['all', 'Все'], ['pkg', 'Из пакетов'], ['foreign', 'Не из пакета'], ['modified', 'Изменённые']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${AP.f === k}" data-act="ap-filter" data-f="${k}">${l}<span class="n">${all.filter(AP_PICK[k]).length}</span></button>`).join(''));
-  if (AP.sel && !all.some(a => a.path === AP.sel)) AP.sel = null;
-  const sel = all.find(a => a.path === AP.sel), real = sel && String(sel.path).startsWith('/');
-  const off = !adm ? dis('mode') : real ? '' : ' disabled title="Выберите программу в таблице"';
-  setHtml($('#ap-acts'), `<span class="muted sm">${sel ? `Выбрано: <span class="mono">${esc(sel.path)}</span>` : 'Выберите программу в таблице:'}</span>
-    <div class="row row-end"><button type="button" class="btn btn-ok" data-act="ap-one" data-a="allow"${off}>Разрешить</button>
-    <button type="button" class="btn btn-drop" data-act="ap-one" data-a="deny"${off}>Запретить</button>
-    <button type="button" class="btn" data-act="ap-one" data-a="ask"${off} title="Снять доверие: программа считается незнакомой и обрабатывается по режиму работы">По режиму работы</button>
-    <button type="button" class="btn" data-act="ap-group"${off}>Для группы…</button>
-    <button type="button" class="btn" data-act="ap-forget"${sel && sel.decision_id != null ? dis('ops') : ' disabled title="Решения по запросу для этой программы нет"'}>Забыть решение по запросу</button></div>`);
-  const rows = all.filter(AP_PICK[AP.f]);
-  setHtml($('#ap-body'), `<table class="tbl t-min-900 tbl-sel"><thead><tr><th scope="col">Программа</th><th scope="col">Происхождение</th><th scope="col">Пользователи</th><th scope="col">Впервые / последний выход</th><th scope="col" class="right">Подключений</th><th scope="col">Куда чаще всего</th><th scope="col">Доверие</th></tr></thead>
-    <tbody>${rows.map(a => `<tr data-act="ap-sel" data-key="${esc(a.path)}" tabindex="0" aria-selected="${a.path === AP.sel}">
-      <td><div style="display:flex;flex-direction:column;line-height:1.3;min-width:0"><span class="mono" style="font-size:13px;font-weight:500">${esc(apName(a))}</span><span class="muted xs mono wrap-any">${esc(a.path)}</span></div></td>
-      <td>${apOrigin(a)}</td><td class="m">${esc(asList(a.users).join(', ') || '—')}</td>
-      <td class="muted nowrap">${esc(a.first ? fmtDT(a.first) : '—')}<br>${esc(a.last ? fmtDT(a.last) : '—')}</td>
-      <td class="num">${fmtNum(a.conns)}${a.denied ? ` <span class="c-drop xs">■ ${fmtNum(a.denied)}</span>` : ''}</td>
-      <td class="m xs" title="${esc(apDests(a, 5))}">${esc(apDests(a))}</td><td>${apTrust(a)}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">Программы ещё не выходили в сеть.</td></tr>'}</tbody></table>`);
+function apDetail(a) {
+  const v = a.verdict, dests = asList(a.dests);
+  const dec = v ? `${vAct(v.action)} <span class="muted">· ${esc(v.who || '—')}, ${esc(fmtDT(v.created))}; ${esc(VO_L[v.origin] || v.origin || '')}; ${v.expires ? 'до ' + esc(fmtDT(v.expires)) : 'бессрочно'}${v.scope && v.scope !== 'path' ? '; ' + esc(v.scope === 'folder' ? 'папка ' : v.scope === 'package' ? 'пакет ' : '') + esc(v.object) : ''}</span>`
+    : a.state_auto ? `<span class="muted">нет решения — ${a.state === 'deny' ? 'файл изменён после установки пакета' : 'программа из пакета'}</span>` : '<span class="muted">нет — по режиму работы</span>';
+  const rows = [['Путь', `<span class="mono wrap-any">${esc(a.path)}</span>`], ['Пакет', esc(a.pkg ? a.pkg + (a.ver ? ' ' + a.ver : '') : '—')], ['Пользователи', esc(asList(a.users).join(', ') || '—')],
+    ['Подключений', `${fmtNum(a.conns)}${a.denied ? ` <span class="c-drop">(отказов: ${fmtNum(a.denied)})</span>` : ''}`], ['Впервые / последний раз', esc(`${a.first ? fmtDT(a.first) : '—'} / ${a.last ? fmtDT(a.last) : '—'}`)],
+    ['Куда подключалась', dests.length ? dests.map(d => `<span class="mono">${esc(`${String(d.dst).includes(':') ? '[' + d.dst + ']' : d.dst}:${d.dport}/${d.proto}`)}</span>${d.site ? ' — ' + esc(d.site) : ''} <span class="muted">(${fmtNum(d.n)})</span>`).join('<br>') : '—'],
+    ['Состояние', apStateHtml(a)], ['Решение', dec]];
+  const open = a.state === 'pending' && a.prompt ? `<div class="actions-row"><button type="button" class="btn btn-primary" data-act="ap-open-rq" data-id="${esc(a.prompt.id)}">Открыть в «Запросах»</button><span class="muted sm">Программа ждёт решения оператора.</span></div>` : '';
+  return `<article class="card card-col" aria-label="Подробности программы"><h3 class="rq-title">${esc(apName(a))}</h3>${a.desc ? `<p class="muted sm">${esc(a.desc)}</p>` : ''}
+    <dl class="info-dl">${rows.map(([k, v2]) => `<dt>${esc(k)}</dt><dd>${v2}</dd>`).join('')}</dl>${open}</article>`;
 }
-function apRenderLearn() {
-  const rows = apLearnRows(), adm = can('mode');
-  rows.forEach(a => { if (!(a.path in AP.on)) AP.on[a.path] = true; if (!(a.path in AP.act)) AP.act[a.path] = a.origin === 'modified' ? 'drop' : 'accept'; });
-  const n = rows.filter(a => AP.on[a.path]).length;
-  setHtml($('#ap-filters'), '');
-  setHtml($('#ap-acts'), `<span class="muted sm" style="flex:1 1 400px">Программы, для которых ещё нет правила «app path». Отметьте нужные, выберите «разрешить» или «запретить» и нажмите «Создать правила» — строки добавятся в цепочку output, применение нужно подтвердить за 60 с.</span>
-    <div class="row row-end"><button type="button" class="btn" data-act="ap-mark" data-on="1">Отметить все</button><button type="button" class="btn" data-act="ap-mark" data-on="0">Снять отметки</button>
-    <span class="muted sm" id="ap-count">Отмечено: ${n} из ${rows.length}</span>
-    <button type="button" class="btn btn-primary" data-act="ap-rules"${!adm ? dis('mode') : n ? '' : ' disabled'}>Создать правила</button></div>`);
-  setHtml($('#ap-body'), `<table class="tbl t-min-900"><thead><tr><th scope="col"><span class="vh">Отметка</span></th><th scope="col">Программа</th><th scope="col">Происхождение</th><th scope="col" class="right">Подключений</th><th scope="col">Куда чаще всего</th><th scope="col">Действие</th></tr></thead>
-    <tbody>${rows.map(a => `<tr><td><input type="checkbox" data-f="ap-on" data-key="${esc(a.path)}" aria-label="Создать правило для ${esc(a.path)}"${AP.on[a.path] ? ' checked' : ''}></td>
-      <td><div style="display:flex;flex-direction:column;line-height:1.3"><span class="mono" style="font-size:13px;font-weight:500">${esc(apName(a))}</span><span class="muted xs mono wrap-any">${esc(a.path)}</span></div></td>
-      <td>${apOrigin(a)}</td><td class="num">${fmtNum(a.conns)}</td><td class="m xs">${esc(apDests(a))}</td>
-      <td><select class="sel" data-f="ap-act" data-key="${esc(a.path)}" aria-label="Действие для ${esc(a.path)}"><option value="accept"${AP.act[a.path] === 'accept' ? ' selected' : ''}>● разрешить</option><option value="drop"${AP.act[a.path] === 'drop' ? ' selected' : ''}>■ запретить</option></select></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Все программы уже покрыты правилами.</td></tr>'}</tbody></table>`);
-}
-function apRenderEx() {
-  const ex = asList(AP.data.exceptions);
-  setHtml($('#ap-filters'), '');
-  setHtml($('#ap-acts'), '<span class="muted sm">Исключения важнее происхождения: программа → пакет → папка. «По режиму работы» снимает доверие к пакету. Решения по запросам оператора важнее всего.</span>');
-  setHtml($('#ap-body'), `<table class="tbl t-min-820"><thead><tr><th scope="col">Область</th><th scope="col">Значение</th><th scope="col">Действие</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col"><span class="vh">Удалить</span></th></tr></thead>
-    <tbody>${ex.map(e => `<tr><td>${esc(AP_SCOPE[e.scope] || e.scope)}</td><td class="m wrap-any">${esc(e.value)}</td>
-      <td><span class="vd ${{ allow: 'v-accept', deny: 'v-drop' }[e.action] || 'v-ask'}">${esc(AP_ACT[e.action] || e.action)}</span></td><td class="m">${esc(e.who || '')}</td><td class="muted nowrap">${esc(fmtDT(e.created))}</td>
-      <td><button type="button" class="btn btn-sm btn-drop-soft" data-act="ap-exdel" data-id="${esc(e.id)}"${dis('mode')}>Удалить</button></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Исключений нет.</td></tr>'}</tbody></table>`);
-  setHtml($('#ap-dec'), decBox(AP.decs, { title: 'Решения оператора по программам', head: 'Программа', act: 'ap-dec-forget', empty: 'Решений оператора по программам нет.' }));
-}
-ACT['ap-dec-forget'] = async el => { await forgetDecision(el.dataset.id, 'Забыть решение оператора по программе? Дальше действуют происхождение, исключения и режим работы.'); await SEC.apps.refresh(); };
-ACT['ap-view'] = el => { AP.view = el.dataset.v; apRender(); };
+FLD['ap-q'] = el => { AP.q = el.value; apRender(); };
 ACT['ap-filter'] = el => { AP.f = el.dataset.f; apRender(); };
-ACT['ap-sel'] = el => { AP.sel = AP.sel === el.dataset.key ? null : el.dataset.key; apRender(); };
-FLD['ap-on'] = el => { AP.on[el.dataset.key] = el.checked; apRender(); };
-FLD['ap-act'] = el => { AP.act[el.dataset.key] = el.value; };
-ACT['ap-mark'] = el => { apLearnRows().forEach(a => { AP.on[a.path] = el.dataset.on === '1'; }); apRender(); };
-async function apAfter(msg) { toast(msg, 'ok'); await refreshStatus(); await SEC.apps.refresh(); }
+FLD['ap-all'] = el => { for (const a of apShown()) el.checked ? AP.sel.add(a.path) : AP.sel.delete(a.path); apRender(); };
+FLD['ap-row'] = el => { el.checked ? AP.sel.add(el.dataset.id) : AP.sel.delete(el.dataset.id); apRender(); };
+/* щелчок по строке (не по флажку) переключает выделение */
+document.addEventListener('click', e => {
+  const tr = e.target.closest && e.target.closest('#ap-body tbody tr[data-id]');
+  if (!tr || e.target.closest('input,button,a')) return;
+  const id = tr.dataset.id;
+  AP.sel.has(id) ? AP.sel.delete(id) : AP.sel.add(id);
+  apRender();
+});
+ACT['ap-open-rq'] = el => { RQ.sel = new Set([String(el.dataset.id)]); RQ.kind = 'all'; RQ.q = ''; location.hash = '#requests'; };
+async function apAfter(msg) { if (msg) toast(msg, 'ok'); await refreshStatus(); await SEC.apps.refresh(); }
+ACT['ap-set'] = async el => {
+  const a = el.dataset.a, paths = [...AP.sel];
+  if (!paths.length || AP.busy) return;
+  if (!can('ops')) { toast(denied(), 'err'); return; }
+  if (a === 'ask' && !can('rules')) { toast(AP_ASK_TIP, 'err'); return; }
+  AP.busy = true; apRender();
+  try {
+    const r = await verdictMany(a, paths.map(p => ({ kind: 'app', scope: 'path', object: p })));
+    toast(verdictText(r, VERDICT_WORD[a]), asList(r.done).length || !asList(r.errors).length ? 'ok' : 'err');
+  } finally { AP.busy = false; }
+  await apAfter();
+};
 ACT['ap-cgroup'] = el => {
   const on = el.dataset.on !== '1';
   if (on) { el.disabled = true; post('/api/cgroup', { enabled: true }).then(() => apAfter('Фильтр программ включён')).finally(() => { el.disabled = false; }); return; }
   apCgroupOff();
 };
 function apCgroupOff() {
-  openModal('Выключить фильтр программ', '<p>Выключить фильтр программ (cgroup)?</p><p class="muted sm">Правила «app …» и доверие к пакетам перестанут действовать: любая программа сможет подключаться к сети, если её не остановят остальные правила output. Учёт программ продолжится опросом сокетов.</p>',
+  openModal('Выключить фильтр программ', '<p>Выключить фильтр программ (cgroup)?</p><p class="muted sm">Решения по программам перестанут действовать: любая программа сможет подключаться к сети, если её не остановят остальные правила output. Учёт программ продолжится опросом сокетов.</p>',
     '<button class="btn" data-act="modal-close">Отмена</button><button class="btn btn-drop-solid" data-act="ap-cgroup-off">Выключить</button>');
 }
 ACT['ap-cgroup-off'] = async () => { closeModal(); await post('/api/cgroup', { enabled: false }); await apAfter('Фильтр программ выключен'); if (S.sec === 'settings') stRender(); };
-ACT['ap-one'] = async el => {
-  const a = apList().find(x => x.path === AP.sel); if (!a) return;
-  await post('/api/apps/trust', { scope: 'path', value: a.path, action: el.dataset.a });
-  await apAfter(`${apName(a)}: ${AP_ACT[el.dataset.a]}`);
-};
-ACT['ap-group'] = () => {
-  const a = apList().find(x => x.path === AP.sel); if (!a) return;
-  const folder = a.path.slice(0, a.path.lastIndexOf('/') + 1);
-  const opts = [['folder', folder, 'из папки ' + folder]];
-  if (a.pkg && a.origin === 'verified') opts.push(['package', a.pkg, 'из пакета ' + a.pkg]);
-  asList(a.users).forEach(u => opts.push(['user', u, `пользователя ${u} (правило app user)`]));
-  openModal('Решение для группы программ', `<p class="mono sm wrap-any">${esc(a.path)}</p><p class="muted sm">Применить решение ко всем программам:</p>
-    <div class="stack-sm" role="radiogroup">${opts.map(([s, v, l], i) => `<label class="row"><input type="radio" name="ap-g" value="${esc(s)}" data-v="${esc(v)}"${i ? '' : ' checked'}> ${esc(l)}</label>`).join('')}</div>
-    <label class="field" style="margin-top:12px">Действие<select id="ap-g-act" class="sel"><option value="allow">разрешить</option><option value="deny">запретить</option><option value="ask">по режиму работы</option></select></label>
-    <p class="muted xs">Для пользователя создаётся правило в цепочке output (подтвердить за 60 с), «по режиму работы» для него недоступно. Папка и пакет — исключения: действуют сразу и важнее происхождения.</p>`,
-    '<button class="btn" data-act="modal-close">Отмена</button><button class="btn btn-primary" data-act="ap-group-go">Применить</button>');
-};
-ACT['ap-group-go'] = async () => {
-  const r = document.querySelector('input[name="ap-g"]:checked'), act = $('#ap-g-act').value;
-  if (!r) return;
-  const scope = r.value, value = r.dataset.v;
-  if (scope === 'user') {
-    if (act === 'ask') { toast('Для пользователя доступно только «разрешить» или «запретить»', 'err'); return; }
-    closeModal();
-    await post('/api/apps/rules', { items: [{ user: value, action: act === 'allow' ? 'accept' : 'drop' }] });
-    await apAfter(`Правило для пользователя ${value} добавлено — подтвердите за 60 с`);
-    return;
-  }
-  closeModal();
-  await post('/api/apps/trust', { scope, value, action: act });
-  await apAfter(`${AP_SCOPE[scope]} ${value}: ${AP_ACT[act]}`);
-};
-ACT['ap-forget'] = async () => { const a = apList().find(x => x.path === AP.sel); if (a && a.decision_id != null) { await forgetDecision(a.decision_id); await SEC.apps.refresh(); } };
-ACT['ap-rules'] = () => {
-  const items = apLearnRows().filter(a => AP.on[a.path]).map(a => ({ path: a.path, action: AP.act[a.path] || 'accept' }));
-  if (!items.length) return;
-  const acc = items.filter(i => i.action === 'accept').length;
-  openModal('Создать правила', `<p>Создать правила для ${items.length} программ (разрешить — ${acc}, запретить — ${items.length - acc})?</p><p class="muted sm">Строки <span class="mono">app path …</span> добавятся в цепочку output; новую версию нужно подтвердить за 60 с, иначе она откатится.</p>`,
-    '<button class="btn" data-act="modal-close">Отмена</button><button class="btn btn-primary" data-act="ap-rules-go">Создать</button>');
-};
-ACT['ap-rules-go'] = async () => {
-  const items = apLearnRows().filter(a => AP.on[a.path]).map(a => ({ path: a.path, action: AP.act[a.path] || 'accept' }));
-  closeModal();
-  await post('/api/apps/rules', { items });
-  await apAfter(`Создано правил: ${items.length} — подтвердите за 60 с`);
-};
-ACT['ap-exdel'] = async el => { await post('/api/apps/trust/delete', { id: +el.dataset.id }); await apAfter('Исключение удалено'); };
-async function forgetDecision(id, ask = 'Забыть это решение? Следующее соединение снова вызовет запрос.', done = 'Решение забыто') {
-  if (!confirm(ask)) return;
-  await api('DELETE', '/api/decisions/' + encodeURIComponent(id));
-  toast(done, 'ok');
+
+/* «Добавить программу…»: поиск среди установленных, затем решение */
+function apAddOpen() {
+  AP.add = { q: '', items: null, sel: null, seq: 0 };
+  const askBtn = `<button type="button" class="btn" data-act="ap-add-go" data-a="ask" id="ap-add-ask"${can('rules') ? '' : ` disabled title="${esc(AP_ASK_TIP)}"`}>◆ Спросить</button>`;
+  openModal('Добавить программу', `<div class="stack-sm"><label class="field">Поиск среди установленных программ<input id="ap-add-q" class="inp" type="search" data-f="ap-add-q" placeholder="Название, путь или пакет" autocomplete="off" spellcheck="false"></label>
+    <div id="ap-add-list" class="tbl-wrap" style="max-height:320px;overflow:auto"></div>
+    <p class="muted xs">Выберите программу и примите решение: оно сразу действует и видно в таблице «Приложения», в чёрном списке (запрет) и в правилах.</p></div>`,
+    `<button type="button" class="btn" data-act="modal-close">Отмена</button>${askBtn}<button type="button" class="btn btn-drop" data-act="ap-add-go" data-a="deny" id="ap-add-deny" disabled>■ Запретить</button><button type="button" class="btn btn-ok-solid" data-act="ap-add-go" data-a="allow" id="ap-add-allow" disabled>● Разрешить</button>`, { wide: true });
+  apAddLoad();
 }
-/* решения оператора по запросам: вид, объект, где видно (общее для «Запросов», «Приложений», «Сайтов» и «Чёрного списка») */
-const DEC_KIND_L = { input: 'адрес и порт', app: 'программа', domain: 'сайт' };
-const decWhere = d => d.where || '—';
-const decUntil = d => d.expires ? fmtDT(d.expires) : 'бессрочно';
-const decObj = d => `<span class="mono wrap-any" title="${esc(d.title || '')}">${esc(d.object || d.title || '')}</span>`;
-/* раздел «Решения оператора по …» под исключениями: Объект, Вердикт, Кто, Когда, До, «Забыть решение» */
-function decBox(list, o) {
-  return `<div class="card-head"><h2 class="h2">${esc(o.title)} · ${list.length}</h2></div>
-    <p class="muted sm" style="padding:0 20px 10px">Ответы на запросы; исключения выше — политика администратора.</p>
-    <div class="tbl-wrap"><table class="tbl t-min-820"><thead><tr><th scope="col">${esc(o.head)}</th><th scope="col">Вердикт</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col">До</th><th scope="col"><span class="vh">Действия</span></th></tr></thead>
-    <tbody>${list.map(d => `<tr><td>${decObj(d)}</td><td>${vBadge(d.verdict)}</td><td class="m">${esc(d.who || '')}</td><td class="m muted nowrap">${esc(fmtDT(d.created))}</td><td class="nowrap">${esc(decUntil(d))}</td>
-      <td><div class="act"><button type="button" class="btn btn-sm" data-act="${o.act}" data-id="${esc(d.id)}"${dis('ops')}>Забыть решение</button></div></td></tr>`).join('') || `<tr><td colspan="6" class="empty">${esc(o.empty)}</td></tr>`}</tbody></table></div>`;
+async function apAddLoad() {
+  const seq = ++AP.add.seq;
+  const r = await api('GET', '/api/apps/installed?q=' + encodeURIComponent(AP.add.q.trim()));
+  if (seq !== AP.add.seq) return;
+  AP.add.items = asList(r.items);
+  apAddRender();
 }
+function apAddRender() {
+  const box = $('#ap-add-list');
+  if (!box) return;
+  const items = AP.add.items;
+  if (items && AP.add.sel && !items.some(i => i.path === AP.add.sel)) AP.add.sel = null;
+  for (const id of ['ap-add-deny', 'ap-add-allow']) { const b = $('#' + id); if (b) b.disabled = !AP.add.sel; }
+  const ask = $('#ap-add-ask'); if (ask) ask.disabled = !AP.add.sel || !can('rules');
+  setHtml(box, !items ? '<p class="empty">Загрузка…</p>' : `<table class="tbl tbl-sel t-min-820"><thead><tr><th scope="col">Название</th><th scope="col">Путь</th><th scope="col">Пакет</th></tr></thead>
+    <tbody>${items.map(i => `<tr data-act="ap-add-pick" data-path="${esc(i.path)}" tabindex="0" aria-selected="${i.path === AP.add.sel}"><td title="${esc(i.desc || '')}"><b>${esc(i.name)}</b>${i.desc ? `<br><span class="muted xs">${esc(i.desc)}</span>` : ''}</td><td class="m xs wrap-any">${esc(i.path)}</td><td class="m xs">${esc(i.pkg || '—')}</td></tr>`).join('') || '<tr><td colspan="3" class="empty">Ничего не найдено.</td></tr>'}</tbody></table>`);
+}
+let apAddTimer = null;
+FLD['ap-add-q'] = el => { AP.add.q = el.value; clearTimeout(apAddTimer); apAddTimer = setTimeout(() => apAddLoad().catch(onErr), 200); };
+ACT['ap-add'] = () => apAddOpen();
+ACT['ap-add-pick'] = el => { AP.add.sel = el.dataset.path; apAddRender(); };
+ACT['ap-add-go'] = async el => {
+  const path = AP.add.sel, a = el.dataset.a;
+  if (!path) return;
+  const it = asList(AP.add.items).find(i => i.path === path);
+  closeModal();
+  const r = await verdictMany(a, [{ kind: 'app', scope: 'path', object: path }]);
+  toast(asList(r.errors).length ? verdictText(r, VERDICT_WORD[a]) : `${it ? it.name : path}: ${{ allow: 'разрешена', deny: 'запрещена', ask: 'спрашивать' }[a]}`, asList(r.errors).length ? 'err' : 'ok');
+  if (S.sec === 'apps') await apAfter();
+};
 
 /* =====================================================================
    Раздел «Сайты» (этап 18): фильтр по доменным именам — DNS, TLS SNI, HTTP Host
    ===================================================================== */
-const SI = { view: 'visits', f: 'all', q: '', data: null, decs: [], sel: null, check: null, checkErr: '' };
+const SI = { view: 'visits', f: 'all', q: '', data: null, sel: new Set(), busy: false, check: null, checkErr: '' };
 const SI_MODE = {
   learning: 'Режим «Обучение»: опасные сайты блокируются, подозрительные пропускаются и записываются в журнал',
-  interactive: 'Режим «Интерактивный»: опасные сайты блокируются, о подозрительных спрашивается оператор',
+  interactive: 'Режим «Интерактивный»: опасные и подозрительные сайты блокируются сразу — оператору по сайтам вопросов не задают, разрешить сайт можно в списке посещений',
   strict: 'Режим «Строгий»: опасные и подозрительные сайты блокируются'
 };
-const SI_ACT = { allow: 'разрешить', deny: 'запретить', ask: 'по режиму работы' };
-const SI_DONE = { allow: 'разрешён', deny: 'запрещён', ask: 'по режиму работы' };
-const SI_ACT_C = { allow: 'v-accept', deny: 'v-drop', ask: 'v-ask' };
+const SI_DONE = { allow: 'разрешён', deny: 'запрещён', mode: 'по режиму работы' };
 /* категория: значок, подпись, класс цвета (обычные сайты — без выделения) */
 const SI_CAT = {
   listed: ['■', 'опасный', 'v-danger'], suspicious: ['▲', 'подозрительный', 'v-drop'], doh: ['●', 'сервер DoH', 'v-muted'],
   exception: ['◆', 'исключение', 'v-accept'], normal: ['', 'обычный', '']
 };
 const SI_VERDICT = {
-  allow: ['v-accept', '●', 'разрешён'], block: ['v-drop', '■', 'блокируется'], ask: ['v-ask', '◆', 'спросить оператора'],
+  allow: ['v-accept', '●', 'разрешён'], block: ['v-drop', '■', 'блокируется'],
   'allow+log': ['v-warn', '▲', 'обучение: пропуск + журнал']
 };
 const SI_FMT = { domains: 'домены', hosts: 'hosts', urls: 'адреса (URL)' };
 const SI_ECH = 'браузер шифрует имя: виден только внешний SNI';
 const SI_HELP = 'Фильтр видит только имя сайта (DNS-запрос, TLS SNI, HTTP Host): содержимое и адрес страницы не расшифровываются. Работает для этого компьютера и для клиентов сети за ним.';
 const SI_MAX_IMPORT = 20 * 1024 * 1024;
-const SI_PICK = { all: () => true, bad: d => ['listed', 'suspicious'].includes(d.cat), denied: d => (+d.denied || 0) > 0 };
+const SI_PICK = { all: () => true, bad: d => ['listed', 'suspicious'].includes(d.cat), denied: d => (+d.denied || 0) > 0, dec: d => !!d.exception };
 
 SEC.sites = {
   title: 'Сайты',
@@ -1512,15 +1548,11 @@ SEC.sites = {
           <button type="submit" class="btn">Проверить</button></form>
         <div id="si-check-res" role="status" aria-live="polite"></div>
         <p class="muted xs">${esc(SI_HELP)}</p></section>
-      <div class="row"><div id="si-views" class="seg" role="radiogroup" aria-label="Вид"></div><div id="si-filters" class="seg row-end" role="radiogroup" aria-label="Показать"></div>
+      <div class="row"><div id="si-views" class="seg" role="radiogroup" aria-label="Вид"></div></div>
+      <div class="row"><div id="si-filters" class="seg seg-wrap" role="radiogroup" aria-label="Показать"></div>
         <label class="search" id="si-qbox"><span class="vh">Поиск по имени сайта</span>${SVG_SEARCH}<input type="search" id="si-q" data-f="si-q" placeholder="Имя сайта или причина" value="${esc(SI.q)}" autocomplete="off"></label></div>
-      <div class="row cn-acts" id="si-acts"></div>
-      <form id="si-ex-form" class="card actions-row" data-submit="si-ex-add" novalidate hidden>
-        <label class="field">Имя сайта<input id="si-ex-name" class="inp mono" type="text" placeholder="example.com" autocomplete="off" spellcheck="false"></label>
-        <label class="field" style="max-width:220px">Действие<select id="si-ex-act" class="sel"><option value="allow">разрешить</option><option value="deny">запретить</option><option value="ask">по режиму работы</option></select></label>
-        <button type="submit" class="btn btn-primary" id="si-ex-btn">Добавить</button></form>
+      <div class="rq-bar" id="si-acts"></div>
       <div class="card" style="padding:0"><div id="si-body" class="tbl-wrap"></div></div>
-      <section id="si-dec" class="card card-flush" aria-label="Решения оператора по сайтам" hidden></section>
       <section id="si-prot" class="card card-col" aria-labelledby="si-prot-h" hidden>
         <p id="si-ref" class="muted sm"></p>
         <h2 id="si-prot-h" class="h2">Защищаемые имена</h2>
@@ -1533,18 +1565,34 @@ SEC.sites = {
     siRender();
   },
   async refresh() {
-    const [a, d] = await Promise.all([api('GET', '/api/domains'), api('GET', '/api/decisions?kind=domain')]);
-    SI.data = a; SI.decs = asList(d.decisions);
+    SI.data = await api('GET', '/api/domains');
+    const names = new Set(siRows().map(d => d.name));
+    for (const n of SI.sel) if (!names.has(n)) SI.sel.delete(n);
     siRender();
   }
 };
 const siList = () => asList(SI.data && SI.data.domains);
+/* список посещений плюс сайты с решением, которых ещё не посещали (имя — по решению) */
+function siRows() {
+  const rows = siList().slice(), have = new Set(rows.map(d => d.registrable || d.name));
+  for (const e of asList(SI.data && SI.data.exceptions)) {
+    if (have.has(e.name) || rows.some(d => d.name === e.name || String(d.name).endsWith('.' + e.name))) continue;
+    rows.push({ name: e.name, registrable: e.name, cat: 'exception', cat_text: 'исключение', reason: '', n: 0, denied: 0, last: 0, clients: [], verdict: e.action === 'allow' ? 'allow' : 'block', exception: { id: e.id, name: e.name, action: e.action }, nov: true });
+    have.add(e.name);
+  }
+  return rows;
+}
+/* столбец «Решение» */
+function siDecHtml(d) {
+  const ex = d.exception;
+  if (!ex) return '<span class="muted"><span aria-hidden="true">○</span> по режиму работы</span>';
+  return `<span class="vd ${ex.action === 'allow' ? 'v-accept' : 'v-drop'}" title="${esc('Решение для ' + ex.name + ' и всех поддоменов')}"><span aria-hidden="true">${ex.action === 'allow' ? '●' : '■'}</span> ${esc(SI_DONE[ex.action] || ex.action)}</span>`;
+}
 const siCatHtml = (c, text) => { const k = SI_CAT[c] || SI_CAT.normal; return k[2] ? `<span class="vd ${k[2]}"><span aria-hidden="true">${k[0]}</span> ${esc(text || k[1])}</span>` : `<span class="muted2">${esc(text || k[1])}</span>`; };
-/* итог для сайта: исключение и решение оператора называются явно */
+/* итог для сайта: решение называется явно */
 function siVerdict(d) {
   const base = SI_VERDICT[d.verdict] || ['v-none', '', '—'], ex = d.exception;
-  if (ex) return [base[0], base[1], 'исключение: ' + (SI_DONE[ex.action] || ex.action)];
-  if (d.decision && !['listed', 'doh'].includes(d.cat) && ['allow', 'block'].includes(d.verdict)) return [base[0], base[1], 'решение оператора: ' + (d.decision === 'accept' ? 'разрешён' : 'запрещён')];
+  if (ex) return [base[0], base[1], 'решение: ' + (SI_DONE[ex.action] || ex.action)];
   return base;
 }
 const siClient = c => String(c).startsWith('/') ? String(c).split('/').pop() : String(c);
@@ -1565,7 +1613,7 @@ function siCtlHtml() {
     <p class="muted sm">${esc(hint)}</p>
     <div class="st-exp-row" style="margin:12px 0 6px"><span class="sm">${esc(lists)}${upd ? ' <span class="c-ask">· обновляется…</span>' : ''}</span>
       <button type="button" class="btn btn-sm" data-act="si-update"${!SI.data ? ' disabled' : upd ? ' disabled' : dis('mode')}>${upd ? 'Обновляется…' : 'Обновить списки'}</button></div>
-    <p class="muted sm" style="margin-bottom:8px">Распознано имён: ${fmtNum(c.seen)} · заблокировано: ${fmtNum(c.blocked)} · ожидают решения: ${fmtNum(c.waiting)} · отклонено QUIC: ${fmtNum(c.quic)} · заблокировано за сутки: ${fmtNum(d.blocked24h)}</p>
+    <p class="muted sm" style="margin-bottom:8px">Распознано имён: ${fmtNum(c.seen)} · заблокировано: ${fmtNum(c.blocked)} · отклонено QUIC: ${fmtNum(c.quic)} · заблокировано за сутки: ${fmtNum(d.blocked24h)}</p>
     ${opt('noquic', 'Запрещать QUIC (HTTP/3)', 'браузер перейдёт на обычный HTTPS, где имя сайта видно')}
     ${opt('nodoh', 'Запрещать DNS-over-HTTPS', 'браузер вернётся к обычному DNS; известных серверов DoH: ' + fmtNum(d.doh_hosts))}
     ${SI.data && on && !asList(d.protect).length ? '<p class="si-warn" role="status"><span aria-hidden="true">▲</span> Добавьте домены своей организации в «Защищаемые имена» (вкладка «Списки»): их подделки будут считаться подозрительными</p>' : ''}`;
@@ -1586,47 +1634,35 @@ function siRender() {
   const adm = can('mode'), v = SI.view;
   setHtml($('#si-ctl'), siCtlHtml());
   setHtml($('#si-check-res'), siCheckHtml());
-  setHtml($('#si-views'), [['visits', 'Посещения'], ['ex', 'Исключения'], ['lists', 'Списки']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${v === k}" data-act="si-view" data-v="${k}">${l}</button>`).join(''));
-  $('#si-qbox').hidden = v !== 'visits'; $('#si-ex-form').hidden = v !== 'ex'; $('#si-prot').hidden = v !== 'lists'; $('#si-dec').hidden = v !== 'ex' || !SI.data;
-  for (const id of ['si-ex-name', 'si-ex-act', 'si-ex-btn', 'si-prot-in', 'si-prot-btn']) {
+  setHtml($('#si-views'), [['visits', 'Посещения'], ['lists', 'Списки']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${v === k}" data-act="si-view" data-v="${k}">${l}</button>`).join(''));
+  $('#si-qbox').hidden = v !== 'visits'; $('#si-prot').hidden = v !== 'lists';
+  for (const id of ['si-prot-in', 'si-prot-btn']) {
     const el = $('#' + id); el.disabled = !adm; if (adm) el.removeAttribute('title'); else el.title = denied();
   }
   if (!SI.data) { setHtml($('#si-filters'), ''); setHtml($('#si-acts'), ''); setHtml($('#si-body'), '<p class="empty">Загрузка…</p>'); return; }
-  if (v === 'visits') siRenderVisits(); else if (v === 'ex') siRenderEx(); else siRenderLists();
+  if (v === 'visits') siRenderVisits(); else siRenderLists();
 }
 function siRenderVisits() {
-  const all = siList(), adm = can('mode'), q = SI.q.trim().toLowerCase();
-  setHtml($('#si-filters'), [['all', 'Все'], ['bad', 'Опасные и подозрительные'], ['denied', 'С отказами']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${SI.f === k}" data-act="si-f" data-v="${k}">${l}<span class="n">${all.filter(SI_PICK[k]).length}</span></button>`).join(''));
-  if (SI.sel && !all.some(d => d.name === SI.sel)) SI.sel = null;
-  const sel = all.find(d => d.name === SI.sel);
-  const btn = a => !adm ? dis('mode') : sel ? ` title="${esc(`Исключение для ${sel.registrable || sel.name} и всех его поддоменов: ${SI_ACT[a]}`)}"` : ' disabled title="Выберите сайт в таблице"';
-  setHtml($('#si-acts'), `<span class="muted sm">${sel ? `Выбрано: <span class="mono">${esc(sel.name)}</span>` : 'Выберите сайт в таблице:'}</span>
-    <div class="row row-end"><button type="button" class="btn btn-ok" data-act="si-one" data-a="allow"${btn('allow')}>Разрешить</button>
-    <button type="button" class="btn btn-drop" data-act="si-one" data-a="deny"${btn('deny')}>Запретить</button>
-    <button type="button" class="btn" data-act="si-one" data-a="ask"${btn('ask')}>По режиму работы</button>
-    <button type="button" class="btn" data-act="si-forget"${sel && sel.decision_id != null ? dis('ops') : ' disabled title="Решения по запросу для этого сайта нет"'}>Забыть решение по запросу</button></div>`);
+  const all = siRows(), q = SI.q.trim().toLowerCase(), ops = can('ops');
+  setHtml($('#si-filters'), [['all', 'Все'], ['bad', 'Опасные и подозрительные'], ['denied', 'С отказами'], ['dec', 'С решением']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${SI.f === k}" data-act="si-f" data-v="${k}">${l}<span class="n">${all.filter(SI_PICK[k]).length}</span></button>`).join(''));
   const rows = all.filter(d => SI_PICK[SI.f](d) && (!q || `${d.name} ${d.reason || ''}`.toLowerCase().includes(q)));
-  setHtml($('#si-body'), `<table class="tbl t-min-1000 tbl-sel"><thead><tr><th scope="col">Сайт</th><th scope="col">Категория</th><th scope="col">Причина</th><th scope="col">Кто</th><th scope="col" class="right">Обращений / отказов</th><th scope="col">Последнее</th><th scope="col">Итог</th></tr></thead>
+  const allOn = rows.length > 0 && rows.every(d => SI.sel.has(d.name)), n = SI.sel.size;
+  const off = !ops || n === 0 || SI.busy, tip = !ops ? denied() : n === 0 ? 'Выделите сайты в таблице' : 'Решение действует на имя и все его поддомены';
+  const b = (a, cls, text, t2) => `<button type="button" class="btn ${cls}" data-act="si-set" data-a="${a}"${off ? ' disabled' : ''} title="${esc(t2 || tip)}">${text}</button>`;
+  setHtml($('#si-acts'), `<span class="muted sm rq-sel-n">${n ? 'Выделено: ' + n : 'Выделите сайты в таблице'}</span><span class="rq-btns">
+    <button type="button" class="btn" data-act="si-add"${ops ? '' : ` disabled title="${esc(denied())}"`}>Добавить сайт…</button>
+    ${b('allow', 'btn-ok', '<span aria-hidden="true">●</span> Разрешить')}${b('deny', 'btn-drop', '<span aria-hidden="true">■</span> Запретить')}${b('mode', '', '<span aria-hidden="true">○</span> По режиму работы', n ? 'Снять решение: сайт обрабатывается списками и режимом работы' : tip)}</span>`);
+  setHtml($('#si-body'), `<table class="tbl t-min-1100"><thead><tr><th scope="col" style="width:44px"><input type="checkbox" data-f="si-all" aria-label="Выделить все показанные сайты"${allOn ? ' checked' : ''}${rows.length ? '' : ' disabled'}></th><th scope="col">Сайт</th><th scope="col">Категория</th><th scope="col">Причина</th><th scope="col">Кто</th><th scope="col" class="right">Обращений / отказов</th><th scope="col">Последнее</th><th scope="col">Решение</th><th scope="col">Итог</th></tr></thead>
     <tbody>${rows.map(d => {
-      const [vc, vm, vt] = siVerdict(d), den = +d.denied || 0;
-      const tip = [d.name, d.registrable && d.registrable !== d.name ? 'основной домен: ' + d.registrable : '', d.via ? 'имя получено из: ' + siVia(d.via) : '', d.first ? 'впервые: ' + fmtDT(d.first) : ''].filter(Boolean).join('\n');
-      return `<tr data-act="si-sel" data-key="${esc(d.name)}" tabindex="0" aria-selected="${d.name === SI.sel}">
-        <td class="m wrap-any" title="${esc(tip)}">${esc(d.name)}${d.ech ? ` <span class="tag" title="${esc(SI_ECH)}">ECH</span>` : ''}</td>
-        <td>${siCatHtml(d.cat, (SI_CAT[d.cat] || SI_CAT.normal)[1])}</td><td class="sm wrap-any" title="${esc(d.reason || '')}">${esc(d.reason || '—')}</td><td>${siClients(d)}</td>
-        <td class="num">${fmtNum(d.n)} / ${den ? `<span class="c-drop">${fmtNum(den)}</span>` : '0'}</td><td class="muted nowrap">${esc(fmtDT(d.last))}</td>
-        <td><span class="vd ${vc}"><span aria-hidden="true">${vm}</span> ${esc(vt)}</span></td></tr>`;
-    }).join('') || '<tr><td colspan="7" class="empty">Сайтов не найдено. Имена появятся, когда программы начнут открывать сайты.</td></tr>'}</tbody></table>`);
+      const [vc, vm, vt] = siVerdict(d), den = +d.denied || 0, on = SI.sel.has(d.name);
+      const tipRow = [d.name, d.registrable && d.registrable !== d.name ? 'основной домен: ' + d.registrable : '', d.via ? 'имя получено из: ' + siVia(d.via) : '', d.first ? 'впервые: ' + fmtDT(d.first) : '', d.nov ? 'сайт ещё не посещали: есть только решение' : ''].filter(Boolean).join('\n');
+      return `<tr data-id="${esc(d.name)}" aria-selected="${on}"><td><input type="checkbox" data-f="si-row" data-id="${esc(d.name)}" aria-label="Выделить сайт ${esc(d.name)}"${on ? ' checked' : ''}></td>
+        <td class="m wrap-any" title="${esc(tipRow)}">${esc(d.name)}${d.ech ? ` <span class="tag" title="${esc(SI_ECH)}">ECH</span>` : ''}</td>
+        <td>${siCatHtml(d.cat, d.nov ? 'не посещался' : (SI_CAT[d.cat] || SI_CAT.normal)[1])}</td><td class="sm wrap-any" title="${esc(d.reason || '')}">${esc(d.reason || '—')}</td><td>${siClients(d)}</td>
+        <td class="num">${fmtNum(d.n)} / ${den ? `<span class="c-drop">${fmtNum(den)}</span>` : '0'}</td><td class="muted nowrap">${esc(d.last ? fmtDT(d.last) : '—')}</td>
+        <td>${siDecHtml(d)}</td><td><span class="vd ${vc}"><span aria-hidden="true">${vm}</span> ${esc(vt)}</span></td></tr>`;
+    }).join('') || '<tr><td colspan="9" class="empty">Сайтов не найдено. Имена появятся, когда программы начнут открывать сайты.</td></tr>'}</tbody></table>`);
 }
-function siRenderEx() {
-  const ex = asList(SI.data.exceptions);
-  setHtml($('#si-filters'), '');
-  setHtml($('#si-acts'), '<span class="muted sm">Исключение действует на имя и все его поддомены (gogle.com — и www.gogle.com), важнее списков и режима работы. «По режиму работы» снимает доверие: сайт обрабатывается как незнакомый.</span>');
-  setHtml($('#si-body'), `<table class="tbl t-min-820"><thead><tr><th scope="col">Имя</th><th scope="col">Действие</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col"><span class="vh">Удалить</span></th></tr></thead>
-    <tbody>${ex.map(e => `<tr><td class="m wrap-any">${esc(e.name)}</td><td><span class="vd ${SI_ACT_C[e.action] || 'v-ask'}">${esc(SI_ACT[e.action] || e.action)}</span></td><td class="m">${esc(e.who || '')}</td><td class="muted nowrap">${esc(fmtDT(e.created))}</td>
-      <td><button type="button" class="btn btn-sm btn-drop-soft" data-act="si-exdel" data-id="${esc(e.id)}"${dis('mode')}>Удалить</button></td></tr>`).join('') || '<tr><td colspan="5" class="empty">Исключений нет.</td></tr>'}</tbody></table>`);
-  setHtml($('#si-dec'), decBox(asList(SI.decs), { title: 'Решения оператора по сайтам', head: 'Сайт', act: 'si-dec-forget', empty: 'Решений оператора по сайтам нет.' }));
-}
-ACT['si-dec-forget'] = async el => { await forgetDecision(el.dataset.id, 'Забыть решение оператора по сайту? Дальше действуют списки, исключения и режим работы.'); await siAfter(); };
 function siRenderLists() {
   const L = SI.data.lists || {}, src = asList(L.sources), upd = !!L.updating, adm = can('mode');
   setHtml($('#si-filters'), '');
@@ -1654,10 +1690,15 @@ async function siAfter(msg) { if (msg) toast(msg, 'ok'); await refreshStatus(); 
 FLD['si-q'] = el => { SI.q = el.value; siRender(); };
 ACT['si-view'] = el => { SI.view = el.dataset.v; siRender(); };
 ACT['si-f'] = el => { SI.f = el.dataset.v; siRender(); };
-ACT['si-sel'] = el => { SI.sel = SI.sel === el.dataset.key ? null : el.dataset.key; siRender(); };
-document.addEventListener('keydown', e => {
-  const tr = e.target.closest && e.target.closest('tr[data-act="si-sel"]');
-  if (tr && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); tr.click(); }
+FLD['si-all'] = el => { const q = SI.q.trim().toLowerCase(); for (const d of siRows().filter(d => SI_PICK[SI.f](d) && (!q || `${d.name} ${d.reason || ''}`.toLowerCase().includes(q)))) el.checked ? SI.sel.add(d.name) : SI.sel.delete(d.name); siRender(); };
+FLD['si-row'] = el => { el.checked ? SI.sel.add(el.dataset.id) : SI.sel.delete(el.dataset.id); siRender(); };
+/* щелчок по строке (не по флажку) переключает выделение */
+document.addEventListener('click', e => {
+  const tr = e.target.closest && e.target.closest('#si-body tbody tr[data-id]');
+  if (!tr || e.target.closest('input,button,a')) return;
+  const id = tr.dataset.id;
+  SI.sel.has(id) ? SI.sel.delete(id) : SI.sel.add(id);
+  siRender();
 });
 ACT['si-power'] = async el => {
   const on = el.dataset.on !== '1';
@@ -1679,21 +1720,33 @@ SUB['si-check'] = async () => {
   catch (e) { if (e.status !== 400) throw e; SI.check = null; SI.checkErr = e.message; }
   siRender();
 };
-ACT['si-one'] = async el => {
-  const d = siList().find(x => x.name === SI.sel); if (!d) return;
-  const reg = d.registrable || d.name, a = el.dataset.a;
-  await post('/api/domains/trust', { name: reg, action: a });
-  await siAfter(`${reg} и поддомены: ${SI_DONE[a]}`);
+/* решение для выделенных сайтов: действует на основной домен и все поддомены */
+ACT['si-set'] = async el => {
+  const a = el.dataset.a, regs = [...new Set(siRows().filter(d => SI.sel.has(d.name)).map(d => d.registrable || d.name))];
+  if (!regs.length || SI.busy) return;
+  if (!can('ops')) { toast(denied(), 'err'); return; }
+  SI.busy = true; siRender();
+  try {
+    const r = await verdictMany(a, regs.map(object => ({ kind: 'site', object })));
+    toast(verdictText(r, VERDICT_WORD[a]), asList(r.done).length || !asList(r.errors).length ? 'ok' : 'err');
+  } finally { SI.busy = false; }
+  await siAfter();
 };
-ACT['si-forget'] = async () => { const d = siList().find(x => x.name === SI.sel); if (d && d.decision_id != null) { await forgetDecision(d.decision_id); await siAfter(); } };
-SUB['si-ex-add'] = async () => {
-  const name = $('#si-ex-name').value.trim(), a = $('#si-ex-act').value;
-  if (!name) { toast('Укажите имя сайта', 'err'); $('#si-ex-name').focus(); return; }
-  await post('/api/domains/trust', { name, action: a });
-  $('#si-ex-name').value = '';
-  await siAfter(`${name} и поддомены: ${SI_DONE[a]}`);
+ACT['si-add'] = () => {
+  openModal('Добавить сайт', `<div class="stack-sm"><label class="field">Имя сайта<input id="si-add-name" class="inp mono" type="text" placeholder="example.com" autocomplete="off" spellcheck="false"></label>
+    <label class="field">Решение<select id="si-add-act" class="sel"><option value="deny">запретить</option><option value="allow">разрешить</option></select></label>
+    <p class="muted xs">Решение действует на имя и все его поддомены. Запрет сразу попадает в чёрный список и правила; снять решение можно в списке посещений.</p></div>`,
+    '<button type="button" class="btn" data-act="modal-close">Отмена</button><button type="button" class="btn btn-primary" data-act="si-add-go">Добавить</button>');
 };
-ACT['si-exdel'] = async el => { await post('/api/domains/trust/delete', { id: +el.dataset.id }); await siAfter('Исключение удалено'); };
+ACT['si-add-go'] = async () => {
+  const name = $('#si-add-name').value.trim(), a = $('#si-add-act').value;
+  if (!name) { toast('Укажите имя сайта', 'err'); $('#si-add-name').focus(); return; }
+  closeModal();
+  const r = await verdictMany(a, [{ kind: 'site', object: name }]);
+  if (asList(r.errors).length) { toast(verdictText(r, VERDICT_WORD[a]), 'err'); return; }
+  toast(`${name} и поддомены: ${SI_DONE[a]}`, 'ok');
+  await siAfter();
+};
 FLD['si-src-on'] = async el => {
   const on = el.checked;
   try { await post('/api/domains/sources/toggle', { id: +el.dataset.id, enabled: on }); await siAfter('Список ' + (on ? 'включён' : 'выключен')); }
@@ -1744,53 +1797,54 @@ ACT['si-protdel'] = async el => { await post('/api/domains/protect/delete', { id
 /* =====================================================================
    Раздел «Запросы»
    ===================================================================== */
-const RQ = { prompts: null, decisions: null, df: 'all', kind: 'all', q: '', sel: new Set(), busy: false };
-const RQ_KINDS = [['all', 'Все'], ['input', 'Соединения'], ['app', 'Программы'], ['domain', 'Сайты']];
-const RQ_KIND_S = { input: 'Соединение', app: 'Программа', domain: 'Сайт' };
-/* Решение сразу для всех выделенных запросов. Запрет — по порту, программе или сайту (точечный); весь адрес источника
+const RQ = { prompts: null, decisions: null, tm: null, df: 'all', kind: 'all', q: '', sel: new Set(), busy: false };
+const RQ_KINDS = [['all', 'Все'], ['input', 'Соединения'], ['app', 'Программы']];
+const RQ_KIND_S = { input: 'Соединение', app: 'Программа' };
+const RQ_ALERT = 30;                                       // меньше стольких секунд — отсчёт красный
+/* Решение сразу для всех выделенных запросов. Запрет — по порту или программе (точечный); весь адрес источника
    в чёрный список вносит отдельная кнопка, и только для входящих соединений */
 const RQ_ACTS = {
   once: { text: 'Разрешить один раз', cls: 'btn-ok', body: { action: 'allow' }, verb: 'Разрешить один раз', done: 'Разрешено один раз', ok: true },
   always: { text: 'Разрешить всегда', cls: 'btn-ok-solid', body: { action: 'allow', duration: 0 }, verb: 'Разрешить всегда', done: 'Разрешено всегда', ok: true },
-  deny: { text: 'Запретить', cls: 'btn-drop', body: { action: 'deny' }, verb: 'Запретить', done: 'Запрещено' },
+  deny: { text: 'Запретить порт', cls: 'btn-drop', body: { action: 'deny' }, verb: 'Запретить', done: 'Запрещено' },
   bl: { text: 'В чёрный список', cls: 'btn-drop-solid', body: { action: 'deny', blacklist: true }, verb: 'Запретить и внести в чёрный список', done: 'Внесено в чёрный список', bl: true }
 };
 const RQ_BL_TIP = 'Внести адрес источника в чёрный список: отбрасываются все его пакеты, на любой порт';
-const RQ_BL_MIXED = 'В чёрный список вносятся только адреса входящих соединений: снимите выделение с программ и сайтов';
+const RQ_BL_MIXED = 'В чёрный список вносятся только адреса входящих соединений: снимите выделение с программ';
 const plural = (n, one, few, many) => { n = Math.abs(n); return n % 10 === 1 && n % 100 !== 11 ? one : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14)) ? few : many; };
-const rqSorted = () => asList(RQ.prompts).slice().sort((a, b) => (b.last - a.last) || (+b.id - +a.id));
+/* порядок строк не меняется, пока запрос в очереди: по сроку, затем по номеру */
+const rqSorted = () => asList(RQ.prompts).slice().sort((a, b) => ((a.deadline || 0) - (b.deadline || 0)) || (+a.id - +b.id));
 function rqText(p) {
   const i = p.info || {};
-  return [p.title, i.src, i.dst, i.dport, i.comm, i.path, i.user, i.domain, i.registrable, i.client].filter(v => v != null && v !== '').join(' ').toLowerCase();
+  return [p.title, i.src, i.dst, i.dport, i.comm, i.path, i.user].filter(v => v != null && v !== '').join(' ').toLowerCase();
 }
 function rqShown() {
   const q = RQ.q.trim().toLowerCase();
   return rqSorted().filter(p => (RQ.kind === 'all' || p.kind === RQ.kind) && (!q || rqText(p).includes(q)));
 }
-/* откуда: адрес источника (входящее, сайт) или программа и пользователь (исходящее) */
+/* откуда: адрес источника (входящее) или программа и пользователь (исходящее) */
 function rqFrom(p) {
   const i = p.info || {};
   if (p.kind === 'app') { const u = i.user || (i.uid != null ? 'uid ' + i.uid : ''); return [(i.comm || String(i.path || '').split('/').pop() || '?') + (u ? ' (' + u + ')' : ''), i.path || '']; }
-  if (p.kind === 'domain') return [i.client || i.src || '—', i.client || ''];
   return [i.src || '—', ''];
 }
-/* куда: адрес:порт/протокол или имя сайта */
+/* куда: адрес:порт/протокол */
 function rqTo(p) {
   const i = p.info || {}, pr = i.proto ? '/' + i.proto : '';
-  if (p.kind === 'domain') return [i.domain || '—', i.dst ? addr(i.dst, i.dport) + pr : ''];
   return [i.dst ? addr(i.dst, i.dport) + pr : 'порт ' + i.dport + pr, ''];
 }
 
 SEC.requests = {
   title: 'Запросы',
-  sub: () => 'Очередь соединений, ожидающих решения оператора',
+  sub: () => 'Очередь соединений, ожидающих решения оператора, и принятые решения',
   mount(root) {
     root.innerHTML = `<div class="stack">
       <div id="rq-strict"></div>
-      <p class="lead">Сюда попадают соединения по правилам «спросить» (только в режиме «Интерактивный»). Запрос хранится, пока оператор или администратор не примет решение; повторные попытки того же источника не создают новый запрос, а увеличивают счётчик попыток. Пока решения нет, соединения не пропускаются.</p>
+      <p class="lead">Сюда попадают соединения по правилам «спросить» (только в режиме «Интерактивный»). Запрос ждёт решения 120 секунд; повторные попытки того же источника не создают новый запрос, а увеличивают счётчик попыток. Пока решения нет, соединения не пропускаются. Окон с запросами нет — все ожидающие запросы только здесь.</p>
       <section class="stack-sm" aria-labelledby="rq-ph"><h2 id="rq-ph" class="h2">Ожидают решения · <span id="rq-cnt">0</span></h2>
+        <p id="rq-note" class="muted sm"></p>
         <div class="row"><div id="rq-kinds" class="seg" role="radiogroup" aria-label="Вид запроса"></div>
-          <label class="search"><span class="vh">Поиск по запросам</span>${SVG_SEARCH}<input type="search" id="rq-q" data-f="rq-q" placeholder="Адрес, программа, сайт" value="${esc(RQ.q)}" autocomplete="off"></label>
+          <label class="search"><span class="vh">Поиск по запросам</span>${SVG_SEARCH}<input type="search" id="rq-q" data-f="rq-q" placeholder="Адрес, программа" value="${esc(RQ.q)}" autocomplete="off"></label>
           <button type="button" class="btn" id="rq-all" data-act="rq-all">Выделить все показанные</button></div>
         <div class="card" style="padding:0"><div id="rq-queue" class="tbl-wrap"></div></div>
         <div id="rq-bar" class="rq-bar"></div>
@@ -1799,8 +1853,8 @@ SEC.requests = {
     rqRender();
   },
   async refresh() {
-    const [p, d] = await Promise.all([api('GET', '/api/prompts'), api('GET', '/api/decisions')]);
-    RQ.prompts = asList(p.prompts); RQ.decisions = asList(d.decisions);
+    const [p, d, tm] = await Promise.all([api('GET', '/api/prompts'), api('GET', '/api/verdicts'), api('GET', '/api/settings/timeout').catch(() => null)]);
+    RQ.prompts = asList(p.prompts); RQ.decisions = asList(d.verdicts); RQ.tm = tm;
     const ids = new Set(RQ.prompts.map(x => String(x.id)));
     for (const id of RQ.sel) if (!ids.has(id)) RQ.sel.delete(id);          // решённые в другом месте выпадают из выделения
     rqRender();
@@ -1827,16 +1881,7 @@ document.addEventListener('click', e => {
 ACT['rq-decide'] = el => rqDecide(el.dataset.k);
 const SI_VIA = { tls: 'TLS (SNI)', dns: 'DNS', http: 'HTTP (Host)', quic: 'QUIC (SNI)' };
 const siVia = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean).map(x => SI_VIA[x] || x).join(', ');
-/* запрос вида «сайт»: имя, основной домен, причина, кто обращается, адрес */
-function domInfoRows(i) {
-  return [['Сайт', i.domain], ['Основной домен', i.registrable !== i.domain ? i.registrable : ''], ['Причина', i.reason], ['Кто обращается', i.client],
-    ['Адрес', i.dst ? addr(i.dst, i.dport) : ''], ['Протокол', i.proto], ['Имя получено из', siVia(i.via)]].filter(([, v]) => v != null && v !== '');
-}
-function infoDl(info, kind) {
-  if (kind === 'domain') {
-    const d = domInfoRows(info || {});
-    return d.length ? `<dl class="info-dl">${d.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>` : '';
-  }
+function infoDl(info) {
   const rows = Object.entries(info || {}).filter(([, v]) => v != null && v !== '');
   if (!rows.length) return '';
   return `<dl class="info-dl">${rows.map(([k, v]) => `<dt>${esc(INFO_L[k] || k)}</dt><dd>${esc(Array.isArray(v) ? v.join(', ') : typeof v === 'object' ? JSON.stringify(v) : v)}</dd>`).join('')}</dl>`;
@@ -1845,7 +1890,7 @@ function rqRender() {
   if (!$('#rq-queue')) return;
   const strict = S.status && S.status.mode === 'strict';
   setHtml($('#rq-strict'), strict ? '<div role="status" class="notice notice-ok"><span style="color:#FF8A3D" aria-hidden="true">■</span><span>Строгий режим: правила с действием «спросить» работают как «запретить». Новые запросы не создаются.</span></div>' : '');
-  const off = dis('ops');
+  setHtml($('#rq-note'), esc(timeoutNote(RQ.tm)));
   const lst = asList(RQ.prompts);
   $('#rq-cnt').textContent = lst.length;
   setHtml($('#rq-kinds'), RQ_KINDS.map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${RQ.kind === k}" data-act="rq-kind" data-v="${k}">${l}<span class="n">${k === 'all' ? lst.length : lst.filter(p => p.kind === k).length}</span></button>`).join(''));
@@ -1854,35 +1899,39 @@ function rqRender() {
     const shown = rqShown(), allOn = shown.length > 0 && shown.every(p => RQ.sel.has(String(p.id)));
     $('#rq-all').textContent = allOn ? 'Снять выделение' : 'Выделить все показанные';
     $('#rq-all').disabled = !shown.length;
-    setHtml($('#rq-queue'), `<table class="tbl t-min-900"><thead><tr><th scope="col" style="width:44px"><input type="checkbox" data-f="rq-all" aria-label="Выделить все показанные запросы"${allOn ? ' checked' : ''}${shown.length ? '' : ' disabled'}></th><th scope="col">Вид</th><th scope="col">Откуда</th><th scope="col">Куда</th><th scope="col" class="right">Попыток</th><th scope="col">Первая попытка</th><th scope="col">Последняя</th></tr></thead>
+    /* «Осталось» — пустой span с data-end: секунды обновляет tickClock, разметка таблицы не пересоздаётся */
+    setHtml($('#rq-queue'), `<table class="tbl t-min-900"><thead><tr><th scope="col" style="width:44px"><input type="checkbox" data-f="rq-all" aria-label="Выделить все показанные запросы"${allOn ? ' checked' : ''}${shown.length ? '' : ' disabled'}></th><th scope="col">Вид</th><th scope="col">Откуда</th><th scope="col">Куда</th><th scope="col" class="right">Попыток</th><th scope="col">Первая попытка</th><th scope="col">Последняя</th><th scope="col" class="right">Осталось</th></tr></thead>
       <tbody>${shown.map(p => {
         const id = String(p.id), on = RQ.sel.has(id), [f, ft] = rqFrom(p), [t, tt] = rqTo(p);
         return `<tr data-id="${esc(id)}" aria-selected="${on}"><td><input type="checkbox" data-f="rq-sel" data-id="${esc(id)}" aria-label="Выделить запрос ${esc(p.id)}"${on ? ' checked' : ''}></td>
           <td>${esc(RQ_KIND_S[p.kind] || p.kind || '—')}</td><td class="m wrap-any" title="${esc(ft)}">${esc(f)}</td><td class="m wrap-any" title="${esc(tt)}">${esc(t)}</td>
-          <td class="num">${fmtNum(p.hits || 1)}</td><td class="m muted nowrap">${esc(fmtDT(p.created))}</td><td class="m muted nowrap" title="${esc(ago(p.last))}">${esc(fmtDT(p.last))}</td></tr>`;
-      }).join('') || `<tr><td colspan="7" class="empty">${lst.length ? 'Нет запросов по фильтру.' : strict ? 'Запросы не создаются.' : 'Очередь пуста.'}</td></tr>`}</tbody></table>`);
+          <td class="num">${fmtNum(p.hits || 1)}</td><td class="m muted nowrap">${esc(fmtDT(p.created))}</td><td class="m muted nowrap" title="${esc(ago(p.last))}">${esc(fmtDT(p.last))}</td>
+          <td class="num nowrap"><span class="js-left" data-end="${+p.deadline || 0}" data-alert="${RQ_ALERT}"></span> с</td></tr>`;
+      }).join('') || `<tr><td colspan="8" class="empty">${lst.length ? 'Нет запросов по фильтру.' : strict ? 'Запросы не создаются.' : 'Очередь пуста.'}</td></tr>`}</tbody></table>`);
   }
   const sel = lst.filter(p => RQ.sel.has(String(p.id))), n = sel.length, onlyInput = n > 0 && sel.every(p => p.kind === 'input');
+  const hasApp = sel.some(p => p.kind === 'app');
   const btn = (k, b) => {
     const blOff = b.bl && n > 0 && !onlyInput, dsb = !can('ops') || n === 0 || RQ.busy || blOff;
     const tip = !can('ops') ? denied() : blOff ? RQ_BL_MIXED : b.bl ? RQ_BL_TIP : '';
-    return `<button type="button" class="btn btn-lg ${b.cls}" data-act="rq-decide" data-k="${k}"${dsb ? ' disabled' : ''}${tip ? ` title="${esc(tip)}"` : ''}><span aria-hidden="true">${b.ok ? '●' : '■'}</span> ${esc(b.text)}</button>`;
+    const text = k === 'deny' && hasApp ? 'Запретить' : b.text;
+    return `<button type="button" class="btn btn-lg ${b.cls}" data-act="rq-decide" data-k="${k}"${dsb ? ' disabled' : ''}${tip ? ` title="${esc(tip)}"` : ''}><span aria-hidden="true">${b.ok ? '●' : '■'}</span> ${esc(text)}</button>`;
   };
   setHtml($('#rq-bar'), `<span class="muted sm rq-sel-n">${n ? 'Выделено: ' + n : 'Выделите запросы в таблице'}</span><span class="rq-btns">${Object.entries(RQ_ACTS).map(([k, b]) => btn(k, b)).join('')}</span>`);
   setHtml($('#rq-detail'), n === 1 ? rqDetail(sel[0]) : '');
-  const all = asList(RQ.decisions), dec = all.filter(d => RQ.df === 'all' || d.verdict === RQ.df);
-  const cnt = k => k === 'all' ? all.length : all.filter(d => d.verdict === k).length;
+  const all = asList(RQ.decisions), dec = all.filter(d => RQ.df === 'all' || d.action === RQ.df);
+  const cnt = k => k === 'all' ? all.length : all.filter(d => d.action === k).length;
   setHtml($('#rq-dec'), `<div class="card-head"><h2 id="rq-dh" class="h2">Принятые решения · ${all.length}</h2>
-    <div class="seg" role="radiogroup" aria-label="Показать решения">${[['all', 'Все'], ['accept', 'Разрешено'], ['drop', 'Запрещено']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${RQ.df === k}" data-act="rq-df" data-v="${k}">${l}<span class="n">${cnt(k)}</span></button>`).join('')}</div></div>
-    <div class="tbl-wrap"><table class="tbl t-min-1000"><thead><tr><th scope="col">Время</th><th scope="col">Кто</th><th scope="col">Вид</th><th scope="col">Объект</th><th scope="col">Вердикт</th><th scope="col">Действует до</th><th scope="col">Где видно</th><th scope="col"><span class="vh">Действия</span></th></tr></thead>
-    <tbody>${dec.map(d => `<tr><td class="m muted nowrap">${esc(fmtDT(d.created))}</td><td class="m">${esc(d.who)}</td><td>${esc(DEC_KIND_L[d.kind] || d.kind || '—')}</td><td>${decObj(d)}</td><td>${vBadge(d.verdict)}</td><td class="nowrap">${esc(decUntil(d))}</td><td class="muted sm">${esc(decWhere(d))}</td>
-      <td><div class="act"><button type="button" class="btn btn-sm" data-act="dec-forget" data-id="${esc(d.id)}"${off}>Забыть решение</button></div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Принятых решений нет.</td></tr>'}</tbody></table></div>`);
+    <div class="seg" role="radiogroup" aria-label="Показать решения">${[['all', 'Все'], ['allow', 'Разрешено'], ['deny', 'Запрещено']].map(([k, l]) => `<button type="button" role="radio" class="seg-btn" aria-checked="${RQ.df === k}" data-act="rq-df" data-v="${k}">${l}<span class="n">${cnt(k)}</span></button>`).join('')}</div></div>
+    <div class="tbl-wrap"><table class="tbl t-min-1100"><thead><tr><th scope="col">Время</th><th scope="col">Кто</th><th scope="col">Вид</th><th scope="col">Объект</th><th scope="col">Действие</th><th scope="col">Происхождение</th><th scope="col">Действует до</th><th scope="col">Где видно</th><th scope="col"><span class="vh">Действия</span></th></tr></thead>
+    <tbody>${dec.map(d => { const blk = verdictBlock(d); return `<tr><td class="m muted nowrap">${esc(fmtDT(d.created))}</td><td class="m">${esc(d.who || '—')}</td><td>${esc(VK_L[d.kind] || d.kind || '—')}</td><td>${decObj(d)}</td><td>${vAct(d.action)}</td><td class="sm">${esc(d.origin_text || '—')}</td><td class="nowrap">${esc(decUntil(d))}</td><td class="muted sm">${esc(d.where || '—')}</td>
+      <td><div class="act"><button type="button" class="btn btn-sm" data-act="dec-del" data-id="${esc(d.id)}"${blk ? ` disabled title="${esc(blk)}"` : ''}>Удалить решение</button></div></td></tr>`; }).join('') || '<tr><td colspan="9" class="empty">Принятых решений нет.</td></tr>'}</tbody></table></div>`);
 }
 /* подробности одного выделенного запроса: все сведения */
 function rqDetail(p) {
   const head = [['Попыток', fmtNum(p.hits || 1)], ['Первая попытка', fmtDT(p.created)], ['Последняя попытка', fmtDT(p.last)]];
   return `<article class="card card-col" aria-label="Подробности запроса ${esc(p.id)}"><span class="kind rq-kind"><span aria-hidden="true">◆</span> ${esc(KIND_L[p.kind] || p.kind)} · запрос №${esc(p.id)}</span><h3 class="rq-title">${esc(p.title)}</h3>
-    <dl class="info-dl">${head.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>${infoDl(p.info, p.kind)}</article>`;
+    <dl class="info-dl">${head.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>${infoDl(p.info)}</article>`;
 }
 ACT['rq-df'] = el => { RQ.df = el.dataset.v; rqRender(); };
 /* итог массового решения: «Запрещено: 35, ошибок: 2 — текст первой ошибки» */
@@ -1907,7 +1956,7 @@ async function rqDecide(k) {
   } finally { RQ.busy = false; rqRender(); }
   await Promise.all([refreshStatus(), S.sec === 'requests' ? SEC.requests.refresh() : null]);
 }
-ACT['dec-forget'] = async el => { await forgetDecision(el.dataset.id); await SEC.requests.refresh(); };
+ACT['dec-del'] = async el => { if (await verdictDel(el.dataset.id)) await SEC.requests.refresh(); };
 
 /* =====================================================================
    Раздел «Чёрный список»
@@ -1916,8 +1965,8 @@ const BL = { view: 'addr', q: '', items: null, ports: [], apps: [], sites: [], b
 const isNet = v => /^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/.test(v) || (/^[0-9a-f:]+(\/\d{1,3})?$/i.test(v) && v.includes(':'));
 const BL_TABS = [['addr', 'Адреса'], ['ports', 'Порты'], ['apps', 'Приложения'], ['sites', 'Сайты']];
 const BL_SCOPE = { path: 'программа', package: 'пакет', folder: 'папка' };
-const BL_SRC = { operator: 'решение оператора', admin: 'исключение администратора' };
-const BL_ADMIN_TIP = 'Исключение администратора снимает администратор';
+const BL_ADMIN_TIP = VERDICT_ADMIN_TIP;
+const BL_UNDO = 'Запрет будет снят везде: в чёрном списке, правилах и разделах. Следующее подключение снова пойдёт по правилам и режиму работы.';
 
 SEC.blacklist = {
   title: 'Чёрный список',
@@ -1942,13 +1991,13 @@ SEC.blacklist = {
         <span class="row-end muted sm">Набор <span class="mono" style="color:#E7ECF2">@blacklist</span> · <span id="bl-total">0</span> записей</span>
         <button type="button" class="btn" data-act="bl-export">Экспорт CSV</button>
       </div>
-      <p class="muted sm">Весь трафик с адреса или подсети отбрасывается на любой порт (XDP/tc).</p>
+      <p class="muted sm">Весь трафик с адреса или подсети отбрасывается на любой порт (XDP/tc). Запрет попадает и в правила — снять его можно здесь, в «Запросах» и в «Правилах».</p>
       <div class="card" style="padding:0"><div id="bl-table" class="tbl-wrap"></div></div></div>
       <div id="bl-p-ports" class="stack-sm" hidden>
         <p class="muted sm">Устройству запрещено подключаться к указанному порту; остальные порты ему доступны. Чтобы закрыть всё — внесите адрес во вкладку «Адреса».</p>
         <div class="card" style="padding:0"><div id="bl-ports" class="tbl-wrap"></div></div></div>
       <div id="bl-p-apps" class="stack-sm" hidden>
-        <p class="muted sm">Программе запрещён выход в сеть.</p>
+        <p class="muted sm">Программе запрещён выход в сеть. Решения по пакету и папке снимает администратор.</p>
         <div class="card" style="padding:0"><div id="bl-apps" class="tbl-wrap"></div></div></div>
       <div id="bl-p-sites" class="stack-sm" hidden>
         <p class="muted sm">Соединения с сайтом и его поддоменами сбрасываются.</p>
@@ -1975,10 +2024,10 @@ SUB['bl-add'] = async () => {
 };
 /* строка таблицы запретов: общие столбцы «Кто», «Когда», «Действует до» */
 const blWhen = d => `<td class="m">${esc(d.who || '—')}</td><td class="m muted nowrap">${esc(fmtDT(d.created))}</td><td class="nowrap">${esc(decUntil(d))}</td>`;
-/* кнопка снятия запрета программы или сайта: исключение администратора снимает только администратор */
-function blTrustBtn(kind, d) {
-  const adm = d.src === 'admin', block = !can('ops') ? denied() : (adm && !can('rules')) ? BL_ADMIN_TIP : '';
-  return `<button type="button" class="btn btn-sm" data-act="bl-trust-del" data-kind="${kind}" data-src="${esc(d.src)}" data-id="${esc(d.id)}"${block ? ` disabled title="${esc(block)}"` : ''}>Снять запрет</button>`;
+/* кнопка снятия запрета: запрет по пакету или папке снимает только администратор */
+function blDelBtn(kind, d, text) {
+  const block = verdictBlock({ kind, scope: d.scope, action: 'deny' });
+  return `<button type="button" class="btn btn-sm" data-act="bl-vdel" data-kind="${kind}" data-id="${esc(d.id)}"${block ? ` disabled title="${esc(block)}"` : ''}>${text}</button>`;
 }
 function blRender() {
   if (!$('#bl-table')) return;
@@ -1996,40 +2045,32 @@ function blRender() {
       <td class="m${i.who ? '' : ' muted'}">${esc(i.who || '—')}</td><td class="m muted nowrap">${esc(fmtDT(i.created))}</td>
       <td class="nowrap">${i.expires ? esc(fmtDT(i.expires)) + ' <span class="muted xs">(ещё ' + esc(fmtDur(i.expires - now())) + ')</span>' : 'бессрочно'}</td>
       <td class="num c-drop">${fmtNum(i.hits)}</td>
-      <td><div class="act"><button type="button" class="btn btn-sm" data-act="bl-del" data-net="${esc(i.net)}"${off}>Снять блокировку</button></div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Записей нет.</td></tr>'}</tbody></table>`);
-  setHtml($('#bl-ports'), `<table class="tbl t-min-1000"><thead><tr><th scope="col">Адрес устройства</th><th scope="col">Порт</th><th scope="col">Узел</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col">Действует до</th><th scope="col">Основание</th><th scope="col" class="right">Действие</th></tr></thead>
+      <td><div class="act"><button type="button" class="btn btn-sm" data-act="bl-del" data-net="${esc(i.net)}" data-id="${i.id == null ? '' : esc(i.id)}"${off}>Снять блокировку</button></div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Записей нет.</td></tr>'}</tbody></table>`);
+  setHtml($('#bl-ports'), `<table class="tbl t-min-1000"><thead><tr><th scope="col">Адрес устройства</th><th scope="col">Порт</th><th scope="col">Узел</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col">Действует до</th><th scope="col">Источник</th><th scope="col" class="right">Действие</th></tr></thead>
     <tbody>${BL.ports.map(d => `<tr><td class="m nowrap">${esc(d.device || '—')}</td><td class="m nowrap">${esc(d.port)}/${esc(d.proto || 'tcp')}</td><td class="m nowrap">${esc(d.hook === 'forward' ? 'транзит → ' + (d.target || '—') : (d.target || '—'))}</td>${blWhen(d)}
-      <td class="muted">${d.prompt ? 'запрос №' + esc(d.prompt) : '—'}</td>
-      <td><div class="act"><button type="button" class="btn btn-sm" data-act="bl-port-del" data-id="${esc(d.id)}"${off}>Снять запрет</button></div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Запретов по портам нет.</td></tr>'}</tbody></table>`);
+      <td class="sm">${esc(d.origin_text || (d.prompt ? 'по запросу №' + d.prompt : '—'))}</td>
+      <td><div class="act">${blDelBtn('port', d, 'Снять запрет')}</div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Запретов по портам нет.</td></tr>'}</tbody></table>`);
   setHtml($('#bl-apps'), `<table class="tbl t-min-1000"><thead><tr><th scope="col">Программа</th><th scope="col">Область</th><th scope="col">Пользователь</th><th scope="col">Источник</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col">Действует до</th><th scope="col" class="right">Действие</th></tr></thead>
-    <tbody>${BL.apps.map(d => `<tr><td class="m wrap-any">${esc(d.object || '—')}</td><td>${esc(BL_SCOPE[d.scope] || d.scope || '—')}</td><td class="m${d.user ? '' : ' muted'}">${esc(d.user || '—')}</td><td>${esc(BL_SRC[d.src] || d.src || '—')}</td>${blWhen(d)}
-      <td><div class="act">${blTrustBtn('app', d)}</div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Запретов для программ нет.</td></tr>'}</tbody></table>`);
+    <tbody>${BL.apps.map(d => `<tr><td class="m wrap-any" title="${esc(d.path || '')}">${esc(d.name || d.label || d.path || '—')}</td><td>${esc(BL_SCOPE[d.scope] || d.scope || '—')}</td><td class="m${d.user ? '' : ' muted'}">${esc(d.user || '—')}</td><td class="sm">${esc(d.origin_text || '—')}</td>${blWhen(d)}
+      <td><div class="act">${blDelBtn('app', d, 'Снять запрет')}</div></td></tr>`).join('') || '<tr><td colspan="8" class="empty">Запретов для программ нет.</td></tr>'}</tbody></table>`);
   setHtml($('#bl-sites'), `<table class="tbl t-min-820"><thead><tr><th scope="col">Сайт</th><th scope="col">Источник</th><th scope="col">Кто</th><th scope="col">Когда</th><th scope="col">Действует до</th><th scope="col" class="right">Действие</th></tr></thead>
-    <tbody>${BL.sites.map(d => `<tr><td class="m wrap-any">${esc(d.object || '—')}</td><td>${esc(BL_SRC[d.src] || d.src || '—')}</td>${blWhen(d)}
-      <td><div class="act">${blTrustBtn('site', d)}</div></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Запретов для сайтов нет.</td></tr>'}</tbody></table>`);
+    <tbody>${BL.sites.map(d => `<tr><td class="m wrap-any">${esc(d.label || d.object || '—')}</td><td class="sm">${esc(d.origin_text || '—')}</td>${blWhen(d)}
+      <td><div class="act">${blDelBtn('site', d, 'Снять запрет')}</div></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Запретов для сайтов нет.</td></tr>'}</tbody></table>`);
 }
+/* адрес: решение (id) снимается через /api/verdicts, адрес из правил или командной строки — через /api/blacklist */
 ACT['bl-del'] = async el => {
-  if (!confirm('Снять блокировку с ' + el.dataset.net + '? Трафик с этого адреса снова будет обрабатываться правилами.')) return;
-  await api('DELETE', '/api/blacklist?net=' + encodeURIComponent(el.dataset.net));
+  if (!confirm(`Снять блокировку с ${el.dataset.net}? ` + (el.dataset.id ? BL_UNDO : 'Трафик с этого адреса снова будет обрабатываться правилами.'))) return;
+  if (el.dataset.id) await api('DELETE', '/api/verdicts/' + encodeURIComponent(el.dataset.id));
+  else await api('DELETE', '/api/blacklist?net=' + encodeURIComponent(el.dataset.net));
   toast('Блокировка ' + el.dataset.net + ' снята', 'ok');
   await SEC.blacklist.refresh();
 };
-ACT['bl-port-del'] = async el => {
-  const d = BL.ports.find(x => String(x.id) === String(el.dataset.id));
-  await forgetDecision(el.dataset.id, `Снять запрет: ${d ? d.device + ' → порт ' + d.port + '/' + (d.proto || 'tcp') : ''}? Следующее соединение снова вызовет запрос.`, 'Запрет снят');
-  await SEC.blacklist.refresh();
-};
-/* программы и сайты: решение оператора забывается, исключение администратора удаляется (только администратором) */
-ACT['bl-trust-del'] = async el => {
-  const app = el.dataset.kind === 'app', list = app ? BL.apps : BL.sites, d = list.find(x => x.src === el.dataset.src && String(x.id) === String(el.dataset.id));
+/* порт, программа, сайт: запрет — решение; снятие удаляет его везде */
+ACT['bl-vdel'] = async el => {
+  const list = { port: BL.ports, app: BL.apps, site: BL.sites }[el.dataset.kind] || [], d = list.find(x => String(x.id) === String(el.dataset.id));
   if (!d) return;
-  if (d.src === 'operator') await forgetDecision(d.id, `Снять запрет: ${d.object}? Следующее соединение снова вызовет запрос.`, 'Запрет снят');
-  else {
-    if (!confirm(`Удалить исключение администратора «запретить» для ${app ? 'программы' : 'сайта'} ${d.object}?`)) return;
-    await post(app ? '/api/apps/trust/delete' : '/api/domains/trust/delete', { id: +d.id });
-    toast('Запрет снят', 'ok');
-  }
-  await SEC.blacklist.refresh();
+  const what = el.dataset.kind === 'port' ? `${d.device} → порт ${d.port}/${d.proto || 'tcp'}` : (d.name || d.label || d.object || d.path);
+  if (await verdictDel(d.id, `Снять запрет: ${what}? ${BL_UNDO}`, 'Запрет снят')) await SEC.blacklist.refresh();
 };
 ACT['bl-export'] = () => {
   const rows = asList(BL.items).map(i => ({ net: i.net, source: i.source || '', reason: i.reason || '', who: i.who || '', created: i.created ? new Date(i.created * 1000).toISOString() : '', expires: i.expires ? new Date(i.expires * 1000).toISOString() : 'never', hits: i.hits }));
@@ -2050,7 +2091,7 @@ SEC.journal = {
       <div class="tabs" role="tablist" aria-label="Журнал" id="jr-tabs"></div>
       <div id="jr-events" class="stack-sm">
         <div class="card form-grid filters" style="align-items:end">
-          <label class="field">Тип записей<select class="sel" data-f="jr-kind"><option value="log">журнал вердиктов</option><option value="ask">запросы оператору</option><option value="domain">сайты: блокировки и учёт</option><option value="domask">сайты: запросы оператору</option></select></label>
+          <label class="field">Тип записей<select class="sel" data-f="jr-kind"><option value="log">журнал вердиктов</option><option value="ask">запросы оператору</option><option value="domain">сайты: блокировки и учёт</option></select></label>
           <label class="field">Направление<select class="sel" data-f="jr-hook"><option value="">все</option><option value="input">входящий</option><option value="output">исходящий</option><option value="forward">транзитный</option><option value="connect">исходящий (connect)</option><option value="xdp">ранний отсев</option></select></label>
           <label class="field">Вердикт<select class="sel" data-f="jr-verdict"><option value="">все</option><option value="accept">● разрешено</option><option value="drop">■ отброшено</option><option value="reject">▲ отклонено</option><option value="ask">◆ спросить</option></select></label>
           <label class="field">Поиск<input class="inp mono" type="search" data-f="jr-q" placeholder="адрес, порт, программа" value="${esc(JR.q)}" autocomplete="off"></label>
@@ -2118,7 +2159,7 @@ function jrRender() {
 /* =====================================================================
    Раздел «Настройки»
    ===================================================================== */
-const ST = { users: null };
+const ST = { users: null, tm: null, busy: false };
 SEC.settings = {
   title: 'Настройки',
   sub: () => 'Режим работы, интерфейсы, узел и пользователи',
@@ -2128,6 +2169,10 @@ SEC.settings = {
       <section class="card card-col" aria-labelledby="st-mode-h"><h2 id="st-mode-h" class="h2">Режим работы</h2><div id="st-mode" role="radiogroup" aria-labelledby="st-mode-h" class="mode-rows"></div>
         ${can('mode') ? '' : '<p class="muted xs">Менять режим может только администратор.</p>'}</section>
       <section class="card card-col" aria-labelledby="st-node-h"><h2 id="st-node-h" class="h2">Узел</h2><div id="st-node"></div></section>
+      <section class="card card-col" style="grid-column:1/-1" aria-labelledby="st-tm-h"><h2 id="st-tm-h" class="h2">Нет решения за 120 с</h2>
+        <p class="muted sm" style="max-width:900px">Запрос ждёт решения оператора 120 секунд. Если решения нет, действует то, что выбрано здесь: входящее соединение — адрес источника в чёрный список или только порт, программа — запрет. Адреса из списка «Никогда не блокировать автоматически» блокируются только по порту.</p>
+        <div id="st-tm"></div>
+        ${can('users') ? '' : '<p class="muted xs">Менять эти настройки может только администратор.</p>'}</section>
       <section class="card card-col" style="grid-column:1/-1" aria-labelledby="st-exp-h"><h2 id="st-exp-h" class="h2">Экспорт в SIEM</h2>
         <p class="muted sm" style="max-width:900px">SIEM — внешняя система, которая собирает события безопасности со многих компьютеров (у нас — Wazuh). Если экспорт включён, каждое событие журнала (правила с «log», запросы) и каждое действие из аудита дополнительно записываются в файл для агента SIEM и отправляются по syslog. Если SIEM у вас не используется — оставьте выключенным: файл растёт на сотни записей в минуту.</p>
         <div id="st-exp"></div>
@@ -2151,7 +2196,9 @@ SEC.settings = {
     stRender();
   },
   async refresh() {
-    if (can('users')) { const r = await api('GET', '/api/users'); ST.users = asList(r.users); }
+    const [u, tm] = await Promise.all([can('users') ? api('GET', '/api/users') : null, api('GET', '/api/settings/timeout').catch(() => null)]);
+    if (u) ST.users = asList(u.users);
+    ST.tm = tm;
     stRender();
   },
   status() { stRender(); }
@@ -2162,6 +2209,7 @@ function stRender() {
   setHtml($('#st-mode'), modeCardsHtml('rows'));
   if (!st) return;
   setHtml($('#st-node'), `<dl class="app-dl"><dt>Имя узла</dt><dd class="mono">${esc(st.host || '—')}</dd><dt>Адреса</dt><dd class="mono wrap-any">${asList(st.addrs).map(esc).join('<br>') || '—'}</dd><dt>Версия правил</dt><dd class="mono">v${esc(st.version)}</dd><dt>Ждущих запросов</dt><dd>${fmtNum(st.prompts)}</dd></dl>`);
+  stTimeout();
   const ex = st.export;
   const exOn = !!(ex && ex.enabled !== false);
   setHtml($('#st-exp'), ex ? `<div class="st-exp-row"><span class="st-exp-state ${exOn ? 'c-accept' : 'muted'}">${exOn ? '● Экспорт включён' : '○ Экспорт выключен'}</span>
@@ -2203,6 +2251,42 @@ function stRender() {
     }).join('') || '<p class="muted sm" style="padding:0 20px 12px">Пользователей нет.</p>');
   }
 }
+/* карточка «Нет решения за 120 с»: изменения сразу уходят в службу (только администратор) */
+const TM_TTL = [[86400, '24 часа'], [604800, '7 дней'], [0, 'бессрочно']];
+function stTimeout() {
+  const tm = ST.tm, adm = can('users'), d = adm && !ST.busy ? '' : ` disabled${adm ? '' : ` title="${esc(denied())}"`}`;
+  if (!tm) { setHtml($('#st-tm'), '<p class="muted sm">Загрузка…</p>'); return; }
+  const ttls = TM_TTL.some(([s]) => s === tm.ttl) ? TM_TTL : TM_TTL.concat([[tm.ttl, ttlText(tm.ttl).replace(/^на /, '')]]);
+  const prot = asList(tm.protect), auto = asList(tm.auto);
+  setHtml($('#st-tm'), `<div class="form-grid">
+      <label class="field w2">Входящее соединение без решения<select class="sel" data-f="tm-input"${d}><option value="blacklist"${tm.input === 'blacklist' ? ' selected' : ''}>адрес источника — в чёрный список</option><option value="port"${tm.input === 'port' ? ' selected' : ''}>только порт</option></select></label>
+      <label class="field">Срок автоблокировки<select class="sel" data-f="tm-ttl"${d}>${ttls.map(([s, l]) => `<option value="${s}"${tm.ttl === s ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></label></div>
+    <h3 class="h3" style="margin-top:6px">Никогда не блокировать автоматически</h3>
+    <p class="muted sm">Адреса и подсети, которые при истечении срока блокируются только по порту. Добавьте сюда свои узлы управления.</p>
+    <div class="tbl-wrap"><table class="tbl t-min-820"><thead><tr><th scope="col">Адрес или подсеть</th><th scope="col"><span class="vh">Действия</span></th></tr></thead>
+      <tbody>${prot.map(n => `<tr><td class="m">${esc(n)}</td><td><div class="act"><button type="button" class="btn btn-sm" data-act="tm-del" data-net="${esc(n)}"${d}>Удалить</button></div></td></tr>`).join('') || '<tr><td colspan="2" class="empty">Своих адресов нет.</td></tr>'}</tbody></table></div>
+    <form class="actions-row" data-submit="tm-add" novalidate><label class="field">Адрес или подсеть<input id="tm-net" class="inp mono" type="text" placeholder="10.10.0.5 или 192.0.2.0/24" autocomplete="off" spellcheck="false"${d}></label>
+      <button type="submit" class="btn btn-primary"${d}>Добавить</button></form>
+    <label class="check"><input type="checkbox" data-f="tm-auto"${tm.protect_auto ? ' checked' : ''}${d}> Автоматически: адреса входа администраторов и своя подсеть (LAN)</label>
+    <ul class="muted sm" style="margin:0 0 0 30px;padding:0;list-style:none">${auto.map(a => `<li><span class="mono">${esc(a.net)}</span> — ${esc(a.why)}</li>`).join('') || '<li>Автоматических адресов нет.</li>'}</ul>`);
+}
+async function tmSave(fields, msg) {
+  ST.busy = true; stTimeout();
+  try { ST.tm = await post('/api/settings/timeout', fields); toast(msg || 'Настройка сохранена', 'ok'); }
+  finally { ST.busy = false; stTimeout(); }
+}
+FLD['tm-input'] = el => tmSave({ input: el.value }, el.value === 'port' ? 'Без решения: только порт' : 'Без решения: адрес — в чёрный список').catch(e => { onErr(e); SEC.settings.refresh().catch(onErr); });
+FLD['tm-ttl'] = el => tmSave({ ttl: +el.value }, 'Срок автоблокировки: ' + ttlText(+el.value).replace(/^на /, '')).catch(e => { onErr(e); SEC.settings.refresh().catch(onErr); });
+FLD['tm-auto'] = el => tmSave({ protect_auto: el.checked }, el.checked ? 'Автоматические адреса включены' : 'Автоматические адреса выключены').catch(e => { onErr(e); SEC.settings.refresh().catch(onErr); });
+SUB['tm-add'] = async () => {
+  const net = $('#tm-net').value.trim();
+  if (!isNet(net)) { toast('Укажите адрес IPv4/IPv6 или подсеть, например 192.0.2.0/24', 'err'); $('#tm-net').focus(); return; }
+  await tmSave({ protect: asList(ST.tm && ST.tm.protect).concat(net) }, net + ' — только по порту');
+};
+ACT['tm-del'] = async el => {
+  if (!confirm(`Убрать ${el.dataset.net} из списка «Никогда не блокировать автоматически»?`)) return;
+  await tmSave({ protect: asList(ST.tm && ST.tm.protect).filter(n => n !== el.dataset.net) }, 'Адрес убран из списка');
+};
 SUB['user-add'] = async () => {
   const login = $('#us-login').value.trim(), password = $('#us-pass').value, role = $('#us-role').value;
   if (!login || !password) { toast('Укажите имя пользователя и пароль', 'err'); return; }
@@ -2256,70 +2340,218 @@ function demoBuild(b) {
 }
 const DEMO_EXPORT = { on: false };
 const DEMO_XDP = ['enp0s3'];
-const DEMO_APPS = { cgroup: true, ex: [{ id: 1, scope: 'folder', value: '/opt/monitor/', action: 'allow', who: 'dorlov', created: Date.now() / 1000 - 7200 }, { id: 2, scope: 'folder', value: '/tmp/', action: 'deny', who: 'dorlov', created: Date.now() / 1000 - 50000 }], rules: [] };
+const DEMO_APPS = { cgroup: true, rules: [] };
 /* демо «Сайтов»: данные в памяти — исключения, защищаемые имена, списки и решения меняются */
 const demoNow = Date.now() / 1000;
 const DEMO_SITES = {
   on: true, noquic: true, nodoh: false, upd: 0,
-  ex: [{ id: 1, name: 'vk.com', action: 'allow', who: 'dorlov', created: demoNow - 5000 }, { id: 2, name: 'casino-bonus.top', action: 'deny', who: 'dorlov', created: demoNow - 30000 }],
   prot: [{ id: 1, name: 'zavod-rubezh.ru', who: 'dorlov', created: demoNow - 86400 * 3 }],
-  dec: { 'sberbank-online.xyz': ['drop', 51] },
   src: [
     { id: 1, name: 'OpenPhish (бесплатная лента)', url: 'https://openphish.com/feed.txt', fmt: 'urls', enabled: 1, builtin: 1, license: 'OpenPhish Community', updated: demoNow - 3 * 3600, count: 1840, status: 'ok' },
     { id: 2, name: 'Phishing.Database (активные)', url: 'https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-domains-ACTIVE.txt', fmt: 'domains', enabled: 1, builtin: 1, license: 'MIT', updated: demoNow - 3 * 3600, count: 94312, status: 'ok' },
     { id: 3, name: 'URLhaus — вредоносные сайты', url: 'https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt', fmt: 'hosts', enabled: 1, builtin: 1, license: 'CC0 / MIT', updated: demoNow - 3 * 3600, count: 12604, status: 'ok' },
     { id: 4, name: 'Phishing Army', url: 'https://phishing.army/download/phishing_army_blocklist.txt', fmt: 'domains', enabled: 0, builtin: 1, license: 'CC BY-NC 4.0', updated: null, count: 0, status: '' }]
 };
-/* демо «Запросов»: решения, чёрный список и очередь живут в памяти — ответ оператора виден в других разделах */
-const demoObject = (kind, i, title) => kind === 'input' && i.src ? `${i.src} → порт ${i.dport}/${i.proto || 'tcp'}` : kind === 'app' ? (i.path || i.comm || title) : kind === 'domain' ? (i.registrable || i.domain || title) : title;
-const DEMO_WHERE = { input: 'Соединения', app: 'Приложения → Исключения', domain: 'Сайты → Исключения' };
-const DEMO_WHERE_DROP = { input: 'Чёрный список → Порты', app: 'Чёрный список → Приложения', domain: 'Чёрный список → Сайты' };
-const demoDec = (id, created, who, title, verdict, expires, kind, info, prompt) => ({ id, created, who, akey: kind + ':' + id, title, verdict, expires, kind, info, object: demoObject(kind, info, title), where: (verdict === 'drop' ? DEMO_WHERE_DROP : DEMO_WHERE)[kind] || '', prompt: prompt || 0 });
-const DEMO_OPS = {
-  decided: new Set(), forgot: new Set(), next: 40,
-  dec: [
-    demoDec(11, demoNow - 1700, 'dorlov', 'Пустить клиента к nginx?', 'accept', null, 'input', { src: '198.51.100.140', dport: 443, proto: 'tcp' }, 8),
-    demoDec(12, demoNow - 2000, 'dorlov', 'Пустить клиента к службе SSH?', 'drop', demoNow + 86400 - 2000, 'input', { src: '203.0.113.47', dst: '192.168.56.102', dport: 22, proto: 'tcp', hook: 'input' }, 12),
-    demoDec(15, demoNow - 2600, 'kmarina', 'Пустить клиента к службе SSH?', 'accept', demoNow + 3000, 'input', { src: '192.168.56.1', dport: 22, proto: 'tcp' }, 15),
-    demoDec(16, demoNow - 3100, 'kmarina', 'Пустить клиента к PostgreSQL?', 'drop', demoNow + 7200, 'input', { src: '10.10.0.77', dst: '10.10.0.20', dport: 5432, proto: 'tcp', hook: 'forward' }, 16)],
-  bl: [
-    { net: '198.51.100.0/24', expires: demoNow + 5400, hits: 2186644 },
-    { net: '203.0.113.47', expires: demoNow + 80000, hits: 18422, who: 'dorlov', created: demoNow - 2000, source: 'запрос №12', reason: 'перебор паролей SSH' },
-    { net: '192.0.2.88', expires: null, hits: 3210, who: 'kmarina', created: demoNow - 36000, source: 'разрыв соединения', reason: 'tcp 192.0.2.88:61002 → 10.10.0.20:3389' },
-    { net: '203.0.113.9', expires: demoNow + 540000, hits: 412, who: 'dorlov', created: demoNow - 90000, source: 'вручную', reason: 'сервер управления майнера (цель nc)' },
-    { net: '198.51.100.71', expires: demoNow + 6000, hits: 902114 },
-    { net: '2001:db8:4f::/48', expires: null, hits: 1077, who: 'kmarina', created: demoNow - 172800, source: 'вручную', reason: 'сканирование портов' },
-    { net: '192.0.2.0/26', expires: null, hits: 644 },
-    { net: '203.0.113.128/25', expires: demoNow + 400000, hits: 5903, who: 'kmarina', created: demoNow - 4100, source: 'вручную', reason: 'источник спама на 25/tcp' }]
-};
-const DEMO_APP_DEC = [[31, '/snap/firefox/6738/usr/lib/firefox/firefox', 'firefox', 'accept'], [32, '/usr/lib/apt/methods/http', 'apt', 'accept'], [33, '/usr/bin/nc.openbsd', 'nc', 'drop']];
-const demoBlNorm = n => { n = String(n || '').trim(); return n.includes('/') ? n : n + (n.includes(':') ? '/128' : '/32'); };
-function demoBlPut(net, ttl, reason, source) {
-  const n = demoBlNorm(net), t = Date.now() / 1000;
-  DEMO_OPS.bl = DEMO_OPS.bl.filter(i => demoBlNorm(i.net) !== n);
-  DEMO_OPS.bl.unshift({ net: n, expires: ttl ? t + ttl : null, hits: 0, who: 'dorlov', created: t, source, reason: String(reason || '').slice(0, 200) });
-  return n;
+/* демо «единых решений»: одна таблица решений, очередь запросов и настройки живут в памяти — ответ оператора виден во всех разделах */
+const DEMO_TTL = 120;                                      // сколько запрос ждёт решения, с
+const DEMO_APP_LIST = [
+  // название, описание, команда, путь, пользователь, подключений, происхождение, пакет, версия, адреса [адрес, порт, протокол, раз, сайт]
+  ['Firefox', 'Веб-браузер Mozilla Firefox', 'firefox', '/snap/firefox/6738/usr/lib/firefox/firefox', 'danila', 6104, 'snap', 'firefox', '6738', [['142.250.74.110', 443, 'tcp', 2810, 'www.google.com'], ['77.88.55.88', 443, 'tcp', 1220, 'yandex.ru']]],
+  ['Терминал', 'Эмулятор терминала GNOME', 'gnome-terminal-', '/usr/libexec/gnome-terminal-server', 'danila', 41, 'verified', 'gnome-terminal', '3.52.0-1ubuntu2', [['91.189.91.81', 80, 'tcp', 41, 'archive.ubuntu.com']]],
+  ['curl', 'Передача данных по URL', 'curl', '/usr/bin/curl', 'danila', 14, 'verified', 'curl', '8.5.0-2ubuntu10.6', [['93.184.216.34', 443, 'tcp', 9, 'www.gogle.com'], ['1.1.1.1', 443, 'tcp', 5, '']]],
+  ['python3.12', 'Интерпретатор Python 3.12', 'python3.12', '/usr/bin/python3.12', 'danila', 27, 'verified', 'python3.12', '3.12.3-1ubuntu0.8', [['10.20.0.2', 8081, 'tcp', 21, ''], ['151.101.0.223', 443, 'tcp', 6, '']]],
+  ['wazuh-modulesd', 'Агент Wazuh: модули', 'wazuh-modulesd', '/var/ossec/bin/wazuh-modulesd', 'root', 433, 'foreign', '', '', [['10.97.1.100', 1514, 'tcp', 433, '']]],
+  ['tool', 'Неизвестная программа из домашней папки', 'tool', '/home/danila/tool', 'danila', 3, 'foreign', '', '', [['203.0.113.90', 8080, 'tcp', 3, '']]],
+  ['netcat', 'Сетевая утилита netcat (OpenBSD)', 'nc', '/usr/bin/nc.openbsd', 'danila', 12, 'verified', 'netcat-openbsd', '1.226-1ubuntu2', [['203.0.113.9', 4444, 'tcp', 12, '']]],
+  ['apt (http)', 'Менеджер пакетов APT: загрузка по HTTP', 'http', '/usr/lib/apt/methods/http', '_apt', 340, 'verified', 'apt', '2.8.3', [['91.189.91.81', 80, 'tcp', 300, 'archive.ubuntu.com'], ['185.125.190.36', 80, 'tcp', 40, '']]],
+  ['systemd-resolved', 'Служба разрешения имён', 'systemd-resolve', '/usr/lib/systemd/systemd-resolved', 'systemd-resolve', 2200, 'verified', 'systemd-resolved', '255.4-1ubuntu8.6', [['192.168.0.1', 53, 'udp', 2150, ''], ['8.8.8.8', 53, 'udp', 50, 'dns.google']]],
+  ['chronyd', 'Синхронизация времени', 'chronyd', '/usr/sbin/chronyd', '_chrony', 900, 'verified', 'chrony', '4.5-1ubuntu4.1', [['185.125.190.57', 123, 'udp', 900, '']]],
+  ['Агент мониторинга', 'Агент сбора метрик (из /opt/monitor)', 'agent', '/opt/monitor/bin/agent', 'root', 433, 'foreign', '', '', [['10.97.1.100', 1514, 'tcp', 433, '']]],
+  ['sshd', 'Сервер OpenSSH', 'sshd', '/usr/sbin/sshd', 'root', 3, 'modified', 'openssh-server', '1:9.6p1-3ubuntu13.5', [['198.51.100.23', 8443, 'tcp', 3, '']]],
+  ['miner', 'Неизвестная программа из скрытой папки', 'miner', '/home/danila/.cache/x/miner', 'danila', 57, 'foreign', '', '', [['203.0.113.66', 3333, 'tcp', 57, '']]]
+];
+const DEMO_APP_NAME = Object.fromEntries(DEMO_APP_LIST.map(a => [a[3], a[0]]));
+const DEMO_INSTALLED = [
+  ['Firefox', '/snap/firefox/6738/usr/lib/firefox/firefox', 'firefox', 'Веб-браузер Mozilla Firefox'], ['Thunderbird', '/snap/thunderbird/412/thunderbird', 'thunderbird', 'Почтовый клиент'],
+  ['LibreOffice Writer', '/usr/lib/libreoffice/program/soffice.bin', 'libreoffice-core', 'Текстовый процессор'], ['Telegram', '/snap/telegram-desktop/6001/telegram-desktop', 'telegram-desktop', 'Мессенджер'],
+  ['Transmission', '/usr/bin/transmission-gtk', 'transmission-gtk', 'Торрент-клиент'], ['VLC', '/usr/bin/vlc', 'vlc', 'Медиаплеер'], ['Remmina', '/usr/bin/remmina', 'remmina', 'Клиент удалённого рабочего стола'],
+  ['Терминал', '/usr/libexec/gnome-terminal-server', 'gnome-terminal', 'Эмулятор терминала GNOME'], ['curl', '/usr/bin/curl', 'curl', 'Передача данных по URL'], ['wget', '/usr/bin/wget', 'wget', 'Загрузка файлов по HTTP и FTP'],
+  ['python3.12', '/usr/bin/python3.12', 'python3.12', 'Интерпретатор Python 3.12'], ['Midnight Commander', '/usr/bin/mc', 'mc', 'Файловый менеджер']];
+const DEMO_ORIGIN_RU = { verified: 'из пакета (проверена)', modified: 'из пакета, но изменена', foreign: 'не из пакета', snap: 'snap-пакет' };
+const DEMO_ORIGIN_TEXT = { manual: 'вручную', kill: 'разрыв соединения' };
+const DEMO_WHERE = { 'address deny': 'Чёрный список → Адреса · Правила', 'port deny': 'Чёрный список → Порты · Правила', 'app deny': 'Приложения · Чёрный список → Приложения · Правила', 'site deny': 'Сайты · Чёрный список → Сайты · Правила', 'port allow': 'Соединения', 'app allow': 'Приложения', 'app ask': 'Приложения', 'site allow': 'Сайты' };
+const DEMO_AUTO_PROTECT = [{ net: '192.168.56.1/32', why: 'адрес входа администратора dorlov' }, { net: '192.168.56.0/24', why: 'своя подсеть (enp0s8)' }];
+const ipv4n = a => /^\d+\.\d+\.\d+\.\d+$/.test(a) ? a.split('.').reduce((s, x) => s * 256 + (+x), 0) : null;
+function demoInNet(ip, net) {
+  const [base, bits] = String(net).split('/'), a = ipv4n(ip), b = ipv4n(base), m = bits == null ? 32 : +bits;
+  if (a == null || b == null) return ip === base;
+  const sh = 2 ** (32 - m);
+  return Math.floor(a / sh) === Math.floor(b / sh);
 }
 const demoNeedOps = () => { if (S.me && S.me.role === 'viewer') throw new ApiError('недостаточно прав: нужна роль operator', 403); };
-/* все действующие решения: принятые в демо, а также привязанные к программам и сайтам из примеров */
-function demoDecisions(t, q) {
-  const kind = q.get('kind') || '', verdict = q.get('verdict') || '';
-  const apps = DEMO_APP_DEC.filter(a => !DEMO_OPS.forgot.has(a[0])).map((a, k) => demoDec(a[0], demoNow - 3600 * (k + 2), k % 2 ? 'dorlov' : 'kmarina', a[1] + ' выходит в сеть', a[3], null, 'app', { path: a[1], comm: a[2] }));
-  const sites = Object.entries(DEMO_SITES.dec).map(([reg, [v, id]], k) => demoDec(id, demoNow - 1800 * (k + 1), 'kmarina', 'Сайт ' + reg, v, null, 'domain', { domain: reg, registrable: reg }));
-  return DEMO_OPS.dec.concat(apps, sites).filter(d => (!d.expires || d.expires > t) && (!kind || d.kind === kind) && (!verdict || d.verdict === verdict)).sort((a, b) => a.id - b.id);
+const demoNeedAdmin = () => { if (S.me && S.me.role !== 'admin') throw new ApiError('недостаточно прав: нужна роль admin', 403); };
+/* адрес: «x.x.x.x» → «x.x.x.x/32», IPv6 без маски → «/128» */
+const demoBlNorm = n => { n = String(n || '').trim(); return n.includes('/') ? n : n + (n.includes(':') ? '/128' : '/32'); };
+function demoLabel(kind, scope, obj) {
+  if (kind === 'port') { const [a, proto, port] = obj.split('|'); return `${a} → порт ${port}/${proto}`; }
+  if (kind === 'app') return scope === 'folder' ? 'папка ' + obj : scope === 'package' ? 'пакет ' + obj : (DEMO_APP_NAME[obj] || obj.split('/').pop());
+  return obj;
+}
+const demoOriginText = (origin, prompt) => origin === 'prompt' ? (prompt ? `по запросу №${prompt}` : 'по запросу') : origin === 'auto' ? 'нет решения за 120 с' + (prompt ? `, запрос №${prompt}` : '') : (DEMO_ORIGIN_TEXT[origin] || origin);
+const DV = {
+  list: [], next: 1, nextPrompt: 16, lastRefill: 0, raw: [],
+  timeout: { input: 'blacklist', ttl: 86400, protect: ['10.10.0.5/32'], protect_auto: true },
+  prompts: []
+};
+function demoFind(kind, scope, obj) {
+  if (kind === 'address') obj = demoBlNorm(obj);
+  return DV.list.find(v => v.kind === kind && v.scope === scope && v.object === obj) || null;
+}
+/* записать решение; прежнее решение по тому же объекту заменяется */
+function demoPut(kind, scope, obj, action, origin, who, prompt, o = {}) {
+  const t = o.created || Date.now() / 1000;
+  if (kind === 'address') obj = demoBlNorm(obj);
+  const old = demoFind(kind, scope, obj);
+  if (old) DV.list = DV.list.filter(v => v !== old);
+  const label = demoLabel(kind, scope, obj);
+  const v = { id: DV.next++, kind, scope, object: obj, action, origin, origin_text: demoOriginText(origin, prompt), prompt: prompt || null, who, created: t,
+    expires: o.ttl ? t + o.ttl : (o.expires || null), title: { address: 'Адрес', port: 'Порт', app: 'Программа', site: 'Сайт' }[kind] + ' ' + label, info: {}, reason: o.reason || '', label,
+    where: DEMO_WHERE[kind + ' ' + action] || '', hits: o.hits || 0 };
+  DV.list.push(v);
+  return v;
+}
+const demoVout = v => { const o = Object.assign({}, v); delete o.hits; return o; };
+function demoProtected(ip) {
+  const nets = DV.timeout.protect.concat(DV.timeout.protect_auto ? DEMO_AUTO_PROTECT.map(a => a.net) : []);
+  return nets.some(n => demoInNet(ip, n));
+}
+/* истёк срок запроса: действие по умолчанию (от имени rubezhd) */
+function demoAutoDecide(p) {
+  const i = p.info;
+  if (p.kind === 'app') demoPut('app', 'path', i.path, 'deny', 'auto', 'rubezhd', p.id);
+  else if (DV.timeout.input === 'port' || demoProtected(i.src)) demoPut('port', i.hook || 'input', `${i.src}|${i.proto || 'tcp'}|${i.dport}`, 'deny', 'auto', 'rubezhd', p.id, { ttl: DV.timeout.ttl });
+  else demoPut('address', '', i.src, 'deny', 'auto', 'rubezhd', p.id, { ttl: DV.timeout.ttl, reason: `нет решения за 120 с, запрос №${p.id}` });
+  DV.prompts = DV.prompts.filter(x => x !== p);
+}
+/* порядок работы демо: истекшие запросы и решения убираются, очередь изредка пополняется */
+function demoTick() {
+  const t = Date.now() / 1000;
+  for (const p of DV.prompts.filter(x => x.deadline <= t)) demoAutoDecide(p);
+  DV.list = DV.list.filter(v => !v.expires || v.expires > t);
+  DV.raw = DV.raw.filter(i => !i.expires || i.expires > t);
+  if (demoMode() === 'interactive' && DV.prompts.length < 4 && t - DV.lastRefill > 20) {
+    const n = DV.nextPrompt++;
+    DV.lastRefill = t;
+    DV.prompts.push({ id: n, created: t, last: t, hits: 1, kind: 'input', title: 'Пустить клиента к службе SSH?', deadline: t + DEMO_TTL, info: { src: `198.51.100.${100 + n % 100}`, sport: 40000 + n, dst: '192.168.56.102', dport: 22, proto: 'tcp', hook: 'input', comm: 'sshd', pid: 812, ifname: 'enp0s3', rule: 'input №6' } });
+  }
+}
+function demoInit() {
+  const t = Date.now() / 1000;
+  const ssh = (id, ip, hits, age, last) => ({ id, created: t - age, last: t - last, hits, kind: 'input', title: 'Пустить клиента к службе SSH?', deadline: t - age + DEMO_TTL, info: { src: ip, sport: 40000 + id * 713, dst: '192.168.56.102', dport: 22, proto: 'tcp', hook: 'input', comm: 'sshd', pid: 812, ifname: 'enp0s3', rule: 'input №6' } });
+  DV.prompts = [
+    ssh(1, '203.0.113.55', 9, 95, 6),
+    { id: 2, created: t - 24, last: t - 9, hits: 1, kind: 'app', title: 'curl (danila) выходит в сеть', deadline: t - 24 + DEMO_TTL, info: { path: '/usr/bin/curl', comm: 'curl', user: 'danila', pid: 5127, dst: '93.184.216.34', dport: 443, proto: 'tcp', sha256: '9c1e7b…d2a04f', rule: 'output №5' } },
+    { id: 3, created: t - 60, last: t - 41, hits: 2, kind: 'input', title: 'Пустить клиента к PostgreSQL?', deadline: t - 60 + DEMO_TTL, info: { src: '10.10.0.31', sport: 60114, dst: '192.168.56.102', dport: 5432, proto: 'tcp', hook: 'input', comm: 'postgres', ifname: 'enp0s9' } },
+    ssh(4, '198.51.100.14', 5, 105, 25), ssh(5, '198.51.100.77', 3, 76, 60), ssh(6, '203.0.113.101', 12, 115, 12), ssh(7, '203.0.113.102', 2, 30, 20),
+    ssh(8, '192.0.2.19', 7, 88, 33), ssh(9, '192.0.2.64', 1, 14, 14), ssh(10, '198.18.0.5', 4, 48, 40), ssh(11, '198.18.0.6', 4, 47, 40), ssh(12, '203.0.113.230', 15, 100, 18),
+    { id: 13, created: t - 42, last: t - 20, hits: 3, kind: 'app', title: 'tool (danila) выходит в сеть', deadline: t - 42 + DEMO_TTL, info: { path: '/home/danila/tool', comm: 'tool', user: 'danila', pid: 6044, dst: '203.0.113.90', dport: 8080, proto: 'tcp', rule: 'output №5' } }];
+  DV.lastRefill = t;
+  const seed = [
+    ['app', 'path', '/snap/firefox/6738/usr/lib/firefox/firefox', 'allow', 'prompt', 'dorlov', 31, 3600, null],
+    ['app', 'path', '/usr/bin/nc.openbsd', 'deny', 'prompt', 'kmarina', 33, 5400, null],
+    ['app', 'folder', '/opt/monitor/', 'allow', 'manual', 'dorlov', null, 7200, null],
+    ['app', 'path', '/usr/bin/python3.12', 'ask', 'manual', 'dorlov', null, 4000, null],
+    ['app', 'path', '/home/danila/.cache/x/miner', 'deny', 'auto', 'rubezhd', 27, 3000, null],
+    ['app', 'folder', '/tmp/', 'deny', 'manual', 'dorlov', null, 50000, null],
+    ['address', '', '203.0.113.47', 'deny', 'prompt', 'dorlov', 12, 2000, t + 80000],
+    ['address', '', '192.0.2.88', 'deny', 'kill', 'kmarina', null, 36000, null],
+    ['address', '', '203.0.113.9', 'deny', 'manual', 'dorlov', null, 90000, t + 540000],
+    ['address', '', '2001:db8:4f::/48', 'deny', 'manual', 'kmarina', null, 172800, null],
+    ['address', '', '203.0.113.128/25', 'deny', 'manual', 'kmarina', null, 4100, t + 400000],
+    ['address', '', '203.0.113.231', 'deny', 'auto', 'rubezhd', 11, 1500, t + 84900],
+    ['port', 'forward', '10.10.0.77|tcp|5432', 'deny', 'prompt', 'kmarina', 16, 3100, t + 7200],
+    ['port', 'input', '198.51.100.140|tcp|443', 'allow', 'prompt', 'dorlov', 8, 1700, null],
+    ['port', 'input', '192.168.56.1|tcp|22', 'allow', 'prompt', 'kmarina', 15, 2600, t + 3000],
+    ['port', 'input', '10.10.0.5|tcp|22', 'deny', 'auto', 'rubezhd', 9, 600, t + 85000],
+    ['site', '', 'sberbank-online.xyz', 'deny', 'prompt', 'kmarina', 14, 7000, null],
+    ['site', '', 'vk.com', 'allow', 'manual', 'dorlov', null, 5000, null],
+    ['site', '', 'casino-bonus.top', 'deny', 'manual', 'dorlov', null, 30000, null]];
+  for (const [kind, scope, obj, action, origin, who, prompt, ago, expires] of seed) demoPut(kind, scope, obj, action, origin, who, prompt, { created: t - ago, expires });
+  const upd = (ip, reason, hits) => { const v = demoFind('address', '', ip); if (v) { if (reason) v.reason = reason; v.hits = hits; } };
+  upd('203.0.113.47', 'перебор паролей SSH', 18422); upd('203.0.113.9', 'сервер управления майнера (цель nc)', 412);
+  upd('2001:db8:4f::/48', 'сканирование портов', 1077); upd('203.0.113.128/25', 'источник спама на 25/tcp', 5903);
+  upd('192.0.2.88', 'tcp 192.0.2.88:61002 → 10.10.0.20:3389', 3210); upd('203.0.113.231', 'нет решения за 120 с, запрос №11', 0);
+  DV.raw = [{ net: '198.51.100.0/24', expires: t + 5400, hits: 2186644 }, { net: '198.51.100.71', expires: t + 6000, hits: 902114 }, { net: '192.0.2.0/26', expires: null, hits: 644 }];
+}
+function demoVerdicts(q) {
+  demoTick();
+  const kind = q.get('kind') || '', action = q.get('action') || '';
+  return { verdicts: DV.list.filter(v => (!kind || v.kind === kind) && (!action || v.action === action)).sort((a, b) => b.created - a.created).map(demoVout) };
+}
+/* проверка запроса на решение: область и объект в нормальном виде */
+function demoCheck(kind, scope, obj, action) {
+  if (!['address', 'port', 'app', 'site'].includes(kind)) throw new ApiError('вид решения: address, port, app или site', 400);
+  if (!['allow', 'deny', 'ask', 'mode'].includes(action)) throw new ApiError('действие: allow, deny, ask или mode', 400);
+  obj = String(obj || '').trim();
+  if (!obj) throw new ApiError('укажите объект решения', 400);
+  if (kind === 'address') {
+    if (action !== 'deny') throw new ApiError('для адреса возможен только запрет', 400);
+    if (!isNet(obj)) throw new ApiError('не адрес и не подсеть: ' + obj, 400);
+    return ['', demoBlNorm(obj)];
+  }
+  if (kind === 'site') {
+    if (action === 'ask') throw new ApiError('по сайтам оператору не задают вопросов', 400);
+    return ['', siNorm(obj)];
+  }
+  if (kind === 'app') {
+    scope = scope || 'path';
+    if (!['path', 'package', 'folder'].includes(scope)) throw new ApiError('область программы: path, package или folder', 400);
+    if ((scope !== 'path' || action === 'ask') && S.me && S.me.role !== 'admin') throw new ApiError('решения по пакету, папке и «спросить» принимает только администратор', 403);
+    return [scope, scope === 'folder' ? obj.replace(/\/*$/, '/') : obj];
+  }
+  return [scope || 'input', obj];
+}
+function demoVerdictPut(b) {
+  demoNeedOps();
+  const [scope, obj] = demoCheck(b.kind, b.scope, b.object, b.action);
+  const old = demoFind(b.kind, scope, obj);
+  if (b.action === 'mode') { if (old) DV.list = DV.list.filter(v => v !== old); return { removed: old ? old.id : null }; }
+  const v = demoPut(b.kind, scope, obj, b.action, 'manual', 'dorlov', null, { ttl: +b.ttl || 0, reason: String(b.reason || '').slice(0, 200) });
+  if (b.kind === 'app' && scope === 'path') DV.prompts = DV.prompts.filter(p => !(p.kind === 'app' && p.info.path === obj));
+  return { id: v.id, verdict: demoVout(v) };
+}
+function demoVerdictMany(b) {
+  demoNeedOps();
+  const done = [], errors = [];
+  for (const it of asList(b.items)) {
+    try { done.push(demoVerdictPut({ kind: it.kind, scope: it.scope, object: it.object, action: b.action, ttl: b.ttl })); }
+    catch (e) { if (!(e instanceof ApiError)) throw e; errors.push({ object: it.object || '', error: e.message }); }
+  }
+  return { done, errors };
+}
+function demoVerdictDel(id) {
+  demoNeedOps();
+  const v = DV.list.find(x => x.id === id);
+  if (!v) throw new ApiError('нет решения ' + id, 400);
+  if ((['package', 'folder'].includes(v.scope) || v.action === 'ask') && S.me && S.me.role !== 'admin') throw new ApiError('решения по пакету, папке и «спросить» удаляет только администратор', 403);
+  DV.list = DV.list.filter(x => x !== v);
+  return { deleted: id };
 }
 function demoDecide(id, b) {
   demoNeedOps();
-  const t = Date.now() / 1000, pr = demoPrompts(t).find(x => String(x.id) === String(id));
+  demoTick();
+  const pr = DV.prompts.find(x => String(x.id) === String(id));
   if (!pr) throw new ApiError(`запрос ${id} уже решён`, 400);
   if (!['allow', 'deny'].includes(b.action)) throw new ApiError('решение: allow или deny', 400);
   if (b.blacklist && (b.action !== 'deny' || pr.kind !== 'input')) throw new ApiError('в чёрный список вносится только адрес источника запрещённого входящего запроса', 400);
-  const dur = b.duration == null ? (b.action === 'allow' ? 60 : 0) : +b.duration, verdict = b.action === 'allow' ? 'accept' : 'drop';
-  DEMO_OPS.decided.add(String(id));
-  const d = demoDec(DEMO_OPS.next++, t, 'dorlov', pr.title, verdict, dur ? t + dur : null, pr.kind, pr.info, +String(pr.id).replace(/\D/g, ''));
-  DEMO_OPS.dec = DEMO_OPS.dec.filter(x => !(x.kind === d.kind && x.object === d.object)).concat(d);
-  const res = { prompt: id, verdict, expires: d.expires, kind: d.kind, where: d.where, blacklisted: null };
-  if (b.blacklist) { res.blacklisted = demoBlPut(pr.info.src, dur, pr.title, 'запрос №' + d.prompt); res.where = 'Чёрный список → Адреса'; }
+  const dur = b.duration == null ? (b.action === 'allow' ? 60 : 0) : +b.duration, once = b.action === 'allow' && dur === 60, i = pr.info;
+  const res = { prompt: pr.id, verdict: b.action === 'allow' ? 'accept' : 'drop', expires: null, blacklisted: null };
+  let v;
+  if (pr.kind === 'app') v = demoPut('app', once ? 'file' : 'path', i.path, b.action, 'prompt', 'dorlov', pr.id, { ttl: dur });
+  else if (b.blacklist) { v = demoPut('address', '', i.src, 'deny', 'prompt', 'dorlov', pr.id, { ttl: dur, reason: pr.title }); res.blacklisted = v.object; }
+  else v = demoPut('port', i.hook || 'input', `${i.src}|${i.proto || 'tcp'}|${i.dport}`, b.action, 'prompt', 'dorlov', pr.id, { ttl: dur });
+  res.expires = v.expires; res.kind = v.kind; res.where = v.where; res.id = v.id;
+  DV.prompts = DV.prompts.filter(x => x !== pr);
   return res;
 }
 /* одно решение для нескольких запросов; ошибка по одному не мешает остальным (поле errors) */
@@ -2333,24 +2565,60 @@ function demoDecideMany(b) {
   }
   return { done, errors };
 }
-/* чёрный список по видам: адреса, порты («адрес → порт узла»), программы и сайты (решения оператора и исключения администратора) */
-function demoBlacklist(t) {
-  const denied = demoDecisions(t, new URLSearchParams('verdict=drop'));
-  const ports = denied.filter(d => d.kind === 'input').map(d => Object.assign({}, d, { device: d.info.src || '', port: d.info.dport, proto: d.info.proto || 'tcp', target: d.info.dst || '', hook: d.info.hook || 'input' }));
-  const apps = denied.filter(d => d.kind === 'app').map(d => ({ src: 'operator', id: d.id, object: d.object, scope: 'path', user: d.info.user || '', who: d.who, created: d.created, expires: d.expires, prompt: d.prompt || null }))
-    .concat(DEMO_APPS.ex.filter(e => e.action === 'deny').map(e => ({ src: 'admin', id: e.id, object: e.value, scope: e.scope, user: '', who: e.who, created: e.created, expires: null, prompt: null })));
-  const sites = denied.filter(d => d.kind === 'domain').map(d => ({ src: 'operator', id: d.id, object: d.object, who: d.who, created: d.created, expires: d.expires, prompt: d.prompt || null }))
-    .concat(DEMO_SITES.ex.filter(e => e.action === 'deny').map(e => ({ src: 'admin', id: e.id, object: e.name, who: e.who, created: e.created, expires: null, prompt: null })));
-  return { items: DEMO_OPS.bl.map(i => Object.assign({}, i)), ports, apps, sites, denied };
+function demoPrompts(t) {
+  demoTick();
+  return DV.prompts.slice().sort((a, b) => (a.deadline - b.deadline) || (a.id - b.id));
 }
-function demoForget(did) {
-  demoNeedOps();
-  if (DEMO_OPS.dec.some(d => d.id === did)) { DEMO_OPS.dec = DEMO_OPS.dec.filter(d => d.id !== did); return {}; }
-  const k = Object.keys(DEMO_SITES.dec).find(x => DEMO_SITES.dec[x][1] === did);
-  if (k) { delete DEMO_SITES.dec[k]; return {}; }
-  if (DEMO_APP_DEC.some(a => a[0] === did) && !DEMO_OPS.forgot.has(did)) { DEMO_OPS.forgot.add(did); return {}; }
-  throw new ApiError('нет решения ' + did, 400);
+/* чёрный список по видам: адреса (в том числе из правил — без id), порты, программы и сайты */
+function demoBlacklist() {
+  demoTick();
+  const deny = DV.list.filter(v => v.action === 'deny').sort((a, b) => b.created - a.created);
+  const items = deny.filter(v => v.kind === 'address').map(v => ({ net: v.object, expires: v.expires, hits: v.hits, who: v.who, created: v.created, source: v.origin_text, reason: v.reason, id: v.id }))
+    .concat(DV.raw.map(i => ({ net: i.net, expires: i.expires, hits: i.hits, who: '', created: null, source: '', reason: '', id: null })));
+  const ports = deny.filter(v => v.kind === 'port').map(v => { const [a, proto, port] = v.object.split('|'); return { id: v.id, device: a, port: +port, proto, target: v.scope === 'input' ? '192.168.56.102' : '10.10.0.20', hook: v.scope, label: v.label, origin_text: v.origin_text, prompt: v.prompt, who: v.who, created: v.created, expires: v.expires, reason: v.reason }; });
+  const apps = deny.filter(v => v.kind === 'app').map(v => { const a = DEMO_APP_LIST.find(x => x[3] === v.object); return { id: v.id, name: v.label, path: v.object, scope: v.scope, label: v.label, user: a ? a[4] : '', src: v.scope === 'path' ? 'operator' : 'admin', origin_text: v.origin_text, who: v.who, created: v.created, expires: v.expires }; });
+  const sites = deny.filter(v => v.kind === 'site').map(v => ({ id: v.id, object: v.object, label: v.label, origin_text: v.origin_text, who: v.who, created: v.created, expires: v.expires }));
+  return { items, ports, apps, sites, denied: deny.map(demoVout) };
 }
+const demoBlPut = (net, ttl, reason, origin) => demoPut('address', '', net, 'deny', origin === 'kill' ? 'kill' : 'manual', 'dorlov', null, { ttl: +ttl || 0, reason: String(reason || '').slice(0, 200) }).object;
+function demoTimeoutGet() {
+  const tm = DV.timeout;
+  return { input: tm.input, ttl: tm.ttl, protect: tm.protect.slice(), protect_auto: tm.protect_auto, auto: DEMO_AUTO_PROTECT.map(a => Object.assign({}, a)), prompt_ttl: DEMO_TTL };
+}
+function demoTimeoutSet(b) {
+  demoNeedAdmin();
+  const tm = DV.timeout;
+  if ('input' in b) { if (!['blacklist', 'port'].includes(b.input)) throw new ApiError('действие для входящих: blacklist или port', 400); tm.input = b.input; }
+  if ('ttl' in b) { const n = Math.floor(+b.ttl); if (!(n >= 0)) throw new ApiError('срок — число секунд, не меньше нуля', 400); tm.ttl = n; }
+  if ('protect' in b) {
+    tm.protect = asList(b.protect).map(n => { n = String(n).trim(); if (!isNet(n)) throw new ApiError('не адрес и не подсеть: ' + n, 400); return demoBlNorm(n); });
+  }
+  if ('protect_auto' in b) tm.protect_auto = !!b.protect_auto;
+  return demoTimeoutGet();
+}
+/* блок «управляется Рубежом»: правила из запретов (только чтение) и список решений */
+function demoManaged() {
+  demoTick();
+  const deny = DV.list.filter(v => v.action === 'deny');
+  const addr = deny.filter(v => v.kind === 'address').map(v => v.object), sites = deny.filter(v => v.kind === 'site').map(v => v.object);
+  const inp = deny.filter(v => v.kind === 'port').map(v => { const [a, proto, port] = v.object.split('|'); return `ip saddr ${a} ${proto} dport ${port} drop`; });
+  const apps = deny.filter(v => v.kind === 'app').map(v => v.scope === 'path' ? `app path "${v.object}" reject` : `# app ${v.scope} "${v.object}"`);
+  const out = ['# управляется Рубежом — правится в «Запросах», «Чёрном списке», «Приложениях» и «Сайтах»', 'table inet rubezh {'];
+  const a4 = addr.filter(a => !a.includes(':'));
+  if (addr.length) out.push('\tset rzd_addr4 {', '\t\ttype ipv4_addr', '\t\tflags interval,timeout', '\t\telements = { ' + a4.join(', ') + ' }', '\t}');
+  if (sites.length) out.push('\tset rzd_sites {', '\t\ttype domain', '\t\telements = { ' + sites.join(', ') + ' }', '\t}');
+  const chains = { input: (addr.length ? ['ip saddr @rzd_addr4 drop'] : []).concat(inp), output: apps.concat(sites.length ? ['domain @rzd_sites reject'] : []), forward: addr.length ? ['ip saddr @rzd_addr4 drop'] : [] };
+  for (const [name, rules] of Object.entries(chains)) if (rules.length) out.push(`\tchain ${name} {`, ...rules.map(r => `\t\t${r}`), '\t}');
+  out.push('}');
+  return { text: out.join('\n') + '\n', error: null, verdicts: deny.map(v => ({ id: v.id, kind: v.kind, scope: v.scope, label: v.label, origin_text: v.origin_text, who: v.who, created: v.created, expires: v.expires })) };
+}
+/* решение, действующее на программу: по пути, затем по пакету, затем по папке (самой глубокой) */
+function demoAppVerdict(path, pkg) {
+  const v = demoFind('app', 'path', path) || demoFind('app', 'file', path) || (pkg ? demoFind('app', 'package', pkg) : null);
+  if (v) return v;
+  return DV.list.filter(x => x.kind === 'app' && x.scope === 'folder' && path.startsWith(x.object)).sort((a, b) => b.object.length - a.object.length)[0] || null;
+}
+const demoInitDone = (() => { demoInit(); return true; })();
 const demoMode = () => QS.get('mode') || 'interactive';
 const FF = '/snap/firefox/6738/usr/lib/firefox/firefox';
 /* имя, основной домен, категория, причина, откуда имя, впервые (с назад), последнее (с назад), обращений, отказов, ECH, клиенты, решение, id решения */
@@ -2368,7 +2636,7 @@ const DEMO_SITE_LIST = [
 ];
 const DEMO_SITE_BY_IP = { '93.184.216.34': 'www.gogle.com', '142.250.74.46': 'www.google.com', '151.101.130.132': 'archive.ubuntu.com', '140.82.121.4': 'github.com', '185.199.108.153': 'raw.githubusercontent.com' };
 const DEMO_SITE_CAT = { listed: 'опасный', suspicious: 'подозрительный', doh: 'сервер DoH', exception: 'исключение', normal: 'обычный' };
-const DEMO_SITE_TEXT = { block: 'соединение будет сброшено', allow: 'разрешён', 'allow+log': 'режим «Обучение»: пропускается и записывается в журнал', ask: 'режим «Интерактивный»: оператор получит запрос' };
+const DEMO_SITE_TEXT = { block: 'соединение будет сброшено', allow: 'разрешён', 'allow+log': 'режим «Обучение»: пропускается и записывается в журнал' };
 const siParents = n => { const p = n.split('.'); return p.slice(0, -1).map((_, i) => p.slice(i).join('.')); };
 const siRegistrable = n => { const p = n.split('.'), k = p.length >= 3 && p[p.length - 1].length === 2 && ['co', 'com', 'org', 'net', 'gov'].includes(p[p.length - 2]) ? 3 : 2; return p.slice(-k).join('.'); };
 function siNorm(name) {
@@ -2383,12 +2651,13 @@ function siClassify(n) {
   if (reg === 'sberbank-online.xyz') return ['suspicious', 'содержит название sberbank.ru', 'sberbank.ru'];
   return ['normal', '', ''];
 }
-const demoSiteException = n => { const ex = Object.fromEntries(DEMO_SITES.ex.map(e => [e.name, e])); const p = siParents(n).find(x => ex[x]); return p ? ex[p] : null; };
-function demoSiteVerdict(cat, ex, dec) {
-  const byMode = { learning: 'allow+log', interactive: 'ask', strict: 'block' }[demoMode()];
-  if (ex) return { allow: 'allow', deny: 'block' }[ex.action] || byMode;
+const demoSiteException = n => { const ex = Object.fromEntries(DV.list.filter(v => v.kind === 'site').map(v => [v.object, v])); const p = siParents(n).find(x => ex[x]); return p ? ex[p] : null; };
+/* итог для сайта: решение важнее списков; без решения в «Интерактивном» режиме подозрительный сайт сразу запрещается */
+function demoSiteVerdict(cat, ex) {
+  const byMode = { learning: 'allow+log', interactive: 'block', strict: 'block' }[demoMode()];
+  if (ex) return ex.action === 'allow' ? 'allow' : 'block';
   if (cat === 'listed' || cat === 'doh') return 'block';
-  if (cat === 'suspicious') return dec ? (dec === 'accept' ? 'allow' : 'block') : byMode;
+  if (cat === 'suspicious') return byMode;
   return 'allow';
 }
 function demoSites(t) {
@@ -2400,19 +2669,20 @@ function demoSites(t) {
   return {
     enabled: DEMO_SITES.on, mode: demoMode(), noquic: DEMO_SITES.noquic, nodoh: DEMO_SITES.nodoh,
     lists: { total: DEMO_SITES.src.filter(s => s.enabled).reduce((a, s) => a + s.count, 0), updating: !!DEMO_SITES.upd, updated: upd.length ? Math.max(...upd) : null, sources: DEMO_SITES.src.map(s => Object.assign({}, s)) },
-    psl: true, refs: 10000, ref_list: { source: 'Tranco', list_id: 'N4J7W', date: '2026-12-17', count: 10000, url: 'https://tranco-list.eu/list/N4J7W/10000' }, doh_hosts: 37, protect: DEMO_SITES.prot.slice(), exceptions: DEMO_SITES.ex.slice(),
+    psl: true, refs: 10000, ref_list: { source: 'Tranco', list_id: 'N4J7W', date: '2026-12-17', count: 10000, url: 'https://tranco-list.eu/list/N4J7W/10000' }, doh_hosts: 37, protect: DEMO_SITES.prot.slice(),
+    exceptions: DV.list.filter(v => v.kind === 'site').map(v => ({ id: v.id, name: v.object, action: v.action, who: v.who, created: v.created, expires: v.expires, origin_text: v.origin_text })),
     domains: DEMO_SITE_LIST.map(([name, reg, cat, reason, via, first, last, n, denied, ech, clients]) => {
-      const ex = demoSiteException(name), dd = DEMO_SITES.dec[reg], shown = ex ? 'exception' : cat;
+      const ex = demoSiteException(name), shown = ex ? 'exception' : cat;
       return { name, registrable: reg, cat: shown, cat_text: DEMO_SITE_CAT[shown], reason, via, first: t - first, last: t - last, n, denied, ech,
-        clients: clients.map(([client, k], i) => ({ client, n: k, last: t - last - i * 60 })), verdict: demoSiteVerdict(cat, ex, dd && dd[0]),
-        decision: dd ? dd[0] : null, decision_id: dd ? dd[1] : null, exception: ex ? { id: ex.id, name: ex.name, action: ex.action } : null };
+        clients: clients.map(([client, k], i) => ({ client, n: k, last: t - last - i * 60 })), verdict: demoSiteVerdict(cat, ex),
+        exception: ex ? { id: ex.id, name: ex.name, action: ex.action } : null };
     }),
-    counters: { seen: 2814, blocked: 41, waiting: 1, quic: 17 }, blocked24h: 36
+    counters: { seen: 2814, blocked: 41, quic: 17 }, blocked24h: 36
   };
 }
 function demoSiteCheck(name) {
   const n = siNorm(name), [cat, reason, ref] = siClassify(n), ex = demoSiteException(n);
-  const verdict = demoSiteVerdict(cat, ex, null), shown = ex ? 'exception' : cat;
+  const verdict = demoSiteVerdict(cat, ex), shown = ex ? 'exception' : cat;
   return { name: n, registrable: siRegistrable(n), cat: shown, cat_text: DEMO_SITE_CAT[shown], reason, ref, verdict, verdict_text: DEMO_SITE_TEXT[verdict] + (DEMO_SITES.on ? '' : ' (сейчас фильтр выключен)'),
     hash: Array.from(n).reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(16).padStart(8, '0').repeat(2) };
 }
@@ -2422,14 +2692,6 @@ function demoSitePost(p, b) {
   switch (p) {
     case '/api/domains/filter': D.on = !!b.enabled; return { enabled: D.on };
     case '/api/domains/options': if ('noquic' in b) D.noquic = !!b.noquic; if ('nodoh' in b) D.nodoh = !!b.nodoh; return { noquic: D.noquic, nodoh: D.nodoh };
-    case '/api/domains/trust': {
-      if (!['allow', 'deny', 'ask'].includes(b.action)) throw new ApiError('действие: allow, deny или ask', 400);
-      const n = siNorm(b.name);
-      D.ex = D.ex.filter(e => e.name !== n);
-      D.ex.push({ id: id(D.ex), name: n, action: b.action, who: me, created: Date.now() / 1000 });
-      return { name: n, action: b.action };
-    }
-    case '/api/domains/trust/delete': D.ex = D.ex.filter(e => e.id !== b.id); return { deleted: b.id };
     case '/api/domains/protect': {
       const n = siNorm(b.name);
       if (D.prot.some(x => x.name === n)) throw new ApiError(n + ' уже в списке защищаемых имён', 400);
@@ -2471,29 +2733,31 @@ function demoHandle(method, p, q, body) {
     if (p === '/api/rules/build') return demoBuild(body);
     if (p === '/api/export') { DEMO_EXPORT.on = !!body.enabled; return { enabled: DEMO_EXPORT.on }; }
     if (p === '/api/cgroup') { DEMO_APPS.cgroup = !!body.enabled; return { cgroup: DEMO_APPS.cgroup }; }
-    if (p === '/api/apps/trust') { const v = body.scope === 'folder' ? body.value.replace(/\/*$/, '/') : body.value; DEMO_APPS.ex = DEMO_APPS.ex.filter(e => !(e.scope === body.scope && e.value === v)); DEMO_APPS.ex.push({ id: Math.max(0, ...DEMO_APPS.ex.map(e => e.id)) + 1, scope: body.scope, value: v, action: body.action, who: 'dorlov', created: Date.now() / 1000 }); return {}; }
-    if (p === '/api/apps/trust/delete') { DEMO_APPS.ex = DEMO_APPS.ex.filter(e => e.id !== body.id); return {}; }
     if (p === '/api/apps/rules') { asList(body.items).forEach(i => { if (i.path) DEMO_APPS.rules.push(i.path); }); toast('демо: правила не применяются', 'info'); return { status: 'pending' }; }
     if (p.startsWith('/api/domains')) return demoSitePost(p, body || {});
     if (method === 'POST' && p === '/api/prompts/decide') return demoDecideMany(body || {});
     const mp = /^\/api\/prompts\/(.+)$/.exec(p);
     if (method === 'POST' && mp) return demoDecide(decodeURIComponent(mp[1]), body || {});
-    const md = /^\/api\/decisions\/(\d+)$/.exec(p);
-    if (method === 'DELETE' && md) return demoForget(+md[1]);       // «забыть решение / отменить запрет»
+    const mv = /^\/api\/verdicts\/(\d+)$/.exec(p);
+    if (method === 'DELETE' && mv) return demoVerdictDel(+mv[1]);   // удалить решение везде
+    if (method === 'POST' && p === '/api/verdicts') return demoVerdictPut(body || {});
+    if (method === 'POST' && p === '/api/verdicts/many') return demoVerdictMany(body || {});
+    if (method === 'POST' && p === '/api/settings/timeout') return demoTimeoutSet(body || {});
     if (p === '/api/blacklist' && method === 'POST') {
       demoNeedOps();
-      return { net: demoBlPut(body.net, +body.ttl || 0, body.reason, 'вручную') };
+      return { net: demoBlPut(body.net, +body.ttl || 0, body.reason, 'manual') };
     }
     if (p === '/api/blacklist' && method === 'DELETE') {
       demoNeedOps();
-      const n = demoBlNorm(q.get('net')), left = DEMO_OPS.bl.filter(i => demoBlNorm(i.net) !== n);
-      if (left.length === DEMO_OPS.bl.length) throw new ApiError(n + ' нет в чёрном списке', 400);
-      DEMO_OPS.bl = left;
+      const n = demoBlNorm(q.get('net')), left = DV.raw.filter(i => demoBlNorm(i.net) !== n), v = demoFind('address', '', n);
+      if (left.length === DV.raw.length && !v) throw new ApiError(n + ' нет в чёрном списке', 400);
+      DV.raw = left;
+      if (v) DV.list = DV.list.filter(x => x !== v);
       return { net: n };
     }
     if (p === '/api/connections/kill') {
       demoNeedOps();
-      const victim = body.block ? demoBlPut(body.block_addr || cnHost(body.dst)[0], 0, `${body.proto} ${body.src} → ${body.dst}`, 'разрыв соединения') : null;
+      const victim = body.block ? demoBlPut(body.block_addr || cnHost(body.dst)[0], 0, `${body.proto} ${body.src} → ${body.dst}`, 'kill') : null;
       return { killed: 1, blocked: victim };
     }
     if (p === '/api/xdp') { const i = DEMO_XDP.indexOf(body.iface); if (body.enabled && i < 0) DEMO_XDP.push(body.iface); if (!body.enabled && i >= 0) DEMO_XDP.splice(i, 1); return demoEarly(); }
@@ -2514,9 +2778,11 @@ function demoHandle(method, p, q, body) {
     case '/api/apps': return demoApps(t);
     case '/api/domains': return demoSites(t);
     case '/api/domains/check': return demoSiteCheck(q.get('name'));
-    case '/api/prompts': return { keep: 604800, prompts: QS.get('mode') === 'strict' ? [] : demoPrompts(t) };
-    case '/api/decisions': return { decisions: demoDecisions(t, q) };
-    case '/api/blacklist': return demoBlacklist(t);
+    case '/api/prompts': return { ttl: DEMO_TTL, prompts: QS.get('mode') === 'strict' ? [] : demoPrompts(t) };
+    case '/api/verdicts': return demoVerdicts(q);
+    case '/api/apps/installed': return demoInstalled(q);
+    case '/api/settings/timeout': return demoTimeoutGet();
+    case '/api/blacklist': return demoBlacklist();
     case '/api/journal': return demoJournal(t, q);
     case '/api/audit': return { audit: [
       { id: 6, ts: t - 120, who: 'dorlov', action: 'rules.apply', details: 'v42, подтверждение 60 с' },
@@ -2549,7 +2815,7 @@ function demoOverview(t) {
     },
     xdp: { pass: 91330218 + k * 9, drop_bl: 2186644, drop_bad: 86, drop_syn: 2241905 },
     ct: { total: 230, by_hook: { input: 27, output: 64, forward: 139 } }, blacklist: 214, series,
-    domains: { enabled: DEMO_SITES.on, seen: 2814, blocked: 41, waiting: 1, quic: 17 },
+    domains: { enabled: DEMO_SITES.on, seen: 2814, blocked: 41, quic: 17 },
     top: [{ ip: '198.51.100.23', n: 1284530, why: 'SYN-флуд, ранний отсев' }, { ip: '198.51.100.71', n: 902114, why: 'SYN-флуд, ранний отсев' },
       { ip: '203.0.113.47', n: 18422, why: '@blacklist — перебор паролей SSH' }, { ip: '192.0.2.88', n: 3210, why: 'RDP снаружи, forward #3' }, { ip: '203.0.113.9', n: 412, why: 'исходящие от nc, output #4' }],
     events: demoJournal(t, new URLSearchParams({ kind: 'all' })).events.slice(0, 10)
@@ -2573,7 +2839,7 @@ function demoJournal(t, q) {
   /* события фильтра сайтов: с назад, kind, направление, вердикт, src, sport, dst, dport, интерфейс, программа, префикс, протокол, имя сайта */
   const DE = [
     [6, 'domain', 'forward', 'reject', '10.10.0.22', 52114, '203.0.113.77', 443, 'enp0s9', '', 'сайт: опасный', 'tcp', 'login.evil-bank.xyz'],
-    [18, 'domask', 'connect', 'ask', '192.168.56.102', 51744, '93.184.216.34', 443, 'enp0s3', 'firefox', 'сайт: запрос', 'tcp', 'www.gogle.com'],
+    [18, 'domain', 'connect', 'reject', '192.168.56.102', 51744, '93.184.216.34', 443, 'enp0s3', 'firefox', 'сайт: подозр.', 'tcp', 'www.gogle.com'],
     [33, 'domain', 'forward', 'reject', '10.10.0.31', 40021, '203.0.113.78', 443, 'enp0s9', '', 'сайт: подозр.', 'tcp', 'sberbank-online.xyz'],
     [47, 'domain', 'connect', 'reject', '192.168.56.102', 49002, '8.8.8.8', 443, 'enp0s3', 'firefox', 'сайт: DoH', 'tcp', 'dns.google'],
     [140, 'domain', 'forward', 'accept', '10.10.0.15', 53870, '142.250.74.46', 443, 'enp0s9', '', 'сайт: обучение', 'tcp', 'www.google.com']];
@@ -2581,8 +2847,8 @@ function demoJournal(t, q) {
   let ev = E.map((r, i) => ({ id: 0, ts: t - r[0], kind: r[2] === 'ask' ? 'ask' : 'log', hook: r[1], verdict: r[2], prefix: r[10], family: r[3].includes(':') ? 'ip6' : 'ip', proto: r[11], src: r[3], sport: r[4], dst: r[5], dport: r[6], ifname: r[7], pid: r[8] ? 800 + i * 7 : null, uid: r[8] ? (r[8] === 'sshd' ? 0 : 1000) : null, comm: r[8] || '', path: r[9] || '', domain: '' }))
     .concat(DE.map(r => ({ id: 0, ts: t - r[0], kind: r[1], hook: r[2], verdict: r[3], prefix: r[10], family: 'ip', proto: r[11], src: r[4], sport: r[5], dst: r[6], dport: r[7], ifname: r[8], pid: r[9] ? 3381 : null, uid: r[9] ? 1000 : null, comm: r[9], path: r[9] ? '/usr/lib/firefox/firefox' : '', domain: r[12] })));
   ev.sort((a, b) => b.ts - a.ts).forEach((e, i) => { e.id = 1000 - i; });
-  if (kind === 'domain' || kind === 'domask') ev = ev.filter(e => e.kind === kind);
-  else if (kind !== 'all') ev = ev.filter(e => e.kind !== 'domain' && e.kind !== 'domask');       // «log» и «ask» не содержат событий фильтра сайтов
+  if (kind === 'domain') ev = ev.filter(e => e.kind === kind);
+  else if (kind !== 'all') ev = ev.filter(e => e.kind !== 'domain');       // «log» и «ask» не содержат событий фильтра сайтов
   if (kind === 'ask') ev = ev.filter(e => e.kind === 'ask');
   if (vq) ev = ev.filter(e => e.verdict === vq);
   if (text) ev = ev.filter(e => [e.src, e.dst, e.sport, e.dport, e.comm, e.domain].join(' ').toLowerCase().includes(text));
@@ -2625,7 +2891,7 @@ function demoRules(t) {
     list += '\t}\n'; text += '\t}\n';
   }
   list += '}\n'; text += '}\n';
-  return { text, listing: list, version: 42, status: QS.has('pending') ? 'pending' : 'active', deadline: QS.has('pending') ? t + 47 : null, warnings: DEMO_WARN,
+  return { text, listing: list, version: 42, status: QS.has('pending') ? 'pending' : 'active', deadline: QS.has('pending') ? t + 47 : null, warnings: DEMO_WARN, managed: demoManaged(),
     history: [
       { id: 42, created: t - 2600, author: 'dorlov', source: 'панель', comment: '+ input №6 SSH из интернета — спросить', status: 'active' },
       { id: 41, created: t - 11000, author: 'dorlov', source: 'панель', comment: 'output: запрет /usr/bin/nc', status: 'superseded' },
@@ -2635,8 +2901,8 @@ function demoRules(t) {
 /* соединение пропущено по разрешению оператора («адрес и порт»): {id, who, expires, object} или null */
 function demoConnDecision(hook, src, dst) {
   if (hook !== 'input') return null;
-  const t = Date.now() / 1000, d = DEMO_OPS.dec.find(x => x.kind === 'input' && x.verdict === 'accept' && (!x.expires || x.expires > t) && x.info.src === cnHost(src)[0] && String(x.info.dport) === cnHost(dst)[1]);
-  return d ? { id: d.id, who: d.who, expires: d.expires, object: d.object } : null;
+  const t = Date.now() / 1000, v = DV.list.find(x => x.kind === 'port' && x.action === 'allow' && (!x.expires || x.expires > t) && x.object.split('|')[0] === cnHost(src)[0] && x.object.split('|')[2] === cnHost(dst)[1]);
+  return v ? { id: v.id, who: v.who, expires: v.expires, object: v.label } : null;
 }
 function demoConns() {
   const R = [
@@ -2651,49 +2917,32 @@ function demoConns() {
   return { conns: R.map((r, i) => ({ proto: r[5], hook: r[2], src: r[3], dst: r[4], state: r[5] === 'tcp' ? 'ESTABLISHED' : 'ESTABLISHED', tcp: r[5] === 'tcp' ? r[6] : null, pkts: Math.round((r[7] + r[8]) / 900), bytes: r[7] + r[8], age: 30 + i * 411, idle: i * 3 % 17, pid: r[1] || null, prog: r[0] || null, site: r[2] !== 'input' ? (DEMO_SITE_BY_IP[r[4].split(':')[0]] || '') : '', decision: demoConnDecision(r[2], r[3], r[4]) })) };
 }
 function demoApps(t) {
-  const ORU = { verified: 'из пакета (проверена)', modified: 'из пакета, но изменена', foreign: 'не из пакета', snap: 'snap-пакет' };
-  const A = [
-    ['curl', '/usr/bin/curl', 'danila', 14, null, null, 'verified', 'curl', '8.5.0-2ubuntu10.6', [['93.184.216.34', 443, 'tcp', 9], ['1.1.1.1', 443, 'tcp', 5]], true],
-    ['python3.12', '/usr/bin/python3.12', 'danila', 27, null, null, 'verified', 'python3.12', '3.12.3-1ubuntu0.8', [['10.20.0.2', 8081, 'tcp', 21], ['151.101.0.223', 443, 'tcp', 6]]],
-    ['firefox', '/snap/firefox/6738/usr/lib/firefox/firefox', 'danila', 6104, 'accept', 31, 'snap', 'firefox', '6738', [['142.250.74.110', 443, 'tcp', 2810], ['77.88.55.88', 443, 'tcp', 1220]]],
-    ['apt', '/usr/lib/apt/methods/http', '_apt', 340, 'accept', 32, 'verified', 'apt', '2.8.3', [['91.189.91.81', 80, 'tcp', 300], ['185.125.190.36', 80, 'tcp', 40]]],
-    ['nc', '/usr/bin/nc.openbsd', 'danila', 12, 'drop', 33, 'verified', 'netcat-openbsd', '1.226-1ubuntu2', [['203.0.113.9', 4444, 'tcp', 12]]],
-    ['systemd-resolve', '/usr/lib/systemd/systemd-resolved', 'systemd-resolve', 2200, null, null, 'verified', 'systemd-resolved', '255.4-1ubuntu8.6', [['192.168.0.1', 53, 'udp', 2150], ['8.8.8.8', 53, 'udp', 50]]],
-    ['chronyd', '/usr/sbin/chronyd', '_chrony', 900, null, null, 'verified', 'chrony', '4.5-1ubuntu4.1', [['185.125.190.57', 123, 'udp', 900]]],
-    ['agent', '/opt/monitor/bin/agent', 'root', 433, null, null, 'foreign', '', '', [['10.97.1.100', 1514, 'tcp', 433]]],
-    ['sshd', '/usr/sbin/sshd', 'root', 3, null, null, 'modified', 'openssh-server', '1:9.6p1-3ubuntu13.5', [['198.51.100.23', 8443, 'tcp', 3]]],
-    ['miner', '/home/danila/.cache/x/miner', 'danila', 57, null, null, 'foreign', '', '', [['203.0.113.66', 3333, 'tcp', 57]]]];
-  const ex = {}; DEMO_APPS.ex.forEach(e => { ex[e.scope + ' ' + e.value] = e.action; });
-  const resolve = (path, o, pkg) => {
-    if (ex['path ' + path]) return [ex['path ' + path], 'исключение для программы'];
-    if (o === 'modified') return ['deny', 'файл изменён после установки пакета'];
-    if (pkg && o === 'verified' && ex['package ' + pkg]) return [ex['package ' + pkg], 'исключение для пакета ' + pkg];
-    const f = DEMO_APPS.ex.filter(e => e.scope === 'folder' && path.startsWith(e.value)).sort((a, b) => b.value.length - a.value.length)[0];
-    if (f) return [f.action, 'исключение для папки ' + f.value];
-    if (o === 'verified' || o === 'snap') return ['allow', ORU[o]];
-    return [null, 'незнакомая программа — по режиму работы'];
-  };
-  return {
-    cgroup: DEMO_APPS.cgroup, mode: QS.get('mode') || 'interactive', source: DEMO_APPS.cgroup ? 'connect' : 'ss',
-    trusted: DEMO_APPS.cgroup ? { allow: 2817, deny: 1 } : {}, exceptions: DEMO_APPS.ex.slice(), modified: A.filter(a => a[6] === 'modified').length,
-    apps: A.map((a, i) => { const [trust, why] = resolve(a[1], a[6], a[7]); return { path: a[1], comm: a[0], users: [a[2]], first: t - 86400 * 3 - i * 5000, last: t - 60 - i * 900, conns: a[3], denied: a[6] === 'modified' ? a[3] : 0,
-      origin: a[6], origin_text: ORU[a[6]], pkg: a[7], ver: a[8], dests: a[9].map(([dst, dport, proto, n]) => ({ dst, dport, proto, n })), trust, trust_why: why,
-      rule: !!a[10] || DEMO_APPS.rules.includes(a[1]), decision: DEMO_OPS.forgot.has(a[5]) ? null : a[4], decision_id: DEMO_OPS.forgot.has(a[5]) ? null : a[5] }; })
-  };
+  demoTick();
+  const waiting = {};
+  DV.prompts.filter(p => p.kind === 'app').forEach(p => { waiting[p.info.path] = p; });
+  const counts = { allow: 0, deny: 0, ask: 0, mode: 0, pending: 0 };
+  const apps = DEMO_APP_LIST.map((a, i) => {
+    const [name, desc, comm, path, user, conns, origin, pkg, ver, dests] = a;
+    const v = demoAppVerdict(path, origin === 'verified' ? pkg : '');
+    let state, auto = false;
+    if (v) state = v.action;
+    else if (origin === 'modified') { state = 'deny'; auto = true; }
+    else if (waiting[path]) state = 'pending';
+    else if (origin === 'verified' || origin === 'snap') { state = 'allow'; auto = true; }
+    else state = 'mode';
+    counts[state]++;
+    return { name, desc, path, comm, users: [user], first: t - 86400 * 3 - i * 5000, last: t - 60 - i * 900, conns, denied: origin === 'modified' ? conns : 0,
+      origin, origin_text: DEMO_ORIGIN_RU[origin], pkg, ver, state, state_auto: auto,
+      dests: dests.map(([dst, dport, proto, n, site]) => ({ dst, dport, proto, n, site })),
+      verdict: v ? { id: v.id, scope: v.scope, object: v.object, action: v.action, origin: v.origin, who: v.who, created: v.created, expires: v.expires } : null,
+      prompt: waiting[path] ? { id: waiting[path].id, created: waiting[path].created } : null };
+  });
+  return { apps, cgroup: DEMO_APPS.cgroup, mode: QS.get('mode') || 'interactive', source: DEMO_APPS.cgroup ? 'connect' : 'ss', counts,
+    exceptions: DV.list.filter(v => v.kind === 'app' && ['package', 'folder'].includes(v.scope)).map(demoVout), modified: DEMO_APP_LIST.filter(a => a[6] === 'modified').length };
 }
-function demoPrompts(t) {
-  /* рассылка ботнета: подбор SSH с разных адресов (id 4–12); у каждого свои число попыток и время */
-  const ssh = (id, ip, hits, first, last) => ({ id, created: t - first, last: t - last, hits, kind: 'input', title: 'Пустить клиента к службе SSH?', info: { src: ip, sport: 40000 + id * 713, dst: '192.168.56.102', dport: 22, proto: 'tcp', hook: 'input', comm: 'sshd', pid: 812, ifname: 'enp0s3', rule: 'input №6' } });
-  return [
-    { id: 1, created: t - 640, last: t - 6, hits: 9, kind: 'input', title: 'Пустить клиента к службе SSH?', info: { src: '203.0.113.47', sport: 51822, dst: '192.168.56.102', dport: 22, proto: 'tcp', hook: 'input', comm: 'sshd', pid: 812, ifname: 'enp0s3', rule: 'input №6' } },
-    { id: 2, created: t - 9, last: t - 9, hits: 1, kind: 'app', title: '/usr/bin/curl (danila) выходит в сеть', info: { path: '/usr/bin/curl', comm: 'curl', user: 'danila', pid: 5127, dst: '93.184.216.34', dport: 443, proto: 'tcp', sha256: '9c1e7b…d2a04f', rule: 'output №5' } },
-    { id: 3, created: t - 3600, last: t - 41, hits: 2, kind: 'input', title: 'Пустить клиента к PostgreSQL?', info: { src: '10.10.0.31', sport: 60114, dst: '192.168.56.102', dport: 5432, proto: 'tcp', hook: 'input', comm: 'postgres', ifname: 'enp0s9' } },
-    ssh(4, '198.51.100.14', 5, 900, 25), ssh(5, '198.51.100.77', 3, 760, 60), ssh(6, '203.0.113.101', 12, 1500, 12), ssh(7, '203.0.113.102', 2, 300, 95),
-    ssh(8, '192.0.2.19', 7, 2100, 33), ssh(9, '192.0.2.64', 1, 140, 140), ssh(10, '198.18.0.5', 4, 480, 71), ssh(11, '198.18.0.6', 4, 470, 72), ssh(12, '203.0.113.230', 15, 3200, 18),
-    { id: 13, created: t - 1800, last: t - 120, hits: 3, kind: 'app', title: '/usr/bin/python3.12 (danila) выходит в сеть', info: { path: '/usr/bin/python3.12', comm: 'python3.12', user: 'danila', pid: 6044, dst: '151.101.0.223', dport: 443, proto: 'tcp', rule: 'output №5' } },
-    { id: 14, created: t - 2400, last: t - 18, hits: 6, kind: 'domain', title: '/usr/bin/firefox открывает www.gogle.com — похож на google.com (пропущена буква)', info: { domain: 'www.gogle.com', registrable: 'gogle.com', reason: 'похож на google.com (пропущена буква)', client: '/usr/bin/firefox', src: '192.168.56.102', dst: '93.184.216.34', dport: 443, proto: 'tcp', hook: 'connect', via: 'tls,dns' } },
-    { id: 15, created: t - 300, last: t - 47, hits: 2, kind: 'domain', title: '10.10.0.22 открывает free-vpn-gift.top — подозрительное имя', info: { domain: 'free-vpn-gift.top', registrable: 'free-vpn-gift.top', reason: 'подозрительное имя', client: '10.10.0.22', src: '10.10.0.22', dst: '203.0.113.90', dport: 443, proto: 'tcp', hook: 'forward', via: 'tls' } }
-  ].filter(p => !DEMO_OPS.decided.has(String(p.id))).sort((a, b) => b.last - a.last);
+function demoInstalled(q) {
+  const s = String(q.get('q') || '').trim().toLowerCase();
+  return { items: DEMO_INSTALLED.filter(([n, p, pkg]) => !s || `${n} ${p} ${pkg}`.toLowerCase().includes(s)).map(([name, path, pkg, desc]) => ({ name, path, pkg, desc })) };
 }
 
 /* =====================================================================

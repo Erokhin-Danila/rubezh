@@ -98,7 +98,7 @@ def _rules(app, r):
     cur = m.store.current()
     if cur is None:
         return {"text": "", "listing": "", "version": None, "status": None, "deadline": None,
-                "warnings": [], "history": m.store.history(20)}
+                "warnings": [], "history": m.store.history(20), "managed": m.managed_info()}
     c = m.compile(cur["text"], f"версия {cur['id']}", cur["handles"])
     try:
         listing = m.listing(handles=True)["text"]
@@ -107,7 +107,8 @@ def _rules(app, r):
     hist = [{k: h[k] for k in ("id", "created", "author", "source", "comment", "status")}
             for h in m.store.history(20)]
     return {"text": cur["text"], "listing": listing, "version": cur["id"], "status": cur["status"],
-            "deadline": cur["deadline"], "warnings": m.warnings(c, by_handle=True), "history": hist}
+            "deadline": cur["deadline"], "warnings": m.warnings(c, by_handle=True), "history": hist,
+            "managed": m.managed_info()}
 
 
 @route("POST", "/api/rules/check")
@@ -303,9 +304,9 @@ def _domains_import(app, r):
 
 @route("GET", "/api/prompts")
 def _prompts(app, r):
-    from .prompts import PROMPT_KEEP
+    from .prompts import PROMPT_TTL
     app.mgr.prompts.expire()
-    return {"prompts": app.mgr.prompts.pending(), "keep": PROMPT_KEEP}
+    return {"prompts": app.mgr.prompts.pending(), "ttl": PROMPT_TTL}
 
 
 @route("POST", "/api/prompts/decide", "operator")
@@ -330,6 +331,48 @@ def _decide(app, r, pid):
     d = r.body.get("duration")
     return app.mgr.prompts.decide(int(pid), str(r.body.get("action", "")), r.user.login,
                                   None if d is None else float(d), bool(r.body.get("blacklist")))
+
+
+# ---------- единые решения (этап 20) ----------
+@route("GET", "/api/verdicts")
+def _verdicts(app, r):
+    return app.panel.verdicts(r.q("kind"), r.q("action"))
+
+
+@route("POST", "/api/verdicts", "operator")
+def _verdict_put(app, r):
+    try:
+        return app.panel.verdict_put(r.body, r.user.login, r.user.role)
+    except PermissionError as e:
+        raise HttpError(403, str(e)) from None
+
+
+@route("POST", "/api/verdicts/many", "operator")
+def _verdict_many(app, r):
+    return app.panel.verdict_many(r.body, r.user.login, r.user.role)
+
+
+@route("DELETE", r"/api/verdicts/(\d+)", "operator")
+def _verdict_del(app, r, vid):
+    try:
+        return app.panel.verdict_del(int(vid), r.user.login, r.user.role)
+    except PermissionError as e:
+        raise HttpError(403, str(e)) from None
+
+
+@route("GET", "/api/settings/timeout")
+def _timeout_get(app, r):
+    return app.panel.timeout_options()
+
+
+@route("POST", "/api/settings/timeout", "admin")
+def _timeout_set(app, r):
+    return app.panel.set_timeout_options(r.body, r.user.login)
+
+
+@route("GET", "/api/apps/installed")
+def _apps_installed(app, r):
+    return app.panel.apps_installed(r.q("q"))
 
 
 @route("GET", "/api/decisions")
@@ -525,6 +568,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _login(self, body: dict) -> None:
         s = self.app.auth.login(str(body.get("login", "")), str(body.get("password", "")))
+        if s.role == "admin":                 # этап 20: адрес администратора не блокируется автоматически
+            try:
+                self.app.mgr.verdicts.note_admin_login(self.client_address[0])
+            except Exception:                 # noqa: BLE001 — вход важнее
+                pass
         self._json(200, {"login": s.login, "role": s.role},
                    {"Set-Cookie": self._cookie(s.token, int(s.expires - time.time()))})
 

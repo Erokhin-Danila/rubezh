@@ -1,9 +1,10 @@
 """Сайты (этап 18): фильтр по доменным именам — DNS, TLS SNI, HTTP Host.
 
-Вкладки: «Посещения» — какие имена сайтов видела служба, к какой категории они относятся и что с ними делает фильтр;
-«Исключения» — решения администратора по имени (с поддоменами); «Списки» — источники списков опасных сайтов
-и «Защищаемые имена» организации. Незнакомые подозрительные сайты обрабатываются по общему режиму работы
-(обучение / интерактивный / строгий). Содержимое и адрес страницы не расшифровываются — виден только домен."""
+Вкладки: «Посещения» — какие имена сайтов видела служба, к какой категории они относятся, что с ними делает фильтр
+и какое по ним решение (разрешён / запрещён / по режиму работы; сайты с решением, но без посещений, тоже в списке);
+«Списки» — источники списков опасных сайтов и «Защищаемые имена» организации. Оператору по сайтам вопросов нет:
+в интерактивном режиме подозрительный сайт сразу запрещается, ложное срабатывание администратор разрешает здесь.
+Содержимое и адрес страницы не расшифровываются — виден только домен."""
 from __future__ import annotations
 
 import html
@@ -15,7 +16,7 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QF
 
 from .. import fmt, worker
 from ..theme import COLORS
-from ..widgets import Cell, DataTable, DecisionsBox, Segmented, button, card, hbox, label, scrollable, set_variant
+from ..widgets import Cell, DataTable, Segmented, button, card, hbox, label, scrollable, set_variant
 from .base import Page
 
 MAX_IMPORT = 20 * 1024 * 1024                    # предел размера своего списка (как на сервере)
@@ -23,7 +24,8 @@ MAX_IMPORT = 20 * 1024 * 1024                    # предел размера �
 # как режим работы обходится с подозрительными сайтами (опасные из списков блокируются всегда)
 MODE_SITES = {
     "learning": "Режим «Обучение»: опасные сайты блокируются, подозрительные пропускаются и записываются в журнал",
-    "interactive": "Режим «Интерактивный»: опасные сайты блокируются, о подозрительных спрашивается оператор",
+    "interactive": "Режим «Интерактивный»: опасные и подозрительные сайты сразу блокируются (запросов оператору нет), "
+                   "запись — в журнале; ложное срабатывание администратор разрешает в таблице",
     "strict": "Режим «Строгий»: опасные и подозрительные сайты блокируются",
 }
 # категория имени: (значок и подпись, цвет); обычные сайты — без выделения
@@ -31,19 +33,18 @@ CAT = {
     "listed": ("■ опасный", "danger"),
     "suspicious": ("▲ подозрительный", "drop"),
     "doh": ("● сервер DoH", "muted"),
-    "exception": ("◆ исключение", "ok"),
+    "exception": ("◆ есть решение", "ok"),
     "normal": ("обычный", None),
 }
 # что делает фильтр: подпись и цвет
 VERDICT_SITE = {
     "allow": ("● разрешён", "ok"),
     "block": ("■ блокируется", "drop"),
-    "ask": ("◆ спросить оператора", "ask"),
     "allow+log": ("▲ обучение: пропуск + журнал", "warn"),
 }
-ACTION_RU = {"allow": "разрешить", "deny": "запретить", "ask": "по режиму работы"}
-ACTION_DONE = {"allow": "разрешён", "deny": "запрещён", "ask": "по режиму работы"}
-ACTION_COLOR = {"allow": "ok", "deny": "drop", "ask": "ask"}
+ACTION_DONE = {"allow": "разрешены", "deny": "запрещены", "mode": "по режиму работы"}
+# решение по сайту: подпись и цвет (нет решения — сайт обрабатывается по режиму работы)
+DECISION = {"allow": ("● разрешён", "ok"), "deny": ("■ запрещён", "drop"), None: ("○ по режиму работы", "muted")}
 FMT_RU = {"domains": "домены", "hosts": "hosts", "urls": "адреса (URL)"}
 FMT_LONG = {"domains": "домены — по одному в строке", "hosts": "hosts — «0.0.0.0 имя»",
             "urls": "адреса (URL) — берётся имя сайта"}
@@ -62,14 +63,32 @@ def cat_cell(d: dict) -> Cell:
 
 
 def verdict_label(d: dict) -> tuple[str, str]:
-    """Итог для сайта из /api/domains: (текст, цвет). Исключение и решение оператора указываются явно."""
-    text, col = VERDICT_SITE.get(d.get("verdict"), ("—", "muted"))
-    ex, dec = d.get("exception"), d.get("decision")
+    """Итог для сайта из /api/domains: (текст, цвет) — что делает фильтр."""
+    return VERDICT_SITE.get(d.get("verdict"), ("—", "muted"))
+
+
+def decision_cell(d: dict) -> Cell:
+    """Решение по сайту: разрешён / запрещён / по режиму работы (решения нет)."""
+    ex = d.get("exception")
+    text, col = DECISION.get(ex.get("action") if ex else None, DECISION[None])
+    tip = ""
     if ex:
-        return f"исключение: {ACTION_DONE.get(ex.get('action'), ex.get('action'))}", col
-    if dec and d.get("cat") not in ("listed", "doh") and d.get("verdict") in ("allow", "block"):
-        return f"решение оператора: {'разрешён' if dec == 'accept' else 'запрещён'}", col
-    return text, col
+        tip = f"Решение по «{ex.get('name')}» и всем поддоменам"
+    return Cell(text, color=COLORS[col], tip=tip)
+
+
+def with_decisions(visits: list[dict], exceptions: list[dict]) -> list[dict]:
+    """Список сайтов: посещения плюс сайты, по которым есть решение, но посещений не было."""
+    out = list(visits)
+    for e in exceptions:
+        n = str(e.get("name"))
+        if any(str(v.get("name")) == n or str(v.get("name")).endswith("." + n) for v in visits):
+            continue
+        out.append({"name": n, "registrable": n, "cat": "exception", "cat_text": "есть решение", "reason": "",
+                    "clients": [], "n": 0, "denied": 0, "last": e.get("created"),
+                    "verdict": "allow" if e.get("action") == "allow" else "block", "exception": dict(e),
+                    "visited": False})
+    return out
 
 
 def client_short(c: str) -> str:
@@ -131,13 +150,46 @@ class SourceDialog(QDialog):
         return self.name.text().strip(), self.url.text().strip(), self.fmt.currentData()
 
 
+class AddSiteDialog(QDialog):
+    """«Добавить сайт…»: имя (действует и на поддомены) и решение — разрешить или запретить."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Добавить сайт")
+        self.setMinimumWidth(460)
+        lay = QVBoxLayout(self)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("Имя сайта, например example.com")
+        self.action = QComboBox()
+        self.action.addItem("запретить", "deny")
+        self.action.addItem("разрешить", "allow")
+        form = QFormLayout()
+        form.addRow("Сайт", self.name)
+        form.addRow("Решение", self.action)
+        lay.addLayout(form)
+        lay.addWidget(label("Решение действует на имя и все его поддомены: example.com — и www.example.com. "
+                            "«Запретить» заносит сайт в чёрный список и в правила, «Разрешить» — снимает "
+                            "блокировку по спискам и режиму работы.", "small", wrap=True))
+        self.bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.bb.accepted.connect(self.accept)
+        self.bb.rejected.connect(self.reject)
+        lay.addWidget(self.bb)
+        self.name.textChanged.connect(lambda _: self.check())
+        self.check()
+
+    def check(self) -> None:
+        self.bb.button(QDialogButtonBox.StandardButton.Ok).setEnabled(bool(self.name.text().strip()))
+
+    def value(self) -> tuple[str, str]:
+        return self.name.text().strip(), self.action.currentData()
+
+
 class SitesPage(Page):
     title = "Сайты"
 
     def __init__(self, win):
         super().__init__(win)
         self.data: dict | None = None
-        self.decs: list[dict] = []                   # решения оператора по сайтам (kind=domain)
         self.check_result: dict | None = None
         body = QWidget()
         col = QVBoxLayout(body)
@@ -189,66 +241,44 @@ class SitesPage(Page):
         top.addWidget(label(HELP, "small", wrap=True))
         col.addWidget(card(top, spacing=8))
 
-        self.view = Segmented([("visits", "Посещения"), ("ex", "Исключения"), ("lists", "Списки")])
-        self.view.changed.connect(lambda k: (self.stack.setCurrentIndex(["visits", "ex", "lists"].index(k)),
+        self.view = Segmented([("visits", "Посещения"), ("lists", "Списки")])
+        self.view.changed.connect(lambda k: (self.stack.setCurrentIndex(["visits", "lists"].index(k)),
                                              self.render()))
-        self.filter = Segmented([("all", "Все"), ("bad", "Опасные и подозрительные"), ("denied", "С отказами")])
+        self.filter = Segmented([("all", "Все"), ("bad", "Опасные и подозрительные"), ("denied", "С отказами"),
+                                 ("decided", "С решением")])
         self.filter.changed.connect(lambda _: self.render())
         self.search = QLineEdit()
         self.search.setPlaceholderText("Имя сайта или причина")
         self.search.setClearButtonEnabled(True)
         self.search.setMinimumWidth(240)
         self.search.textChanged.connect(lambda _: self.render())
-        col.addLayout(hbox(self.view, None, self.filter, self.search))
+        self.b_add = button("Добавить сайт…", on_click=self.add_site)
+        col.addLayout(hbox(self.view, self.search, self.b_add))       # в две строки: окно 1280 не расширяется
+        col.addLayout(hbox(self.filter, None))
         self.stack = QStackedWidget()
         col.addWidget(self.stack)
 
-        # посещения
+        # посещения и решения: одна таблица
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 0, 0, 0)
-        self.table = DataTable(["Сайт", "Категория", "Причина", "Кто", "Всего / отказов", "Последнее", "Итог"],
-                               [180, 150, None, 125, 115, 105, 175], "Сайтов пока не было. Имена появятся, когда "
-                               "программы начнут открывать сайты.")
+        v.addWidget(label("Решение действует на имя и все его поддомены (gogle.com — и www.gogle.com) и важнее списков "
+                          "и режима работы. «Запретить» заносит сайт в чёрный список и в правила; удаление в любом "
+                          "месте снимает запрет везде. «По режиму работы» снимает решение.", "small", wrap=True))
+        self.table = DataTable(["Сайт", "Категория", "Причина", "Кто", "Всего / отказов", "Последнее", "Итог",
+                                "Решение"], [165, 125, None, 105, 100, 95, 120, 135],
+                               "Сайтов пока не было. Имена появятся, когда программы начнут открывать сайты.",
+                               multi=True)
         self.table.setMinimumHeight(320)
         self.table.itemSelectionChanged.connect(self.update_buttons)
         box = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
         box.layout().addWidget(self.table)
         v.addWidget(box)
-        self.b_allow = button("Разрешить", "ok", on_click=lambda: self.one("allow"))
-        self.b_deny = button("Запретить", "drop", on_click=lambda: self.one("deny"))
-        self.b_ask = button("По режиму работы", on_click=lambda: self.one("ask"))
-        self.b_forget = button("Забыть решение по запросу", on_click=self.forget)
-        v.addLayout(hbox(label("Выбранный сайт:", "small"), self.b_allow, self.b_deny, self.b_ask, None,
-                         self.b_forget))
-        self.stack.addWidget(w)
-
-        # исключения
-        w = QWidget()
-        v = QVBoxLayout(w)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.addWidget(label("Исключение действует на имя и все его поддомены (gogle.com — и www.gogle.com). Оно важнее "
-                          "списков и режима работы. «По режиму работы» снимает доверие: сайт обрабатывается как "
-                          "незнакомый.", "small", wrap=True))
-        self.ex = DataTable(["Имя", "Действие", "Кто", "Когда"], [None, 160, 140, 140], "Исключений нет.", mono=(0,))
-        self.ex.setMinimumHeight(260)
-        self.ex.itemSelectionChanged.connect(self.update_buttons)
-        box = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
-        box.layout().addWidget(self.ex)
-        v.addWidget(box)
-        self.ex_name = QLineEdit()
-        self.ex_name.setPlaceholderText("Имя сайта, например example.com")
-        self.ex_act = QComboBox()
-        for k in ("allow", "deny", "ask"):
-            self.ex_act.addItem(ACTION_RU[k], k)
-        self.ex_add = button("Добавить", "primary", on_click=self.ex_do_add)
-        self.ex_name.returnPressed.connect(self.ex_do_add)
-        self.b_exdel = button("Удалить исключение", "drop", on_click=self.ex_del)
-        v.addLayout(hbox(self.ex_name, self.ex_act, self.ex_add, None, self.b_exdel))
-        self.dec = DecisionsBox("Решения оператора по сайтам", "Ответы на запросы; исключения выше — политика "
-                                "администратора.", "Сайт", "Решений оператора по сайтам нет.", self.dec_forget)
-        self.dec.table.itemSelectionChanged.connect(self.update_buttons)
-        v.addWidget(self.dec)
+        self.sel_label = label("", "small")
+        self.b_allow = button("Разрешить", "ok", on_click=lambda: self.apply("allow"))
+        self.b_deny = button("Запретить", "drop", on_click=lambda: self.apply("deny"))
+        self.b_mode = button("По режиму работы", on_click=lambda: self.apply("mode"))
+        v.addLayout(hbox(self.sel_label, None, self.b_allow, self.b_deny, self.b_mode))
         self.stack.addWidget(w)
 
         # списки и защищаемые имена
@@ -297,25 +327,24 @@ class SitesPage(Page):
         return "Фильтр сайтов по доменным именам: DNS, TLS SNI, HTTP Host"
 
     def refresh(self) -> None:
-        c = self.client
-        self.load(lambda: (c.sites(), c.decisions(kind="domain")), self.on_data)
+        self.load(self.client.sites, self.on_data)
 
-    def on_data(self, res) -> None:
-        r, d = res
+    def on_data(self, r) -> None:
         self.data = r
-        self.decs = d.get("decisions") or []
         self.render()
 
     # ---------- данные ----------
     def visits(self) -> list[dict]:
-        return (self.data or {}).get("domains") or []
+        """Все сайты таблицы: посещения и сайты с решением, но без посещений."""
+        d = self.data or {}
+        return with_decisions(d.get("domains") or [], d.get("exceptions") or [])
 
     def sources(self) -> list[dict]:
         return ((self.data or {}).get("lists") or {}).get("sources") or []
 
-    def selected(self) -> dict | None:
-        key = self.table.selected_key()
-        return next((d for d in self.visits() if d.get("name") == key), None) if key else None
+    def selected_sites(self) -> list[dict]:
+        keys = set(self.table.selected_keys())
+        return [d for d in self.visits() if d.get("name") in keys]
 
     # ---------- отрисовка ----------
     def render(self) -> None:
@@ -348,8 +377,7 @@ class SitesPage(Page):
         self.upd_btn.setToolTip("" if admin else self.denied_tip())
         c = d.get("counters") or {}
         self.counters.setText(f"Распознано имён: {fmt.fmt_num(c.get('seen'))} · заблокировано: "
-                              f"{fmt.fmt_num(c.get('blocked'))} · ожидают решения: {fmt.fmt_num(c.get('waiting'))} · "
-                              f"отклонено QUIC: {fmt.fmt_num(c.get('quic'))} · заблокировано за сутки: "
+                              f"{fmt.fmt_num(c.get('blocked'))} · отклонено QUIC: {fmt.fmt_num(c.get('quic'))} · заблокировано за сутки: "
                               f"{fmt.fmt_num(d.get('blocked24h'))}")
         for chk, key in ((self.noquic, "noquic"), (self.nodoh, "nodoh")):
             chk.blockSignals(True)
@@ -363,16 +391,15 @@ class SitesPage(Page):
         # вкладки
         self.filter.setVisible(self.view.value == "visits")
         self.search.setVisible(self.view.value == "visits")
+        self.b_add.setVisible(self.view.value == "visits")
         self.render_visits()
-        self.render_ex()
-        self.dec.set_items(self.decs)
         self.render_lists()
         self.update_buttons()
 
     def render_visits(self) -> None:
         allv, f = self.visits(), self.filter.value
         pick = {"all": lambda x: True, "bad": lambda x: x.get("cat") in ("listed", "suspicious"),
-                "denied": lambda x: (x.get("denied") or 0) > 0}
+                "denied": lambda x: (x.get("denied") or 0) > 0, "decided": lambda x: bool(x.get("exception"))}
         self.filter.set_counts({k: sum(map(fn, allv)) for k, fn in pick.items()})
         q = self.search.text().strip().lower()
         rows = [x for x in allv if pick[f](x) and (not q or q in f"{x.get('name')} {x.get('reason') or ''}".lower())]
@@ -386,7 +413,7 @@ class SitesPage(Page):
                         Cell(f"{fmt.fmt_num(x.get('n'))} / {fmt.fmt_num(denied)}", right=True,
                              color=COLORS["drop"] if denied else None),
                         Cell(fmt.fmt_dt(x.get("last")), color=COLORS["muted"]),
-                        Cell(vt, color=COLORS.get(vc), tip=self.verdict_tip(x))])
+                        Cell(vt, color=COLORS.get(vc), tip=self.verdict_tip(x)), decision_cell(x)])
         self.table.set_rows(out, [x.get("name") for x in rows])
 
     @staticmethod
@@ -404,17 +431,7 @@ class SitesPage(Page):
 
     @staticmethod
     def verdict_tip(x: dict) -> str:
-        ex = x.get("exception")
-        if ex:
-            return f"исключение «{ex.get('name')}»: {ACTION_RU.get(ex.get('action'), ex.get('action'))}"
         return VERDICT_SITE.get(x.get("verdict"), ("", ""))[0].lstrip("●■◆▲ ")
-
-    def render_ex(self) -> None:
-        ex = (self.data or {}).get("exceptions") or []
-        self.ex.set_rows([[Cell(e["name"], mono=True),
-                           Cell(ACTION_RU.get(e["action"], e["action"]),
-                                color=COLORS[ACTION_COLOR.get(e["action"], "ask")]),
-                           e.get("who") or "", fmt.fmt_dt(e.get("created"))] for e in ex], [e["id"] for e in ex])
 
     def render_lists(self) -> None:
         d = self.data or {}
@@ -446,20 +463,16 @@ class SitesPage(Page):
 
     def update_buttons(self) -> None:
         admin, tip = self.allowed("mode"), self.denied_tip()
-        x = self.selected()
-        reg = (x.get("registrable") or x.get("name")) if x else ""
-        for b, what in ((self.b_allow, "разрешить"), (self.b_deny, "запретить"), (self.b_ask, "по режиму работы")):
-            b.setEnabled(admin and x is not None)
-            b.setToolTip(tip if not admin else
-                         (f"Исключение для {reg} и всех его поддоменов: {what}" if x else "Выберите сайт в таблице"))
-        self.b_forget.setEnabled(self.allowed("ops") and bool(x and x.get("decision_id")))
-        self.b_forget.setToolTip("" if self.allowed("ops") else tip)
-        self.b_exdel.setEnabled(admin and self.ex.selected_key() is not None)
-        self.dec.btn.setEnabled(self.allowed("ops") and self.dec.selected_key() is not None)
-        self.dec.btn.setToolTip("" if self.allowed("ops") else tip)
-        self.ex_add.setEnabled(admin)
-        self.ex_name.setEnabled(admin)
-        self.ex_act.setEnabled(admin)
+        ops = self.allowed("ops")
+        sel = self.selected_sites()
+        n = len(sel)
+        self.sel_label.setText(f"Выделено: {n}" if n else "Выделите сайты в таблице (Ctrl, Shift — несколько)")
+        for b, what in ((self.b_allow, "разрешить"), (self.b_deny, "запретить"), (self.b_mode, "по режиму работы")):
+            b.setEnabled(ops and n > 0)
+            b.setToolTip(tip if not ops else
+                         (f"Решение для имени и всех его поддоменов: {what}" if n else "Выберите сайты в таблице"))
+        self.b_add.setEnabled(ops)
+        self.b_add.setToolTip("" if ops else tip)
         s = next((s for s in self.sources() if s["id"] == self.src.selected_key()), None)
         self.b_srcdel.setEnabled(admin and s is not None and not s.get("builtin"))
         self.b_srcdel.setToolTip("Встроенные списки удалить нельзя — только выключить" if s and s.get("builtin") else "")
@@ -468,7 +481,7 @@ class SitesPage(Page):
         self.prot_in.setEnabled(admin)
         self.b_protdel.setEnabled(admin and self.prot.selected_key() is not None)
         if not admin:
-            for b in (self.b_srcadd, self.b_import, self.prot_add, self.ex_add):
+            for b in (self.b_srcadd, self.b_import, self.prot_add):
                 b.setToolTip(tip)
 
     # ---------- действия ----------
@@ -515,39 +528,34 @@ class SitesPage(Page):
         self.check_res.setText(out)
         self.check_res.show()
 
-    def one(self, action: str) -> None:
-        x = self.selected()
-        if not x:
+    def apply(self, action: str) -> None:
+        """Решение для выделенных сайтов: POST /api/verdicts/many, объект — основной домен (с поддоменами)."""
+        sel = self.selected_sites()
+        if not sel:
             return
-        reg = x.get("registrable") or x["name"]
-        self.act(lambda: self.client.site_trust(reg, action), f"{reg} и поддомены: {ACTION_DONE[action]}")
+        regs = list(dict.fromkeys(x.get("registrable") or x["name"] for x in sel))
+        items = [{"kind": "site", "object": r} for r in regs]
 
-    def forget(self) -> None:
-        x = self.selected()
-        if not x or not x.get("decision_id"):
-            return
-        did = x["decision_id"]
-        if QMessageBox.question(self, "Забыть решение", "Забыть решение по запросу? Дальше действуют списки, "
-                                "исключения и режим работы.") != QMessageBox.StandardButton.Yes:
-            return
-        self.act(lambda: self.client.forget(did), "Решение забыто")
+        def done(res):
+            errs = (res or {}).get("errors") or []
+            n = len((res or {}).get("done") or [])
+            if errs:
+                self.win.notify(f"Сайтов: {n}, ошибок: {len(errs)} — {errs[0].get('error') or 'ошибка'}",
+                                "err" if not n else "ok")
+            else:
+                self.win.notify(f"Сайты и поддомены — {ACTION_DONE[action]}: {n}", "ok")
 
-    def dec_forget(self) -> None:
-        self.forget_decision(self.dec.selected_key(), "Забыть решение", "Забыть решение оператора по сайту? "
-                             "Дальше действуют списки, исключения и режим работы.", "Решение забыто")
+        self.act(lambda: self.client.verdict_many(action, items), "", done)
 
-    def ex_do_add(self) -> None:
-        name, action = self.ex_name.text().strip(), self.ex_act.currentData()
-        if not name or not self.allowed("mode"):
+    def add_site(self) -> None:
+        if not self.allowed("ops"):
             return
-        self.act(lambda: self.client.site_trust(name, action), f"{name} и поддомены: {ACTION_DONE[action]}",
-                 lambda _: self.ex_name.clear())
-
-    def ex_del(self) -> None:
-        eid = self.ex.selected_key()
-        if eid is None:
+        dlg = AddSiteDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        self.act(lambda: self.client.site_trust_del(eid), "Исключение удалено")
+        name, action = dlg.value()
+        self.act(lambda: self.client.verdict_put("site", name, action),
+                 f"{name} и поддомены: {'разрешены' if action == 'allow' else 'запрещены'}")
 
     def src_click(self, row: int, col: int) -> None:
         if col != 0 or not self.allowed("mode") or row >= len(self.src.keys):

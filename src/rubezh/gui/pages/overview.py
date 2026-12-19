@@ -352,7 +352,7 @@ class OverviewPage(Page):
         self.sites_value.setVisible(on)
         if on:
             self.sites_value.setText(fmt.fmt_num(dm.get("blocked")))
-            self.sites_text.setText(f"заблокировано · ожидают решения: {fmt.fmt_num(dm.get('waiting'))} · "
+            self.sites_text.setText(f"заблокировано · "
                                     f"распознано имён: {fmt.fmt_num(dm.get('seen'))} · отклонено QUIC: "
                                     f"{fmt.fmt_num(dm.get('quic'))}")
         else:

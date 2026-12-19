@@ -48,6 +48,7 @@ class Compiled:
     ruleset: ir.Ruleset
     early: EarlyConfig
     source: str
+    managed: str = ""             # этап 20: текст блока решений, слитого с правилами (Manager.compile)
 
 
 def default_ifindex(name: str) -> int:

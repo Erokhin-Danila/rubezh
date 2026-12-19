@@ -127,6 +127,7 @@ class Segmented(QWidget):
     def set_counts(self, counts: dict[str, int]) -> None:
         for k, b in self.buttons.items():
             b.setText(f"{self.items[k]}  {counts[k]}" if k in counts else self.items[k])
+            b.setMinimumWidth(b.fontMetrics().horizontalAdvance(b.text()) + 36)   # с числом текст тоже не обрезается
 
 
 # ---------- карточка режима работы ----------
@@ -197,6 +198,7 @@ class Cell:
     mono: bool = False
     right: bool = False
     tip: str = ""
+    bold: bool = False
 
 
 def verdict_cell(v, as_action: bool = False) -> Cell:
@@ -301,6 +303,16 @@ class DataTable(QTableWidget):
         self.setUpdatesEnabled(True)
         self.itemSelectionChanged.emit()
 
+    def update_cell(self, row: int, col: int, cell: "Cell") -> None:
+        """Заменить текст и цвет одной ячейки на месте: без перестройки таблицы, выделение и прокрутка целы."""
+        it = self.item(row, col)
+        if it is None or not self.keys:
+            return
+        it.setText(cell.text)
+        it.setForeground(QBrush(QColor(cell.color or COLORS["text"])))
+        if cell.tip:
+            it.setToolTip(cell.tip)
+
     def _item(self, col: int, cell) -> QTableWidgetItem:
         if not isinstance(cell, Cell):
             cell = Cell(str(cell), mono=col in self.mono_cols, right=col in self.right_cols)
@@ -309,6 +321,10 @@ class DataTable(QTableWidget):
             it.setForeground(QBrush(QColor(cell.color)))
         if cell.mono:
             it.setFont(mono_font())
+        if cell.bold:
+            f = it.font()
+            f.setBold(True)
+            it.setFont(f)
         if cell.tip:
             it.setToolTip(cell.tip)
         al = Qt.AlignmentFlag.AlignVCenter | (Qt.AlignmentFlag.AlignRight if cell.right else Qt.AlignmentFlag.AlignLeft)
@@ -326,16 +342,6 @@ def prompt_rows(p: dict) -> list[tuple[str, str]]:
         if value not in (None, ""):
             rows.append((name, str(value)))
 
-    if p.get("kind") == "domain":                     # сайт (этап 18): имя, основной домен, причина, кто обращается
-        add("Сайт", i.get("domain"))
-        if i.get("registrable") != i.get("domain"):
-            add("Основной домен", i.get("registrable"))
-        add("Причина", i.get("reason"))
-        add("Кто обращается", i.get("client"))
-        add("Адрес", fmt.addr(i["dst"], i.get("dport")) if i.get("dst") else "")
-        add("Протокол", i.get("proto"))
-        add("Имя получено из", fmt.via_text(i.get("via")))
-        return rows
     prog = i.get("comm") or ""
     add("Программа", prog)
     add("Путь", i.get("path"))
@@ -356,12 +362,20 @@ def prompt_rows(p: dict) -> list[tuple[str, str]]:
     return rows
 
 
-# ---------- решения оператора (вид, срок) и блок «решения по программам / сайтам» ----------
-DEC_KIND = {"input": "адрес и порт", "app": "программа", "domain": "сайт"}
+# ---------- решения (этап 20): вид, действие, срок ----------
+VERDICT_KIND = {"address": "адрес", "port": "адрес → порт", "app": "программа", "site": "сайт"}
+ACTION_MARK = {"allow": ("● разрешено", "ok"), "deny": ("■ запрещено", "drop"), "ask": ("◆ спросить", "ask")}
+ALERT_SEC = 30                                   # меньше стольких секунд до автоблокировки — красным
+
+
+def action_cell(action) -> Cell:
+    """Действие решения: ● разрешено / ■ запрещено / ◆ спросить."""
+    text, col = ACTION_MARK.get(action, (str(action or "—"), "muted"))
+    return Cell(text, color=COLORS[col])
 
 
 def dec_where(d: dict) -> str:
-    """Где видно решение (поле where службы): «Чёрный список → Порты / Приложения / Сайты», «Соединения» и т. д."""
+    """Где видно решение (поле where службы): «Чёрный список → Порты · Правила», «Соединения» и т. д."""
     return d.get("where") or "—"
 
 
@@ -369,9 +383,40 @@ def dec_until(d: dict) -> str:
     return fmt.fmt_dt(d["expires"]) if d.get("expires") else "бессрочно"
 
 
-def dec_object(d: dict) -> Cell:
-    """Объект решения: короткое описание, а в подсказке — полный заголовок запроса."""
-    return Cell(d.get("object") or d.get("title") or "", mono=True, tip=d.get("title") or "")
+def left_seconds(deadline, now: float) -> int:
+    """Сколько секунд осталось до автоблокировки (не меньше нуля, с округлением вверх)."""
+    return max(0, int((deadline or 0) - now + 0.999))
+
+
+def left_cell(deadline, now: float) -> Cell:
+    """Столбец «Осталось»: секунды, красным — когда осталось меньше 30 с."""
+    n = left_seconds(deadline, now)
+    return Cell(f"{n} с", mono=True, right=True, color=COLORS["drop"] if n < ALERT_SEC else None,
+                tip="Без решения запрос будет заблокирован автоматически")
+
+
+def ttl_text(ttl) -> str:
+    """Срок автоблокировки: 86400 → «на 24 ч», 604800 → «на 7 дней», 0 → «бессрочно»."""
+    ttl = int(ttl or 0)
+    if not ttl:
+        return "бессрочно"
+    if ttl % 86400 == 0 and ttl >= 2 * 86400:
+        return f"на {ttl // 86400} дн."
+    if ttl % 3600 == 0:
+        return f"на {ttl // 3600} ч"
+    return "на " + fmt.fmt_dur(ttl)
+
+
+def auto_note(tm: dict | None, ttl: int = 120) -> str:
+    """Пояснение над очередью: что будет с запросом без решения (по настройке службы)."""
+    tm = tm or {}
+    ttl = tm.get("prompt_ttl") or ttl
+    if tm.get("input") == "port":
+        inp = "входящее — запрет только порта"
+    else:
+        inp = f"входящее — адрес источника в чёрный список {ttl_text(tm.get('ttl', 86400))}"
+    return (f"Без решения через {ttl} с: {inp}; программа — запрет. Адреса администратора и своей подсети "
+            "блокируются только по порту. Настройка — в «Настройках».")
 
 
 def dec_done_text(res: dict, action: str, duration) -> str:
@@ -392,31 +437,3 @@ def decide_many_text(res: dict, action: str, duration, blacklist: bool = False) 
     if errors:
         text += f", ошибок: {len(errors)} — {errors[0].get('error') or 'ошибка'}"
     return text, ("err" if errors and not done else "ok")
-
-
-class DecisionsBox(QWidget):
-    """Решения оператора одного вида (программы или сайты): таблица и кнопка «Забыть решение»."""
-
-    def __init__(self, title: str, hint: str, obj_title: str, empty: str, on_forget=None):
-        super().__init__()
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
-        lay.addWidget(label(title, "h2"))
-        lay.addWidget(label(hint, "small", wrap=True))
-        self.table = DataTable([obj_title, "Вердикт", "Кто", "Когда", "До"], [None, 130, 130, 140, 150], empty,
-                               mono=(0,))
-        self.table.setMinimumHeight(150)
-        box = card(QVBoxLayout(), margins=(0, 0, 0, 0), spacing=0)
-        box.layout().addWidget(self.table)
-        lay.addWidget(box, 1)
-        self.btn = button("Забыть решение", on_click=on_forget)
-        lay.addLayout(hbox(label("Выберите строку:", "small"), self.btn, None))
-
-    def set_items(self, items: list[dict]) -> None:
-        self.table.set_rows([[dec_object(d), verdict_cell(d.get("verdict")), Cell(d.get("who") or "", mono=True),
-                              Cell(fmt.fmt_dt(d.get("created")), color=COLORS["muted"], mono=True), dec_until(d)]
-                             for d in items], [d["id"] for d in items])
-
-    def selected_key(self):
-        return self.table.selected_key()

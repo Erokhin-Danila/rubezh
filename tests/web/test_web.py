@@ -410,12 +410,13 @@ def test_prompts_blacklist_users(env):
     srv, mgr, a, fm, st = env
     now = time.time()
     st.db.execute("INSERT INTO prompts (created, last, akey, kind, title, info, status) "
-                  "VALUES (?, ?, ?, 'input', '10.0.0.5 → порт 22/tcp (input)', '{}', 'pending')",
+                  "VALUES (?, ?, ?, 'input', '10.0.0.5 → порт 22/tcp (input)', "
+                  "'{\"src\": \"10.0.0.5\", \"dport\": 22, \"proto\": \"tcp\"}', 'pending')",
                   (now, now, "01" + "00" * 31))
     c = Client(srv)
     c.login("oper", "oper-pass-1")
     st_, r = c.req("GET", "/api/prompts")
-    assert st_ == 200 and r["keep"] == 7 * 86400 and len(r["prompts"]) == 1
+    assert st_ == 200 and r["ttl"] == 120 and len(r["prompts"]) == 1
     pid = r["prompts"][0]["id"]
     assert c.req("POST", f"/api/prompts/{pid}", {"action": "allow", "blacklist": True})[0] == 400
     st_, r = c.req("POST", f"/api/prompts/{pid}", {"action": "allow", "duration": 0})
@@ -561,7 +562,7 @@ def test_domains_api(env, tmp_path):
     s, r = c.req("GET", "/api/domains")
     assert s == 200 and r["enabled"] is False and r["noquic"] and r["nodoh"] and len(r["lists"]["sources"]) == 4
     s, r = c.req("GET", "/api/domains/check?name=www.gogle.com")
-    assert s == 200 and r["cat"] == "suspicious" and "google.com" in r["reason"] and r["verdict"] == "ask"
+    assert s == 200 and r["cat"] == "suspicious" and "google.com" in r["reason"] and r["verdict"] == "block"
     assert c.req("GET", "/api/domains/check?name=a%20b")[0] == 400
     s, r = c.req("POST", "/api/domains/filter", {"enabled": True})
     assert s == 200 and fm.cfg.flags & maps.CFG_DOMAINS and st.get_setting("domains.enabled") == "1"
@@ -591,3 +592,39 @@ def test_domains_api(env, tmp_path):
     for path, body in (("/api/domains/filter", {"enabled": False}), ("/api/domains/trust", {"name": "a.ru",
                        "action": "deny"}), ("/api/domains/update", {}), ("/api/domains/import", {"text": "a.ru"})):
         assert o.req("POST", path, body)[0] == 403, path
+
+
+def test_verdicts_api(env):
+    """Этап 20: /api/verdicts — решения вручную, «по режиму работы», удаление, права; настройки истечения."""
+    srv, mgr, a, fm, st = env
+    o, ad, v = Client(srv), Client(srv), Client(srv)
+    o.login("oper", "oper-pass-1")
+    ad.login("admin", "admin-pass-1")
+    v.login("view", "view-pass-1")
+    assert v.req("POST", "/api/verdicts", {"kind": "address", "object": "203.0.113.9", "action": "deny"})[0] == 403
+    s, r = o.req("POST", "/api/verdicts", {"kind": "address", "object": "203.0.113.9", "action": "deny", "ttl": 3600})
+    assert s == 200 and r["object"] == "203.0.113.9/32" and r["where"] == "Чёрный список → Адреса"
+    assert o.req("POST", "/api/verdicts", {"kind": "app", "scope": "package", "object": "curl",
+                                           "action": "deny"})[0] == 403          # пакет — только администратор
+    s, r = ad.req("POST", "/api/verdicts", {"kind": "app", "scope": "package", "object": "curl", "action": "deny"})
+    assert s == 200
+    assert o.req("DELETE", f"/api/verdicts/{r['id']}")[0] == 403
+    s, many = o.req("POST", "/api/verdicts/many", {"action": "deny", "items": [
+        {"kind": "site", "object": "a.example"}, {"kind": "site", "object": "b.example"}, {"kind": "site", "object": ""}]})
+    assert s == 200 and len(many["done"]) == 2 and len(many["errors"]) == 1
+    s, r = o.req("POST", "/api/verdicts", {"kind": "site", "object": "a.example", "action": "mode"})
+    assert s == 200 and r["deleted"]
+    lst = o.req("GET", "/api/verdicts?action=deny")[1]["verdicts"]
+    assert {x["kind"] for x in lst} == {"address", "app", "site"}
+    bl = o.req("GET", "/api/blacklist")[1]
+    assert [x["object"] for x in bl["sites"]] == ["b.example"] and bl["apps"][0]["src"] == "admin"
+    s, t = o.req("GET", "/api/settings/timeout")
+    assert s == 200 and t["input"] == "blacklist" and t["ttl"] == 86400 and t["prompt_ttl"] == 120
+    assert o.req("POST", "/api/settings/timeout", {"input": "port"})[0] == 403
+    s, t = ad.req("POST", "/api/settings/timeout", {"input": "port", "ttl": 0, "protect": ["192.0.2.0/24"]})
+    assert s == 200 and t["input"] == "port" and t["ttl"] == 0 and t["protect"] == ["192.0.2.0/24"]
+    assert ad.req("POST", "/api/settings/timeout", {"protect": ["не-адрес"]})[0] == 400
+    assert any(x["net"].startswith("127.0.0.1") or x["why"].startswith("адрес") for x in t["auto"]), \
+        "адрес входа администратора — в автоматическом списке"
+    s, r = o.req("GET", "/api/rules")
+    assert s == 200 and "managed" in r

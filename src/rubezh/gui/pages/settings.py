@@ -1,6 +1,7 @@
 """Настройки: режим работы, узел, экспорт в SIEM, интерфейсы, пользователи и журнал аудита."""
 from __future__ import annotations
 
+import ipaddress
 import os
 import shutil
 
@@ -9,6 +10,7 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLi
                              QVBoxLayout, QWidget)
 
 from .. import fmt
+from ..client import ApiError
 from ..theme import COLORS
 from ..widgets import Cell, DataTable, ModeCard, button, card, clear_layout, hbox, label, scrollable, set_variant
 from .base import Page
@@ -51,6 +53,8 @@ class InfoGrid(QWidget):
 
 
 MODE_RU = {"driver": "в драйвере", "generic": "общий", "offload": "в карте"}
+TM_INPUT = [("blacklist", "адрес источника — в чёрный список"), ("port", "только порт")]
+TM_TTL = [("24 часа", 86400), ("7 дней", 604800), ("бессрочно", 0)]
 
 AUTOSTART_SRC = "/usr/share/rubezh/gui/rubezh-tray.desktop"
 AUTOSTART_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
@@ -92,6 +96,7 @@ class SettingsPage(Page):
     def __init__(self, win):
         super().__init__(win)
         self.users: list[dict] | None = None
+        self.timeout: dict | None = None
         self.xdp_rows: dict[str, dict] = {}
         self.audit: list[dict] = []
         body = QWidget()
@@ -151,13 +156,63 @@ class SettingsPage(Page):
         app = QVBoxLayout()
         app.addWidget(label("Приложение", "h2"))
         self.autostart = QCheckBox("Запускать значок «Рубежа» в трее при входе в систему "
-                                   "(всплывающие запросы «Разрешить / Запретить»)")
+                                   "(в подсказке — число запросов, ожидающих решения)")
         self.autostart.setChecked(autostart_enabled())
         self.autostart.toggled.connect(self.set_autostart)
         app.addWidget(self.autostart)
         app.addWidget(label(f"Ярлык: {AUTOSTART_FILE}. Действует только для вашей учётной записи Ubuntu.",
                             "small", wrap=True))
         col.addWidget(card(app, spacing=8))
+
+        # нет решения за 120 с: автоблокировка запросов (этап 20)
+        tm = QVBoxLayout()
+        self.tm_title = label("Нет решения за 120 с", "h2")
+        tm.addWidget(self.tm_title)
+        tm.addWidget(label("Запрос ждёт решения оператора 120 с. Если решения нет, служба блокирует сама — "
+                           "иначе соединение зависло бы навсегда. Запрос и результат видны в «Запросах».",
+                           "small", wrap=True))
+        self.tm_input, self.tm_ttl = QComboBox(), QComboBox()
+        for key, text in TM_INPUT:
+            self.tm_input.addItem(text, key)
+        for text, sec in TM_TTL:
+            self.tm_ttl.addItem(text, sec)
+        self.tm_input.activated.connect(lambda _: self.tm_save(input=self.tm_input.currentData()))
+        self.tm_ttl.activated.connect(lambda _: self.tm_save(ttl=self.tm_ttl.currentData()))
+        form = QHBoxLayout()
+        form.setSpacing(10)
+        for title, w in (("Действие для входящих соединений", self.tm_input), ("Срок автоблокировки", self.tm_ttl)):
+            c = QVBoxLayout()
+            c.setSpacing(3)
+            c.addWidget(label(title, "small"))
+            c.addWidget(w)
+            form.addLayout(c, 1)
+        tm.addLayout(form)
+        tm.addWidget(label("Программа без решения запрещается (по пути к файлу).", "small"))
+        tm.addWidget(label("Никогда не блокировать автоматически", "h3"))
+        tm.addWidget(label("Злоумышленник может прислать пакет с подделанным адресом — например, адресом "
+                           "администратора, — и без ответа заблокировался бы сам администратор. Для адресов из этого "
+                           "списка по истечении 120 с запрещается только порт, а в журнал аудита пишется "
+                           "предупреждение.", "small", wrap=True))
+        self.tm_protect = DataTable(["Свои адреса и подсети"], [None], "Своих адресов нет.", mono=(0,))
+        self.tm_protect.setMinimumHeight(110)
+        self.tm_protect.setMaximumHeight(150)
+        self.tm_protect.itemSelectionChanged.connect(self.update_tm_buttons)
+        tm.addWidget(self.tm_protect)
+        self.tm_net = QLineEdit()
+        self.tm_net.setPlaceholderText("192.0.2.10 или 192.0.2.0/24")
+        self.tm_net.returnPressed.connect(self.tm_add)
+        self.tm_add_btn = button("Добавить", "primary", on_click=self.tm_add)
+        self.tm_del_btn = button("Удалить", on_click=self.tm_del)
+        tm.addLayout(hbox(self.tm_net, self.tm_add_btn, self.tm_del_btn))
+        self.tm_auto = QCheckBox("Автоматически: адреса входа администраторов и своя подсеть (LAN)")
+        self.tm_auto.clicked.connect(lambda on: self.tm_save(protect_auto=bool(on)))
+        tm.addWidget(self.tm_auto)
+        self.tm_auto_list = label("", "small", mono=True, wrap=True)
+        self.tm_auto_list.setContentsMargins(26, 0, 0, 0)
+        tm.addWidget(self.tm_auto_list)
+        self.tm_note = label("Менять эти настройки может только администратор.", "small")
+        tm.addWidget(self.tm_note)
+        col.addWidget(card(tm, spacing=8))
 
         # интерфейсы
         ifs = QVBoxLayout()
@@ -251,13 +306,24 @@ class SettingsPage(Page):
 
     def refresh(self) -> None:
         c, admin = self.client, self.allowed("users")
-        self.load(lambda: (c.audit(100), c.users() if admin else None), self.on_data)
+
+        def fetch():
+            try:
+                tm = c.timeout_get()
+            except ApiError:
+                tm = None
+            return c.audit(100), c.users() if admin else None, tm
+
+        self.load(fetch, self.on_data)
 
     def on_data(self, res) -> None:
-        audit, users = res
+        audit, users, tm = res
         self.audit = audit.get("audit") or []
         self.users = users.get("users") or [] if users else None
+        if tm is not None:
+            self.timeout = tm
         self.render_lists()
+        self.render_timeout()
 
     def on_status(self) -> None:
         self.render_status()
@@ -351,6 +417,67 @@ class SettingsPage(Page):
               Cell(str(a.get("details") or ""), mono=True)]
              for a in sorted(self.audit, key=lambda a: -(a.get("id") or 0))])
         self.update_buttons()
+
+    # ---------- нет решения за 120 с (этап 20) ----------
+    def render_timeout(self) -> None:
+        tm, admin = self.timeout or {}, self.allowed("mode")
+        sec = int(tm.get("prompt_ttl") or 120)
+        self.tm_title.setText(f"Нет решения за {sec} с")
+        for combo, key in ((self.tm_input, tm.get("input")), (self.tm_ttl, tm.get("ttl"))):
+            if key is None:
+                continue
+            i = combo.findData(key)
+            if i < 0 and combo is self.tm_ttl:                         # срок, которого нет в списке (из командной строки)
+                combo.addItem(fmt.fmt_dur(key), key)
+                i = combo.findData(key)
+            combo.blockSignals(True)
+            combo.setCurrentIndex(max(0, i))
+            combo.blockSignals(False)
+        protect = tm.get("protect") or []
+        self.tm_protect.set_rows([[Cell(n, mono=True)] for n in protect], list(protect))
+        self.tm_auto.blockSignals(True)
+        self.tm_auto.setChecked(bool(tm.get("protect_auto")))
+        self.tm_auto.blockSignals(False)
+        auto = tm.get("auto") or []
+        self.tm_auto_list.setText("\n".join(f"{a['net']} — {a['why']}" for a in auto) if auto else
+                                  "автоматических адресов пока нет")
+        self.tm_auto_list.setVisible(bool(tm.get("protect_auto")) or bool(auto))
+        self.tm_note.setVisible(not admin)
+        self.update_tm_buttons()
+
+    def update_tm_buttons(self) -> None:
+        admin = self.allowed("mode")
+        tip = "" if admin else self.denied_tip()
+        for w in (self.tm_input, self.tm_ttl, self.tm_net, self.tm_add_btn, self.tm_auto):
+            w.setEnabled(admin and self.timeout is not None)
+            w.setToolTip(tip)
+        self.tm_del_btn.setEnabled(admin and self.tm_protect.selected_key() is not None)
+        self.tm_del_btn.setToolTip(tip)
+
+    def tm_save(self, **fields) -> None:
+        def back(_=None):
+            self.render_timeout()
+        self.act(lambda: self.client.timeout_set(**fields), "Настройка сохранена",
+                 lambda res: (self.timeout.update(res) if self.timeout is not None and res else None), failed=back)
+
+    def tm_add(self) -> None:
+        text = self.tm_net.text().strip()
+        try:
+            net = str(ipaddress.ip_network(text, strict=False))
+        except ValueError:
+            self.win.notify("Укажите адрес IPv4/IPv6 или подсеть, например 192.0.2.0/24", "err")
+            return
+        protect = list((self.timeout or {}).get("protect") or [])
+        if net not in protect:
+            protect.append(net)
+        self.tm_net.clear()
+        self.tm_save(protect=protect)
+
+    def tm_del(self) -> None:
+        key = self.tm_protect.selected_key()
+        if key is None:
+            return
+        self.tm_save(protect=[n for n in (self.timeout or {}).get("protect") or [] if n != key])
 
     def update_buttons(self) -> None:
         key = self.users_table.selected_key()

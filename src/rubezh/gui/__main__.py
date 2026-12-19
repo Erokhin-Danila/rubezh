@@ -44,7 +44,7 @@ class Controller(QObject):
         elif not hidden:
             self.show_login()
         else:                                 # --tray без входа: только значок; «Открыть» в его меню — окно входа
-            self.tray.notify("Рубеж работает в трее", "Нажмите на значок, чтобы войти и разбирать запросы.")
+            self.tray.tray.setToolTip("Рубеж — нажмите на значок, чтобы войти")   # этап 20: без всплывающих уведомлений
 
     def show_login(self) -> None:
         if self.login is None:

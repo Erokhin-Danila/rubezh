@@ -98,9 +98,11 @@ def test_migration(tmp_path):
     p = str(tmp_path / "x.db")
     Store(p).close()
     st = Store(p)
-    assert st.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert st.db.execute("PRAGMA user_version").fetchone()[0] == 8
     assert {r[0] for r in st.db.execute("SELECT name FROM sqlite_master WHERE type='table'")} >= \
-        {"ruleset_versions", "audit", "events", "prompts", "decisions", "users"}
+        {"ruleset_versions", "audit", "events", "prompts", "verdicts", "users"}
+    assert {r[0] for r in st.db.execute("SELECT name FROM sqlite_master WHERE type='view'")} == \
+        {"decisions", "app_trust", "dom_trust", "blacklist"}
     with pytest.raises(sqlite3.IntegrityError):
         st.add_version("x", "s", "t", {}, 1, "bogus")
 
@@ -242,13 +244,104 @@ def test_prompts_app_and_restore(env):
     assert key not in fm.need("ask_dec") and pr.decisions() == []
 
 
-def test_prompt_expiry(env):
-    mgr, st, _ = env
-    mgr.prompts.on_event(ev())
-    st.db.execute("UPDATE prompts SET last = last - 1000")
-    assert mgr.prompts.expire() == 0 and len(mgr.prompts.pending()) == 1     # запрос ждёт решения, а не 2 мин
-    st.db.execute("UPDATE prompts SET last = last - 8 * 86400")
-    assert mgr.prompts.expire() == 1 and mgr.prompts.pending() == []
+def test_prompt_expiry(env, monkeypatch):
+    """Этап 20: нет решения за 120 с — адрес в чёрный список (срок из настроек); адрес из защищённых — только
+    порт и предупреждение; по настройке — только порт; программа — запрет."""
+    from rubezh import verdicts
+    monkeypatch.setattr(verdicts, "lan_subnets", lambda now=None: ["10.10.0.0/24"])
+    mgr, st, fm = env
+    pr, V = mgr.prompts, mgr.verdicts
+    pr.on_event(ev(src="203.0.113.7"))
+    assert pr.expire() == 0 and len(pr.pending()) == 1
+    assert 115 < pr.pending()[0]["deadline"] - time.time() <= 120
+    st.db.execute("UPDATE prompts SET created = created - 121")
+    assert pr.expire() == 1 and pr.pending() == []
+    v = V.find("address", "203.0.113.7/32")
+    assert v and v["origin"] == "auto" and v["who"] == "rubezhd" and 86000 < v["expires"] - time.time() <= 86400
+    assert [str(n) for n, _ in fm.bl] == ["203.0.113.7/32"]
+    assert "нет решения за 120 с" in mgr.blacklist_items()[0]["source"]
+    pr.on_event(ev(src="10.10.0.5"))                                   # своя подсеть — не блокировать автоматически
+    st.db.execute("UPDATE prompts SET created = created - 121")
+    pr.expire()
+    assert V.find("address", "10.10.0.5/32") is None and V.find("port", "10.10.0.5|tcp|22")["action"] == "deny"
+    assert st.db.execute("SELECT 1 FROM audit WHERE action LIKE 'ПРЕДУПРЕЖДЕНИЕ%'").fetchone()
+    V.set_timeout_options("admin", input_action="port", ttl=0)
+    pr.on_event(ev(src="198.51.100.9"))
+    st.db.execute("UPDATE prompts SET created = created - 121")
+    pr.expire()
+    v = V.find("port", "198.51.100.9|tcp|22")
+    assert v and v["expires"] is None and V.find("address", "198.51.100.9/32") is None
+    pr.on_event(ev(hook="connect", pid=0, uid=0, app_dev=1, app_ino=9, comm="nc", dst="1.2.3.4", dport=443))
+    st.db.execute("UPDATE prompts SET created = created - 121")
+    pr.expire()
+    assert [x for x in V.list(kind="app") if x["action"] == "deny" and x["origin"] == "auto"]
+
+
+def test_verdicts_link_everywhere(env):
+    """Этап 20: решение одно — удаление в любом разделе убирает его из таблицы, карты ядра и блока правил."""
+    mgr, st, fm = env
+    V = mgr.verdicts
+    mgr.apply_text("table inet rubezh { chain input { type filter hook input priority 0; policy accept; } }",
+                   "t.rbz", "admin")
+    n0 = len(st.history())
+    with V.batch("oper"):
+        a = V.put("address", "203.0.113.0/24", "deny", "oper", reason="скан")
+        s = V.put("site", "Evil.Example", "deny", "oper")
+        V.put("port", "198.51.100.1|tcp|22", "deny", "oper")
+    assert len(st.history()) == n0 + 1, "пачка решений — одна версия правил"
+    cur = st.current()
+    assert "rzd_addr4" in cur["managed"] and '"evil.example"' in cur["managed"] and "dport 22 drop" in cur["managed"]
+    assert cur["source"] == "решения" and cur["status"] == "active"
+    assert st.db.execute("SELECT net, source FROM blacklist").fetchall()[0][1] == "вручную"
+    assert [r["name"] for r in st.db.execute("SELECT * FROM dom_trust")] == ["evil.example"]
+    with pytest.raises(ValueError):
+        V.put("address", "203.0.113.1", "allow", "oper")
+    with pytest.raises(ValueError):
+        V.put("site", "x.ru", "ask", "oper")
+    mgr.blacklist_del("203.0.113.0/24", "oper")                       # из «Чёрного списка»
+    assert V.get(a["id"]) is None and not fm.bl and "rzd_addr4" not in st.current()["managed"]
+    mgr.prompts.forget(s["id"], "oper")                                # из «Принятых решений»
+    assert st.db.execute("SELECT COUNT(*) FROM dom_trust").fetchone()[0] == 0
+    acts = [r["action"] for r in st.db.execute("SELECT action FROM audit")]
+    assert "чёрный список: добавлен" in acts and "чёрный список: удалён" in acts and "отмена решения" in acts
+    mgr.rollback("admin", n0)                                         # откат правил не возвращает старых решений
+    assert "rzd_addr4" not in (st.current()["managed"] or "")
+
+
+def test_migration_8_keeps_data(tmp_path):
+    """Миграция 8: decisions / app_trust / dom_trust / blacklist → verdicts без потерь; представления читаются."""
+    import sqlite3
+    from rubezh import store as S
+    path = str(tmp_path / "old.db")
+    db = sqlite3.connect(path)
+    for n in range(7):
+        db.executescript("BEGIN;" + S.MIGRATIONS[n] + f"PRAGMA user_version = {n + 1}; COMMIT;")
+    db.execute("INSERT INTO decisions (created, who, akey, title, verdict, kind, info, prompt) VALUES "
+               "(1, 'danila', 'aa', 't', 'drop', 'input', ?, 5)",
+               ('{"src": "192.168.0.35", "dport": 22, "proto": "tcp", "hook": "input"}',))
+    db.execute("INSERT INTO decisions (created, who, akey, title, verdict, kind, info) VALUES "
+               "(2, 'danila', 'bb', 't', 'accept', 'app', ?)", ('{"path": "/usr/bin/curl"}',))
+    db.execute("INSERT INTO decisions (created, who, akey, title, verdict, kind, info) VALUES "
+               "(3, 'danila', 'cc', 't', 'accept', 'domain', ?)", ('{"registrable": "fastly-edge.com"}',))
+    db.execute("INSERT INTO app_trust (scope, value, action, who, created) VALUES ('folder', '/opt/', 'deny', 'adm', 4)")
+    db.execute("INSERT INTO dom_trust (name, action, who, created) VALUES ('vk.com', 'deny', 'adm', 5)")
+    db.execute("INSERT INTO blacklist (net, created, who, source, reason) VALUES "
+               "('192.168.0.50/32', 6, 'danila', 'разрыв соединения', 'tcp …')")
+    db.commit()
+    db.close()
+    st = Store(path)
+    rows = {(r["kind"], r["scope"], r["object"]): dict(r) for r in st.db.execute("SELECT * FROM verdicts")}
+    assert rows[("port", "input", "192.168.0.35|tcp|22")]["action"] == "deny"
+    assert rows[("port", "input", "192.168.0.35|tcp|22")]["akey"] == "aa"
+    assert rows[("app", "path", "/usr/bin/curl")]["action"] == "allow"
+    assert rows[("site", "", "fastly-edge.com")]["action"] == "allow"
+    assert rows[("app", "folder", "/opt/")]["origin"] == "manual"
+    assert rows[("site", "", "vk.com")]["action"] == "deny"
+    assert rows[("address", "", "192.168.0.50/32")]["origin"] == "kill"
+    assert st.db.execute("SELECT source FROM blacklist").fetchone()[0] == "разрыв соединения"
+    assert st.db.execute("SELECT verdict FROM decisions WHERE akey = 'aa'").fetchone()[0] == "drop"
+    assert st.db.execute("SELECT value FROM app_trust").fetchone()[0] == "/opt/"
+    st.close()
 
 
 def test_decide_many(env):
@@ -304,12 +397,13 @@ def test_deny_to_blacklist_and_restore(env):
     assert [str(n) for n, _ in fm.bl] == ["192.168.0.35/32"]
     items = mgr.blacklist_items()
     assert items[0]["source"] == f"запрос №{p['id']}" and items[0]["who"] == "oper" and "порт 22" in items[0]["reason"]
-    d = pr.decisions()[0]
-    assert d["kind"] == "input" and d["object"] == "192.168.0.35 → порт 22/tcp" and d["where"] == "Чёрный список → Порты"
-    assert pr.decisions(verdict="drop") and not pr.decisions(verdict="accept")
+    v = mgr.verdicts.list()[0]                                      # этап 20: одно решение — адрес целиком
+    assert v["kind"] == "address" and v["origin"] == "prompt" and v["where"] == "Чёрный список → Адреса"
+    assert pr.decisions() == []                                     # порт отдельно не запрещается
+    assert "@rzd_addr4" in mgr.verdicts.managed_text() and "192.168.0.35/32" in mgr.verdicts.managed_text()
     fm.bl.clear()                                                   # перезагрузка: карта пуста
     assert mgr.blacklist_restore() == 1 and [str(n) for n, _ in fm.bl] == ["192.168.0.35/32"]
-    st.db.execute("UPDATE blacklist SET expires = ?", (time.time() - 1,))   # срок вышел — не восстанавливать
+    st.db.execute("UPDATE verdicts SET expires = ?", (time.time() - 1,))   # срок вышел — не восстанавливать
     fm.bl.clear()
     assert mgr.blacklist_restore() == 0 and not st.db.execute("SELECT * FROM blacklist").fetchall()
 

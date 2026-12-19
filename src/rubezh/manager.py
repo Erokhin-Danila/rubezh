@@ -19,6 +19,7 @@ from .lang.parser import Parser
 from .lang.printer import fmt_chain, fmt_table
 from .prompts import Prompts
 from .store import Store
+from .verdicts import Verdicts
 
 EMPTY = "table inet rubezh {\n}\n"
 
@@ -43,6 +44,34 @@ def add_app_default(c: Compiled) -> None:
     ch.rules.append(ir.Rule([ir.Cmp("appknown", "==", 0), ir.Verdict("ask")], text=APP_DEFAULT_TEXT))
 
 
+MANAGED_SRC = "решения"
+
+
+def merge_managed(c: Compiled, m: Compiled) -> None:
+    """Этап 20: правила управляемого блока (решения) — в начало цепочек с тем же хуком (запрет по решению важнее
+    разрешающих правил пользователя); нет такой цепочки — добавляется. Наборы — с префиксом rzd_. Handle правил
+    блока — отрицательные (счётчики срабатываний видны, с handle пользователя не пересекаются)."""
+    for name in c.ruleset.sets:
+        if name.startswith("rzd_"):
+            raise RbzError(f"имя набора @{name} зарезервировано для решений (префикс rzd_)")
+    for name, ch in m.table.chains.items():
+        for r in ch.rules:
+            r.handle = -abs(r.handle)
+    c.ruleset.sets.update(m.ruleset.sets)
+    by_hook = {ch.hook: ch for ch in c.ruleset.chains.values() if ch.hook}
+    for name, ch in m.ruleset.chains.items():
+        for r in ch.rules:
+            if r.handle is not None:
+                r.handle = -abs(r.handle)
+        if not ch.hook:
+            continue
+        dst = by_hook.get(ch.hook)
+        if dst is None:
+            c.ruleset.chains[name if name not in c.ruleset.chains else f"rzd_{name}"] = ch
+        else:
+            dst.rules[0:0] = ch.rules
+
+
 def _iface_exists(resolve: Callable[[str], int], name: str) -> bool:
     try:
         resolve(name)
@@ -61,44 +90,39 @@ class Manager:
         self.store, self.open_maps, self.meta_dir, self.ifindex = store, open_maps, meta_dir, ifindex
         self.lock = threading.RLock()
         self.prompts = Prompts(store, open_maps)
-        self.prompts.blacklist = self.blacklist_add
+        self.verdicts = Verdicts(store, open_maps)
+        self.verdicts.on_change = self.reapply_managed
+        self.prompts.verdicts = self.verdicts
         self.missing_ifaces: set[str] = set()   # интерфейсы из действующих правил, которых пока нет
+        self.managed_error = ""                 # последняя ошибка сборки блока решений (показывается в «Правилах»)
 
-    # ---------- чёрный список адресов (этап 12, 19) ----------
-    # Карта ядра — действующий список; таблица blacklist — кто, когда, откуда и почему. Записи без строки
-    # в таблице внесены правилами раннего отсева (цепочка early) или командой rubezhd blacklist.
-    def blacklist_add(self, net, ttl: float, reason: str, who: str, source: str = "вручную") -> dict:
-        n = ipaddress.ip_network(str(net), strict=False)
+    # ---------- чёрный список адресов (этап 12, 19, 20) ----------
+    # Карта ядра — действующий список; строки verdicts (вид address) — кто, когда, откуда и почему. Записи карты
+    # без строки внесены правилами раннего отсева (цепочка early) или командой rubezhd blacklist.
+    ORIGIN_OF = {"вручную": "manual", "разрыв соединения": "kill"}
+
+    def blacklist_add(self, net, ttl: float, reason: str, who: str, source: str = "вручную",
+                      prompt: int | None = None) -> dict:
         if ttl < 0:
             raise ValueError("срок не может быть отрицательным")
-        with self.open_maps() as m:
-            m.blacklist_add(n, ttl)
-        now = time.time()
-        with self.store.lock:
-            self.store.db.execute(
-                "INSERT INTO blacklist (net, created, who, source, reason, expires) VALUES (?,?,?,?,?,?) "
-                "ON CONFLICT(net) DO UPDATE SET created=excluded.created, who=excluded.who, source=excluded.source, "
-                "reason=excluded.reason, expires=excluded.expires",
-                (str(n), now, who, source, reason[:200], now + ttl if ttl else None))
-        self.store.audit(who, "чёрный список: добавлен", f"{n}" + (f" на {ttl:g} с" if ttl else " бессрочно")
-                         + (f" — {source}" if source else "") + (f": {reason}" if reason else ""))
-        return {"net": str(n), "source": source}
+        origin = self.ORIGIN_OF.get(source, "prompt" if prompt else "manual")
+        v = self.verdicts.put("address", str(net), "deny", who, origin=origin, prompt=prompt, ttl=ttl,
+                              reason=reason, info={"source": source})
+        return {"net": v["object"], "source": source, "id": v["id"]}
 
     def blacklist_del(self, net, who: str) -> dict:
-        n = ipaddress.ip_network(str(net), strict=False)
-        found = False
-        with self.open_maps() as m:
-            try:
+        n = str(ipaddress.ip_network(str(net), strict=False))
+        v = self.verdicts.find("address", n)
+        if v is not None:
+            self.verdicts.remove(v["id"], who, "чёрный список: удалён")
+            return {"net": n}
+        try:
+            with self.open_maps() as m:
                 m.blacklist_del(n)
-                found = True
-            except OSError:
-                pass
-        with self.store.lock:
-            found = self.store.db.execute("DELETE FROM blacklist WHERE net = ?", (str(n),)).rowcount > 0 or found
-        if not found:
-            raise OpError(f"{n} нет в чёрном списке")
-        self.store.audit(who, "чёрный список: удалён", str(n))
-        return {"net": str(n)}
+        except OSError:
+            raise OpError(f"{n} нет в чёрном списке") from None
+        self.store.audit(who, "чёрный список: удалён", n)
+        return {"net": n}
 
     def blacklist_items(self) -> list[dict]:
         meta = {r["net"]: dict(r) for r in self.store.db.execute("SELECT * FROM blacklist")}
@@ -109,27 +133,59 @@ class Manager:
             net = str(e.prefix)
             d = meta.get(net) or {}
             out.append({"net": net, "expires": e.expires.timestamp() if e.expires else None, "hits": e.hits,
-                        "who": d.get("who", ""), "created": d.get("created"),
+                        "who": d.get("who", ""), "created": d.get("created"), "id": d.get("id"),
                         "source": d.get("source") or ("правила / командная строка" if not d else ""),
                         "reason": d.get("reason", "")})
         return out
 
     def blacklist_restore(self) -> int:
-        """Старт службы: записи таблицы → карта ядра (после перезагрузки карта пуста); истёкшие — удалить."""
-        now, n = time.time(), 0
-        rows = self.store.db.execute("SELECT * FROM blacklist").fetchall()
-        with self.open_maps() as m:
-            for r in rows:
-                if r["expires"] and r["expires"] <= now:
-                    with self.store.lock:
-                        self.store.db.execute("DELETE FROM blacklist WHERE net = ?", (r["net"],))
-                    continue
-                try:
-                    m.blacklist_add(r["net"], r["expires"] - now if r["expires"] else 0)
-                    n += 1
-                except (OSError, ValueError):
-                    pass
-        return n
+        """Старт службы: решения → карты ядра (после перезагрузки карты пусты); истёкшие — удалить."""
+        return self.verdicts.restore()
+
+    # ---------- блок решений (этап 20) ----------
+    def managed_compiled(self, lenient: bool = True) -> Compiled | None:
+        text = self.verdicts.managed_text()
+        if not text:
+            return None
+        return compile_text(text, MANAGED_SRC, self._lenient if lenient else self.ifindex)
+
+    def managed_info(self) -> dict:
+        """«Правила → Решения»: текст блока (только чтение), решения в нём, ошибка сборки (если была)."""
+        text = self.verdicts.managed_text()
+        items = [{k: v[k] for k in ("id", "kind", "scope", "label", "origin_text", "who", "created", "expires")}
+                 for v in self.verdicts.list(action="deny")]
+        err = self.managed_error
+        if text and not err:
+            try:
+                self.managed_compiled()
+            except RbzError as e:
+                err = str(e)
+        return {"text": text, "verdicts": items, "error": err}
+
+    def reapply_managed(self, who: str = "rubezhd") -> dict | None:
+        """Решения изменились → новая версия правил с тем же текстом пользователя и новым блоком решений
+        (без подтверждения; при ожидающей подтверждения версии — та же версия перекомпилируется)."""
+        with self.lock:
+            row = self.store.current()
+            if row is None:
+                return None
+            text = self.verdicts.managed_text()
+            if row.get("managed", "") == text and not self.managed_error:
+                return None
+            try:
+                c = self.compile(row["text"], f"версия {row['id']}", row["handles"], lenient=True)
+            except RbzError as e:
+                self.managed_error = str(e)
+                self.store.audit(who, "ОШИБКА: блок решений не собран", str(e)[:300])
+                return {"error": str(e)}
+            if row["status"] == "pending":
+                prog = self._to_kernel(c, f"решения: версия {row['id']}", row["id"])
+                with self.store.lock:
+                    self.store.db.execute("UPDATE ruleset_versions SET managed = ? WHERE id = ?", (text, row["id"]))
+                return {"version": row["id"], "gen": prog.gen}
+            n = sum(1 for ln in text.splitlines() if "решение №" in ln or "@rzd_" in ln)
+            return self._push(c, MANAGED_SRC, who, comment=f"блок решений: правил {n}",
+                              next_handle=row["next_handle"])
 
     # ---------- компиляция ----------
     def _lenient(self, name: str) -> int:
@@ -146,7 +202,6 @@ class Manager:
         """lenient — для восстановления сохранённых версий; при применении нового текста отсутствующий
         интерфейс — ошибка (как в nft: ловит опечатки)."""
         c = compile_text(text, src, self._lenient if lenient else self.ifindex)
-        add_app_default(c)
         if handles:
             for name, ch in c.table.chains.items():
                 hs = handles.get(name, [])
@@ -155,6 +210,16 @@ class Manager:
                 if name in c.ruleset.chains:
                     for r, h in zip(c.ruleset.chains[name].rules, hs):
                         r.handle = h
+        c.managed = ""
+        try:
+            m = self.managed_compiled(lenient=True)
+            self.managed_error = ""
+        except RbzError as e:            # блок решений не собрался — правила пользователя важнее; ошибка видна
+            m, self.managed_error = None, str(e)
+        if m is not None:
+            merge_managed(c, m)
+            c.managed = m.source
+        add_app_default(c)
         return c
 
     @staticmethod
@@ -201,7 +266,8 @@ class Manager:
             self.store.set_status(old_p["id"], "old")
         status = "pending" if confirm else "active"
         deadline = time.time() + confirm if confirm else None
-        vid = self.store.add_version(author, source, text, handles, nxt, status, deadline, comment)
+        vid = self.store.add_version(author, source, text, handles, nxt, status, deadline, comment,
+                                     getattr(c, "managed", ""))
         prog = self._to_kernel(c, source, vid)
         self.store.audit(author, "применение" + (f" (подтвердить за {confirm:g} с)" if confirm else ""),
                          f"версия {vid}: {source}")

@@ -2,25 +2,25 @@
 
 Служба читает кольцевой буфер `events`, обогащает события (PID → путь программы,
 UID → пользователь), пишет их в БД, а события ask превращает в запросы оператору.
-Решение оператора записывается в карту `ask_dec` (ядро применяет его к следующему пакету
-или вызову connect()) и в БД — оно переживает перезапуск службы.
+Решение оператора — единое решение (verdicts.py, этап 20): таблица verdicts, карта ядра и блок правил.
+Запрос ждёт решения PROMPT_TTL = 120 с от первой попытки; без ответа служба применяет действие по истечении
+(настройки «timeout.*»: адрес в чёрный список или запрет порта; программа — запрет).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import struct
 import threading
 import time
 
 from . import events
-from .maps import boot_now_ns
 from .store import Store
 
 ASK_KEY = struct.Struct("<BBHIQ16s")       # struct rz_ask_key
 ASK_DEC = struct.Struct("<QII")            # struct rz_ask_dec
 V_ACCEPT, V_DROP = 1, 2
-PROMPT_KEEP = 7 * 86400                    # запрос ждёт решения, пока соединения повторяются; после недели
-                                           # тишины он удаляется из очереди (событие остаётся в журнале)
+PROMPT_TTL = 120                           # срок решения оператора от первой попытки
 ONCE = 60                                  # «разрешить один раз» — окно для повторной попытки
 KEEP_EVENTS = 200_000
 
@@ -50,12 +50,9 @@ def object_of(kind: str, info: dict, title: str = "") -> str:
 
 
 def where_of(kind: str, verdict: str = "accept") -> str:
-    """Где ещё видно действующее решение (кроме «Запросов»): запреты всех видов — в чёрном списке,
-    разрешения — в разделе, к которому относятся."""
-    if verdict == "drop":
-        return {"input": "Чёрный список → Порты", "app": "Чёрный список → Приложения",
-                "domain": "Чёрный список → Сайты"}.get(kind, "Чёрный список")
-    return {"input": "Соединения", "app": "Приложения → Исключения", "domain": "Сайты → Исключения"}.get(kind, "")
+    """Где ещё видно действующее решение (кроме «Запросов»)."""
+    from .verdicts import where_of as w
+    return w({"input": "port", "domain": "site"}.get(kind, kind), "deny" if verdict == "drop" else "allow")
 
 
 class Prompts:
@@ -69,8 +66,8 @@ class Prompts:
         self.path_of = None
         # этап 18: заголовок запроса по сайту (DomainFilter.title_of): ev → (заголовок, подробности)
         self.domain_title = None
-        # этап 19: занести адрес в чёрный список (Manager.blacklist_add): (net, ttl, reason, who, source) → dict
-        self.blacklist = None
+        # этап 20: единые решения (verdicts.Verdicts) — задаёт Manager
+        self.verdicts = None
 
     # ---------- события ----------
     def on_event(self, ev: events.Event, prefix: str = "") -> str:
@@ -88,7 +85,7 @@ class Prompts:
                        (ev.time.timestamp(), ev.kind, ev.hook, ev.verdict, prefix, ev.family, ev.proto,
                         ev.src, ev.sport, ev.dst, ev.dport, ev.ifname() if ev.ifindex else "",
                         ev.pid, ev.uid, ev.comm, path, ev.domain))
-        if ev.kind in ("ask", "domask"):
+        if ev.kind == "ask":               # по сайтам запросов нет (этап 20): domask — только запись в журнал
             self._ask(ev, path)
         self.n += 1
         if self.n % 1000 == 0:
@@ -148,34 +145,70 @@ class Prompts:
         return [dict(r) for r in rows]
 
     # ---------- запросы ----------
-    def expire(self) -> int:
-        with self.store.lock:
-            cur = self.store.db.execute("UPDATE prompts SET status = 'expired' WHERE status = 'pending' "
-                                        "AND last < ?", (time.time() - PROMPT_KEEP,))
-            return cur.rowcount
+    def expire(self, now: float | None = None) -> int:
+        """Запросы без решения дольше PROMPT_TTL — действие по истечении (от имени rubezhd, происхождение auto):
+        входящее — адрес источника в чёрный список (или запрет порта — по настройке; адрес из списка «не
+        блокировать автоматически» — всегда только порт, с предупреждением в аудите), программа — запрет."""
+        now = now or time.time()
+        rows = self.store.db.execute("SELECT * FROM prompts WHERE status = 'pending' AND created <= ?",
+                                     (now - PROMPT_TTL,)).fetchall()
+        if not rows:
+            return 0
+        if self.verdicts is None:
+            with self.store.lock:
+                self.store.db.execute("UPDATE prompts SET status = 'expired' WHERE status = 'pending' "
+                                      "AND created <= ?", (now - PROMPT_TTL,))
+            return len(rows)
+        opts = self.verdicts.timeout_options()
+        ttl = opts["ttl"] or 0
+        with self.verdicts.batch("rubezhd"):
+            for p in rows:
+                info = json.loads(p["info"] or "{}")
+                try:
+                    if p["kind"] == "input" and info.get("src"):
+                        why = self.verdicts.protected(info["src"])
+                        bl = opts["input"] == "blacklist" and not why
+                        self.decide(p["id"], "deny", "rubezhd", ttl, blacklist=bl, origin="auto")
+                        if why and opts["input"] == "blacklist":
+                            self.store.audit("rubezhd", "ПРЕДУПРЕЖДЕНИЕ: адрес не заблокирован автоматически",
+                                             f"{info['src']} ({why}) — нет решения за {PROMPT_TTL} с по запросу "
+                                             f"№{p['id']}; запрещён только порт {info.get('dport')}. Возможна "
+                                             "подмена адреса источника")
+                    elif p["kind"] == "app":
+                        self.decide(p["id"], "deny", "rubezhd", ttl, origin="auto")
+                    else:
+                        raise ValueError("нет действия по истечении")
+                except (KeyError, ValueError, OSError, RuntimeError):
+                    with self.store.lock:
+                        self.store.db.execute("UPDATE prompts SET status = 'expired' WHERE id = ? "
+                                              "AND status = 'pending'", (p["id"],))
+        return len(rows)
 
     def pending(self) -> list[dict]:
-        """Очередь запросов «спросить»: последние попытки — первыми."""
+        """Ожидающие решения: последние попытки — первыми; deadline — когда сработает действие по истечении."""
         rows = self.store.db.execute("SELECT * FROM prompts WHERE status = 'pending' ORDER BY last DESC, id DESC")
-        return [dict(r, info=json.loads(r["info"])) for r in rows]
+        return [dict(r, info=json.loads(r["info"]), deadline=r["created"] + PROMPT_TTL) for r in rows]
 
     def decide_many(self, ids, action: str, who: str, duration: float | None = None,
                     blacklist: bool = False) -> dict:
         """Одно решение сразу для нескольких запросов (например, для сотни адресов при рассылке ботнета).
-        Ошибка по одному запросу не мешает остальным: она возвращается в errors."""
+        Ошибка по одному запросу не мешает остальным: она возвращается в errors. Блок правил — один раз."""
         done, errors = [], []
-        for pid in dict.fromkeys(int(i) for i in ids):
-            try:
-                done.append(self.decide(pid, action, who, duration, blacklist))
-            except (KeyError, ValueError) as e:
-                errors.append({"id": pid, "error": str(e.args[0] if e.args else e)})
+        ctx = self.verdicts.batch(who) if self.verdicts is not None else contextlib.nullcontext()
+        with ctx:
+            for pid in dict.fromkeys(int(i) for i in ids):
+                try:
+                    done.append(self.decide(pid, action, who, duration, blacklist))
+                except (KeyError, ValueError) as e:
+                    errors.append({"id": pid, "error": str(e.args[0] if e.args else e)})
         return {"done": done, "errors": errors}
 
     def decide(self, pid: int, action: str, who: str, duration: float | None = None,
-               blacklist: bool = False) -> dict:
+               blacklist: bool = False, origin: str = "prompt") -> dict:
         """action: allow / deny; duration: секунды, None — по умолчанию (allow — один раз, deny — всегда),
         0 — бессрочно. blacklist — запрет входящего/транзитного соединения распространить на весь адрес
-        источника: он вносится в чёрный список (на тот же срок) — отсекаются все его пакеты, на любой порт."""
+        источника (чёрный список: отсекаются все его пакеты, на любой порт)."""
+        from .verdicts import port_object
         with self.lock:
             p = self.store.db.execute("SELECT * FROM prompts WHERE id = ?", (pid,)).fetchone()
             if p is None:
@@ -190,82 +223,65 @@ class Prompts:
                     raise ValueError("в чёрный список заносится только запрещённый адрес")
                 if p["kind"] != "input" or not info.get("src"):
                     raise ValueError("в чёрный список заносится адрес источника входящего или транзитного "
-                                     "соединения; программа и сайт запрещаются своим решением")
-                if self.blacklist is None:
-                    raise ValueError("чёрный список недоступен")
+                                     "соединения; программа запрещается своим решением")
+            if self.verdicts is None:
+                raise ValueError("решения недоступны")
             if duration is None:
                 duration = ONCE if action == "allow" else 0
-            verdict = "accept" if action == "allow" else "drop"
-            self._write(p["akey"], verdict, duration)
-            exp = time.time() + duration if duration else None
+            act = "allow" if action == "allow" else "deny"
+            V, common = self.verdicts, dict(origin=origin, prompt=pid, ttl=duration, title=p["title"], info=info)
+            if p["kind"] == "input":
+                if blacklist:
+                    v = V.put("address", info["src"], "deny", who, reason=p["title"], origin=origin, prompt=pid,
+                              ttl=duration, info={"source": f"запрос №{pid}"})
+                else:
+                    hook = info.get("hook") if info.get("hook") in ("input", "forward") else "input"
+                    v = V.put("port", port_object(info["src"], info.get("proto", "tcp"), info.get("dport", 0)), act,
+                              who, scope=hook, akey=p["akey"], **common)
+            elif p["kind"] == "app":
+                path = info.get("path") or ""
+                if path.startswith("/") and not (act == "allow" and duration):
+                    v = V.put("app", path, act, who, scope="path", akey=p["akey"], **common)
+                else:
+                    v = V.put("app", p["akey"], act, who, scope="file", akey=p["akey"], **common)
+            elif p["kind"] == "domain":
+                name = info.get("registrable") or info.get("domain") or ""
+                v = V.put("site", name, act, who, **common)
+            else:
+                raise ValueError(f"неизвестный вид запроса {p['kind']}")
             with self.store.lock:
-                self.store.db.execute(
-                    "INSERT INTO decisions (created, who, akey, title, verdict, expires, kind, info, prompt) "
-                    "VALUES (?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(akey) DO UPDATE SET created=excluded.created, who=excluded.who, "
-                    "verdict=excluded.verdict, expires=excluded.expires, title=excluded.title, kind=excluded.kind, "
-                    "info=excluded.info, prompt=excluded.prompt",
-                    (time.time(), who, p["akey"], p["title"], verdict, exp, p["kind"], p["info"], pid))
                 self.store.db.execute("UPDATE prompts SET status = 'decided', decision = ? WHERE id = ?",
-                                      (f"{verdict}" + (f" на {duration:g} с" if duration else " всегда")
-                                       + (" + чёрный список" if blacklist else ""), pid))
-            self.store.audit(who, "решение по запросу", f"{p['title']}: {verdict}"
-                             + (f" на {duration:g} с" if duration else " бессрочно"))
-            res = {"prompt": pid, "verdict": verdict, "expires": exp, "kind": p["kind"], "where": where_of(p["kind"], verdict),
-                   "blacklisted": None}
-            if blacklist:
-                res["blacklisted"] = self.blacklist(info["src"], duration, p["title"], who, f"запрос №{pid}")["net"]
-                res["where"] = "Чёрный список → Адреса"
-            return res
-
-    def _write(self, akey_hex: str, verdict: str, duration: float) -> None:
-        exp = boot_now_ns() + int(duration * 1e9) if duration else 0
-        with self.open_maps() as m:
-            m.need("ask_dec").update(bytes.fromhex(akey_hex),
-                                     ASK_DEC.pack(exp, V_ACCEPT if verdict == "accept" else V_DROP, 0))
+                                      (("accept" if act == "allow" else "drop")
+                                       + (f" на {duration:g} с" if duration else " всегда")
+                                       + (" + чёрный список" if blacklist else "")
+                                       + (" (нет решения за 120 с)" if origin == "auto" else ""), pid))
+            return {"prompt": pid, "verdict": "accept" if act == "allow" else "drop", "expires": v["expires"],
+                    "kind": p["kind"], "where": v["where"], "blacklisted": v["object"] if blacklist else None,
+                    "id": v["id"]}
 
     def decisions(self, kind: str = "", verdict: str = "") -> list[dict]:
-        """Действующие решения; у каждого — вид (input / app / domain), подробности и объект решения."""
-        now = time.time()
-        sql, args = "SELECT * FROM decisions WHERE (expires IS NULL OR expires > ?)", [now]
-        if kind:
-            sql += " AND kind = ?"
-            args.append(kind)
-        if verdict:
-            sql += " AND verdict = ?"
-            args.append(verdict)
+        """Совместимость (этап 19, rbz decisions): решения по запросам в прежнем виде — вид input / app /
+        domain, вердикт accept / drop, объект, где видно."""
+        if self.verdicts is None:
+            return []
+        kmap = {"port": "input", "app": "app", "site": "domain"}
         out = []
-        for r in self.store.db.execute(sql + " ORDER BY id", args):
-            d = dict(r)
-            try:
-                d["info"] = json.loads(d.get("info") or "{}")
-            except ValueError:
-                d["info"] = {}
-            d["object"] = object_of(d.get("kind") or "", d["info"], d.get("title") or "")
-            d["where"] = where_of(d.get("kind") or "", d.get("verdict") or "")
+        for v in self.verdicts.list():
+            k = kmap.get(v["kind"])
+            if k is None or v["action"] == "ask":
+                continue
+            d = {**v, "kind": k, "verdict": "accept" if v["action"] == "allow" else "drop", "object": v["label"]}
+            if (kind and k != kind) or (verdict and d["verdict"] != verdict):
+                continue
             out.append(d)
         return out
 
     def forget(self, did: int, who: str) -> dict:
-        with self.lock:
-            r = self.store.db.execute("SELECT * FROM decisions WHERE id = ?", (did,)).fetchone()
-            if r is None:
-                raise KeyError(f"нет решения {did}")
-            with self.open_maps() as m:
-                try:
-                    m.need("ask_dec").delete(bytes.fromhex(r["akey"]))
-                except OSError:
-                    pass
-            with self.store.lock:
-                self.store.db.execute("DELETE FROM decisions WHERE id = ?", (did,))
-            self.store.audit(who, "отмена решения", r["title"])
-            return {"forgot": did}
+        if self.verdicts is None:
+            raise KeyError(f"нет решения {did}")
+        r = self.verdicts.remove(did, who, "отмена решения")
+        return {"forgot": did, **r}
 
     def restore(self) -> int:
-        """Старт службы: действующие решения из БД → карта ask_dec."""
-        n = 0
-        for d in self.decisions():
-            left = d["expires"] - time.time() if d["expires"] else 0
-            self._write(d["akey"], d["verdict"], left)
-            n += 1
-        return n
+        """Старт службы / включение фильтра программ: решения → карты ядра."""
+        return self.verdicts.restore() if self.verdicts is not None else 0

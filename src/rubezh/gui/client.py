@@ -384,6 +384,44 @@ class ApiClient:
             body["blacklist"] = True
         return self.post("/api/prompts/decide", body)
 
+    # ---------- единые решения (этап 20) ----------
+    def verdicts(self, kind: str = "", action: str = "") -> dict:
+        """Все решения: {verdicts: [...]}; kind: address / port / app / site, action: allow / deny / ask."""
+        return self.get("/api/verdicts", kind=kind, action=action)
+
+    def verdict_put(self, kind: str, obj: str, action: str, scope: str = "", ttl: float | None = None,
+                    reason: str = "") -> dict:
+        """Решение вручную. action: allow / deny / ask; mode — «по режиму работы» (решение снимается)."""
+        body: dict = {"kind": kind, "object": obj, "action": action}
+        if scope:
+            body["scope"] = scope
+        if ttl is not None:
+            body["ttl"] = ttl
+        if reason:
+            body["reason"] = reason
+        return self.post("/api/verdicts", body)
+
+    def verdict_many(self, action: str, items: list[dict], ttl: float | None = None) -> dict:
+        """Одно решение для нескольких объектов: items — [{kind, scope?, object}]; {done, errors: [{object, error}]}."""
+        body: dict = {"action": action, "items": items}
+        if ttl is not None:
+            body["ttl"] = ttl
+        return self.post("/api/verdicts/many", body)
+
+    def verdict_del(self, vid: int) -> dict:
+        """Удалить решение везде: таблица, карта ядра, правила."""
+        return self.delete(f"/api/verdicts/{int(vid)}")
+
+    def apps_installed(self, q: str = "") -> dict:
+        return self.get("/api/apps/installed", q=q)
+
+    def timeout_get(self) -> dict:
+        return self.get("/api/settings/timeout")
+
+    def timeout_set(self, **fields) -> dict:
+        """input: blacklist / port, ttl, protect: [сети], protect_auto: bool."""
+        return self.post("/api/settings/timeout", fields)
+
     def blacklist(self) -> dict:
         return self.get("/api/blacklist")
 

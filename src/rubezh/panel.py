@@ -43,6 +43,9 @@ class Panel:
         self.xdp_ifaces: list[str] = []
         self.trust = None               # apptrust.AppTrust (этап 17)
         self.domains = None             # domains.DomainFilter (этап 18)
+        # этап 20: единые решения применяют программы и сайты через фильтры панели
+        self.mgr.verdicts.trust_of = self._trust
+        self.mgr.verdicts.domains_of = self._domains
 
     @property
     def open_maps(self):
@@ -224,17 +227,21 @@ class Panel:
         return {"conns": out}
 
     def _allowed_index(self) -> dict:
-        """Действующие разрешения оператора: (адрес источника, порт) / путь программы / имя сайта → решение."""
+        """Действующие разрешения (единые решения): (адрес источника, порт) / путь программы / имя сайта → решение."""
+        from .verdicts import parse_port
         idx: dict = {"input": {}, "app": {}, "domain": {}}
-        for d in self.mgr.prompts.decisions(verdict="accept"):
-            i, k = d["info"], d.get("kind")
-            short = {"id": d["id"], "who": d["who"], "expires": d["expires"], "object": d["object"]}
-            if k == "input" and i.get("src"):
-                idx["input"][(str(i["src"]), int(i.get("dport") or 0))] = short
-            elif k == "app" and i.get("path"):
-                idx["app"][i["path"]] = short
-            elif k == "domain" and (i.get("registrable") or i.get("domain")):
-                idx["domain"][i.get("registrable") or i.get("domain")] = short
+        for v in self.mgr.verdicts.list(action="allow"):
+            short = {"id": v["id"], "who": v["who"], "expires": v["expires"], "object": v["label"],
+                     "origin": v["origin_text"]}
+            if v["kind"] == "port":
+                src, _, dport = parse_port(v["object"])
+                idx["input"][(src, dport)] = short
+            elif v["kind"] == "app":
+                path = v["object"] if v["scope"] == "path" else (v["info"] or {}).get("path")
+                if path:
+                    idx["app"][path] = short
+            elif v["kind"] == "site":
+                idx["domain"][v["object"]] = short
         return idx
 
     @staticmethod
@@ -301,6 +308,7 @@ class Panel:
         if self.domains is None:
             from . import domains
             self.domains = domains.DomainFilter(self.mgr.store, self.open_maps)
+            self.domains.verdicts = self.mgr.verdicts
             try:
                 self.domains.load()
             except OSError:
@@ -357,6 +365,7 @@ class Panel:
             from . import apptrust
             self.trust = apptrust.AppTrust(self.mgr.store, self.open_maps,
                                            cgroup_on=lambda: bool(loader.attached()["cgroup"]))
+            self.trust.verdicts = self.mgr.verdicts
         return self.trust
 
     def apps_ctl(self) -> dict:
@@ -366,17 +375,25 @@ class Panel:
                 "trusted": self._trust().last_reconcile}
 
     def apps(self) -> dict:
+        """Этап 20: одна таблица программ с названиями и состоянием."""
         t = self._trust()
-        items = t.inventory()
-        cur = self.mgr.store.current()
-        text = cur["text"] if cur else ""
+        items = t.programs()
         dom = self._domains()
         for a in items:
-            a["rule"] = f'app path "{a["path"]}"' in text
             for x in a.get("dests") or []:
-                x["site"] = dom.name_of(x.get("dst", ""))     # этап 18: имя сайта по адресу, если известно
-        return {"apps": items, **self.apps_ctl(), "exceptions": t.exceptions(),
+                x["site"] = dom.name_of(x.get("dst", ""))
+        counts: dict[str, int] = {}
+        for a in items:
+            counts[a["state"]] = counts.get(a["state"], 0) + 1
+        return {"apps": items, **self.apps_ctl(), "counts": counts, "exceptions": t.exceptions(),
                 "modified": sum(a["origin"] == "modified" for a in items)}
+
+    def apps_installed(self, q: str) -> dict:
+        """«Добавить программу…»: поиск по установленным (.desktop и исполняемые файлы пакетов)."""
+        t = self._trust()
+        with t.lock:
+            t.dpkg.refresh()
+        return {"items": t.names.search(q)}
 
     def set_cgroup(self, on: bool, who: str) -> dict:
         """Фильтр программ (cgroup connect/sendmsg): включить/выключить; выбор хранится в БД
@@ -449,43 +466,95 @@ class Panel:
             raise OpError("такие правила уже есть")
         return {**res, "lines": lines}
 
-    # ---------- чёрный список ----------
+    # ---------- чёрный список (этап 20: представление единых решений «запретить») ----------
     def blacklist(self) -> dict:
-        """Всё, что запрещено, по видам:
-        items — адреса и подсети (карта ядра + кто/откуда/почему), весь трафик адреса;
-        ports — запреты оператора «адрес → порт узла»;
-        apps  — программы: запреты оператора и исключения администратора «запретить»;
-        sites — сайты: то же.
-        У строки apps/sites поле src: operator (снимается отменой решения) или admin (удалением исключения)."""
-        denied = self.mgr.prompts.decisions(verdict="drop")
+        """Всё, что запрещено, по видам: items — адреса (карта ядра + решение), ports, apps, sites — решения
+        «запретить». Снятие любой строки — удаление решения (DELETE /api/verdicts/{id}) — везде."""
+        from .verdicts import parse_port
+        deny = self.mgr.verdicts.list(action="deny")
         ports, apps, sites = [], [], []
-        for d in denied:
-            i = d.get("info") or {}
-            if d.get("kind") == "input":
-                ports.append({**d, "device": i.get("src", ""), "port": i.get("dport"), "proto": i.get("proto", "tcp"),
-                              "target": i.get("dst", ""), "hook": i.get("hook", "input")})
-            elif d.get("kind") == "app":
-                apps.append({"src": "operator", "id": d["id"], "object": d["object"], "scope": "path",
-                             "user": i.get("user", ""), "who": d.get("who"), "created": d.get("created"),
-                             "expires": d.get("expires"), "prompt": d.get("prompt")})
-            elif d.get("kind") == "domain":
-                sites.append({"src": "operator", "id": d["id"], "object": d["object"], "who": d.get("who"),
-                              "created": d.get("created"), "expires": d.get("expires"), "prompt": d.get("prompt")})
-        try:
-            for e in self._trust().exceptions():
-                if e["action"] == "deny":
-                    apps.append({"src": "admin", "id": e["id"], "object": e["value"], "scope": e["scope"], "user": "",
-                                 "who": e["who"], "created": e["created"], "expires": None, "prompt": None})
-        except Exception:                   # noqa: BLE001 — фильтр программ недоступен: только решения оператора
-            pass
-        try:
-            for e in self._domains().exceptions():
-                if e["action"] == "deny":
-                    sites.append({"src": "admin", "id": e["id"], "object": e["name"], "who": e["who"],
-                                  "created": e["created"], "expires": None, "prompt": None})
-        except Exception:                   # noqa: BLE001
-            pass
-        return {"items": self.mgr.blacklist_items(), "ports": ports, "apps": apps, "sites": sites, "denied": denied}
+        names = None
+        for v in deny:
+            row = {"id": v["id"], "object": v["object"], "label": v["label"], "origin": v["origin"],
+                   "origin_text": v["origin_text"], "prompt": v["prompt"], "who": v["who"], "created": v["created"],
+                   "expires": v["expires"], "reason": v["reason"], "scope": v["scope"], "where": v["where"]}
+            if v["kind"] == "port":
+                src, proto, dport = parse_port(v["object"])
+                ports.append({**row, "device": src, "port": dport, "proto": proto,
+                              "target": (v["info"] or {}).get("dst", ""), "hook": v["scope"]})
+            elif v["kind"] == "app":
+                path = v["object"] if v["scope"] == "path" else (v["info"] or {}).get("path", "")
+                name = v["label"]
+                if path:
+                    try:
+                        t = self._trust()
+                        names = names or t.names
+                        name = names.name(path, t.origin(path)["pkg"])[0]
+                    except Exception:           # noqa: BLE001 — без названия: путь
+                        name = os.path.basename(path)
+                apps.append({**row, "name": name, "path": path, "user": (v["info"] or {}).get("user", ""),
+                             "src": "admin" if v["scope"] in ("package", "folder") else "operator"})
+            elif v["kind"] == "site":
+                sites.append({**row, "src": "operator"})
+        return {"items": self.mgr.blacklist_items(), "ports": ports, "apps": apps, "sites": sites,
+                "denied": self.mgr.prompts.decisions(verdict="drop")}
+
+    # ---------- единые решения (этап 20) ----------
+    ADMIN_ONLY = "решение по пакету, папке и «спросить» — политика администратора"
+
+    @staticmethod
+    def _admin_only(kind: str, scope: str, action: str) -> bool:
+        return kind == "app" and (scope in ("package", "folder") or action == "ask")
+
+    def verdicts(self, kind: str = "", action: str = "") -> dict:
+        return {"verdicts": self.mgr.verdicts.list(kind, action)}
+
+    def verdict_put(self, b: dict, who: str, role: str) -> dict:
+        kind, scope, action = str(b.get("kind", "")), str(b.get("scope", "")), str(b.get("action", ""))
+        if self._admin_only(kind, scope or "path", action) and role != "admin":
+            raise PermissionError(self.ADMIN_ONLY)
+        ttl = float(b.get("ttl") or 0)
+        if action == "mode":                         # «по режиму работы» — снять решение
+            sc, obj = self.mgr.verdicts.normalize(kind, scope, str(b.get("object", "")))
+            v = self.mgr.verdicts.find(kind, obj, sc)
+            if v is None:
+                return {"deleted": None}
+            return self.verdict_del(v["id"], who, role)
+        return self.mgr.verdicts.put(kind, str(b.get("object", "")), action, who, scope=scope, origin="manual",
+                                     ttl=ttl, reason=str(b.get("reason", ""))[:200])
+
+    def verdict_del(self, vid: int, who: str, role: str) -> dict:
+        v = self.mgr.verdicts.get(vid)
+        if v is None:
+            raise KeyError(f"нет решения {vid}")
+        if self._admin_only(v["kind"], v["scope"], v["action"]) and role != "admin":
+            raise PermissionError(self.ADMIN_ONLY)
+        return self.mgr.verdicts.remove(vid, who)
+
+    def verdict_many(self, b: dict, who: str, role: str) -> dict:
+        """Одно действие для нескольких объектов (выделенные программы / сайты): [{kind, scope, object}]."""
+        items = b.get("items")
+        if not isinstance(items, list) or not items or len(items) > 1000:
+            raise ValueError("items — список объектов")
+        done, errors = [], []
+        with self.mgr.verdicts.batch(who):
+            for it in items:
+                try:
+                    done.append(self.verdict_put({**it, "action": b.get("action"), "ttl": b.get("ttl")}, who, role))
+                except (ValueError, KeyError, PermissionError) as e:
+                    errors.append({"object": it.get("object"), "error": str(e.args[0] if e.args else e)})
+        return {"done": done, "errors": errors}
+
+    def timeout_options(self) -> dict:
+        from .prompts import PROMPT_TTL
+        return {**self.mgr.verdicts.timeout_options(), "prompt_ttl": PROMPT_TTL}
+
+    def set_timeout_options(self, b: dict, who: str) -> dict:
+        self.mgr.verdicts.set_timeout_options(
+            who, b.get("input"), None if b.get("ttl") is None else float(b["ttl"]),
+            b.get("protect") if isinstance(b.get("protect"), list) else None,
+            None if b.get("protect_auto") is None else bool(b["protect_auto"]))
+        return self.timeout_options()
 
     def blacklist_add(self, net: str, ttl: float, reason: str, who: str) -> dict:
         return self.mgr.blacklist_add(net, ttl, reason, who, "вручную")

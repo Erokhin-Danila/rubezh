@@ -54,8 +54,16 @@ def wait_until(cond, timeout=6000):
     assert cond(), "не дождались условия"
 
 
+def demo(role="admin"):
+    """Демо-клиент, у запросов которого срок ожидания сдвинут на час: в ходе теста они не истекают."""
+    c = DemoClient(role=role)
+    for p in c.prompts_:
+        p["deadline"] += 3600
+    return c
+
+
 def open_window(role="admin", client=None):
-    client = client or DemoClient(role=role)
+    client = client or demo(role)
     win = MainWindow(client, client.login("dorlov", ""), demo=True)
     win.resize(1280, 800)
     win.show()
@@ -86,10 +94,10 @@ def test_all_sections_load_demo_data(app):
         assert getattr(page, attr).keys, f"раздел {key}: таблица пуста"
     rules = win.pages["rules"]
     assert rules.history.keys and len(rules.chains) == 5 and "table inet rubezh" in rules.editor.toPlainText()
-    assert len(win.pages["requests"].queue.keys) == 15
+    assert len(win.pages["requests"].queue.keys) == 13
     assert win.pages["settings"].audit_table.keys and win.pages["settings"].ifs.keys
     assert win.pages["overview"].chart.series
-    assert win.nav["requests"].badge.text() == "15"
+    assert win.nav["requests"].badge.text() == "13"
     close(win)
 
 
@@ -121,7 +129,7 @@ def test_connection_loss_and_recovery(app):
                 return attr(*a, **k)
             return call
 
-    flaky = Flaky(DemoClient())
+    flaky = Flaky(demo())
     win = open_window(client=flaky)
     flaky.down = True
     win.refresh_all()
@@ -140,43 +148,6 @@ def test_session_expired_requests_login(app):
     win.logout_requested.connect(lambda: asked.append(1))
     win.on_error(ApiError(401, "нужен вход"))
     wait_until(lambda: asked)
-    close(win)
-
-
-def test_viewer_cannot_change_anything(app):
-    win = open_window("viewer")
-    bl = open_section(win, "blacklist")
-    assert not bl.add_btn.isEnabled() and not bl.del_btn.isEnabled()
-    bl.view.set_value("ports", True)                    # запреты по портам видны, снять нельзя
-    assert bl.ports_table.keys
-    bl.ports_table.selectRow(0)
-    assert not bl.b_port.isEnabled()
-    bl.view.set_value("apps", True)
-    bl.apps_table.selectRow(0)
-    assert not bl.b_app.isEnabled()
-    ap = open_section(win, "apps")
-    ap.view.set_value("ex", True)
-    ap.dec.table.selectRow(0)
-    assert ap.dec.table.keys and not ap.dec.btn.isEnabled()
-    sp = open_section(win, "sites")
-    wait_until(lambda: len(sp.table.keys) == 10)
-    sp.view.set_value("ex", True)
-    sp.dec.table.selectRow(0)
-    assert sp.dec.table.keys and not sp.dec.btn.isEnabled()
-    cn = open_section(win, "connections")
-    cn.table.selectRow(0)
-    assert not cn.btn_kill.isEnabled() and not cn.btn_block.isEnabled()
-    rq = open_section(win, "requests")
-    assert rq.queue.keys and not rq.b_deny.isEnabled()
-    rq.queue.select_keys([1])
-    assert not any(b.isEnabled() for b in (rq.b_once, rq.b_always, rq.b_deny, rq.b_bl))
-    assert "Недоступно" in rq.b_once.toolTip()
-    rq.btn_all.click()
-    assert len(rq.queue.selected_keys()) == 15 and not rq.b_deny.isEnabled()
-    st = open_section(win, "settings")
-    assert not st.mode_buttons["strict"].isEnabled() and not st.users_box.isVisibleTo(st)
-    rl = open_section(win, "rules")
-    assert not rl.apply_btn.isEnabled() and not rl.rollback_btn.isEnabled()
     close(win)
 
 
@@ -209,7 +180,7 @@ def test_kill_connection_and_block(app):
     cn.kill(True, confirm=False)
     wait_until(lambda: key not in cn.table.keys)
     bl = open_section(win, "blacklist")
-    assert "203.0.113.15" in bl.table.keys
+    assert "203.0.113.15/32" in bl.table.keys
     close(win)
 
 
@@ -230,7 +201,7 @@ def test_kill_forward_blocks_destination(app):
     cn.kill(True, confirm=False)
     wait_until(lambda: key not in cn.table.keys)
     bl = open_section(win, "blacklist")
-    assert "142.250.74.46" in bl.table.keys and "10.10.0.15" not in bl.table.keys
+    assert "142.250.74.46/32" in bl.table.keys and "10.10.0.15/32" not in bl.table.keys
     close(win)
 
 
@@ -338,115 +309,7 @@ def test_rule_builder_viewer_hidden(app):
     close(win)
 
 
-def test_decide_request_and_forget(app, monkeypatch):
-    """Очередь — таблица; одно решение по одной строке подтверждения не требует и переносит запрос в «Принятые решения»."""
-    from PyQt6.QtWidgets import QMessageBox
-    asked = []
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.StandardButton.Yes)
-    win = open_window()
-    rq = open_section(win, "requests")
-    before = len(rq.table.keys)
-    assert len(rq.queue.keys) == 15 and rq.head.text() == "Ожидают решения · 15"
-    assert not any(b.isEnabled() for b in (rq.b_once, rq.b_always, rq.b_deny, rq.b_bl))      # ничего не выделено
-    rq.queue.select_keys([2])
-    assert rq.b_always.isEnabled() and rq.b_deny.isEnabled() and not rq.b_bl.isEnabled()      # программа — не в чёрный список
-    rq.b_always.click()                                 # «Разрешить всегда»
-    wait_until(lambda: len(rq.queue.keys) == 14)
-    wait_until(lambda: len(rq.table.keys) == before + 1)
-    assert not asked and win.nav["requests"].badge.text() in ("14", "15")
-    rq.table.selectRow(0)
-    assert rq.btn_forget.isEnabled()
-    close(win)
-
-
 # ---------- этап 19: решения по запросам, чёрный список, отражение в разделах ----------
-def test_requests_queue_table_filter_and_detail(app):
-    """Очередь: столбцы, порядок (последние попытки первыми), вид, поиск, подробности, «Выделить все показанные»."""
-    win = open_window()
-    c = win.client
-    rq = open_section(win, "requests")
-    heads = [rq.queue.horizontalHeaderItem(i).text() for i in range(rq.queue.columnCount())]
-    assert heads == ["Вид", "Откуда", "Куда", "Попыток", "Первая попытка", "Последняя"]
-    prompts = c.prompts()["prompts"]
-    assert [p["last"] for p in prompts] == sorted((p["last"] for p in prompts), reverse=True)
-    assert rq.queue.keys == [p["id"] for p in prompts] and "ttl" not in c.prompts()
-    row = {k: i for i, k in enumerate(rq.queue.keys)}
-    cell = lambda pid, col: rq.queue.item(row[pid], col).text()                    # noqa: E731
-    assert (cell(1, 0), cell(1, 1), cell(1, 2), cell(1, 3)) == ("Соединение", "203.0.113.47", "192.168.56.102:22/tcp", "9")
-    assert (cell(2, 0), cell(2, 1), cell(2, 2)) == ("Программа", "curl (danila)", "93.184.216.34:443/tcp")
-    assert (cell(14, 0), cell(14, 1), cell(14, 2)) == ("Сайт", "/usr/bin/firefox", "www.gogle.com")
-    assert [rq.kind.buttons[k].text() for k in ("all", "input", "app", "domain")] == [
-        "Все  15", "Соединения  11", "Программы  2", "Сайты  2"]
-    rq.kind.set_value("input", True)
-    assert len(rq.queue.keys) == 11
-    rq.search.setText("203.0.113")
-    assert sorted(rq.queue.keys) == [1, 6, 7, 12]
-    rq.btn_all.click()                                  # выделяются только показанные
-    assert sorted(rq.queue.selected_keys()) == [1, 6, 7, 12] and rq.sel_label.text() == "Выделено: 4"
-    rq.search.setText("")
-    rq.kind.set_value("all", True)
-    rq.queue.clearSelection()
-    rq.queue.select_keys([1])
-    assert not rq.detail_box.isHidden()
-    texts = [w.text() for w in rq.detail_box.findChildren(type(rq.head))]
-    assert "9" in texts and "203.0.113.47:51822" in texts and "192.168.56.102:22" in texts
-    rq.queue.select_keys([1, 3])
-    assert rq.detail_box.isHidden()
-    rq.search.setText("danila")                          # поиск по пользователю программы
-    assert sorted(rq.queue.keys) == [2, 13]
-    rq.search.setText("gogle")
-    assert rq.queue.keys == [14]
-    close(win)
-
-
-def test_requests_mass_decision(app, monkeypatch):
-    """Массовое решение: подтверждение при нескольких запросах, итог «Запрещено: N, ошибок: M», чёрный список только
-    для входящих, выделение не теряется при обновлении."""
-    from PyQt6.QtWidgets import QMessageBox
-    asked = []
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.StandardButton.Yes)
-    win = open_window()
-    c = win.client
-    shown = []
-    monkeypatch.setattr(win, "notify", lambda text, kind="info": shown.append((text, kind)))
-    rq = open_section(win, "requests")
-    # выделение сохраняется, когда данные запроса обновились
-    rq.queue.select_keys([4, 5])
-    c.prompts_[3]["hits"] = 99
-    rq.refresh()
-    wait_until(lambda: any(rq.queue.item(r, 3).text() == "99" for r in range(rq.queue.rowCount())))
-    assert sorted(rq.queue.selected_keys()) == [4, 5]
-    # один запрос исчез (решён в другом месте): ошибка не мешает остальным
-    c.prompts_[:] = [p for p in c.prompts_ if p["id"] != 5]
-    rq.b_deny.click()
-    wait_until(lambda: shown)
-    assert asked[-1][2] == "Запретить 2 запроса?"
-    assert shown[-1] == ("Запрещено: 1, ошибок: 1 — запрос 5 уже решён", "ok")
-    assert all(p["id"] not in (4, 5) for p in c.prompts()["prompts"])
-    # смешанное выделение: в чёрный список нельзя, подсказка объясняет
-    rq.queue.select_keys([1, 2])
-    assert rq.b_deny.isEnabled() and not rq.b_bl.isEnabled() and "только адреса входящих" in rq.b_bl.toolTip()
-    # все входящие сразу — в чёрный список
-    rq.kind.set_value("input", True)
-    rq.btn_all.click()
-    n = len(rq.queue.keys)
-    assert n == 9 and rq.b_bl.isEnabled() and "Внести адрес" in rq.b_bl.toolTip()
-    rq.b_bl.click()
-    assert asked[-1][2] == f"Запретить и внести в чёрный список {n} запросов?"
-    wait_until(lambda: not rq.queue.keys)
-    nets = {i["net"] for i in c.blacklist()["items"]}
-    assert {"203.0.113.47/32", "198.18.0.5/32", "203.0.113.230/32", "10.10.0.31/32"} <= nets
-    assert shown[-1][0] == f"Внесено в чёрный список: {n}" and len(c.prompts()["prompts"]) == 4
-    # один запрос — без подтверждения; «разрешить один раз»
-    rq.kind.set_value("all", True)
-    asked.clear()
-    rq.queue.select_keys([15])
-    rq.b_once.click()
-    wait_until(lambda: len(c.prompts()["prompts"]) == 3)
-    assert not asked and shown[-1][0] == "Разрешено один раз: 1"
-    close(win)
-
-
 def test_decision_messages():
     from rubezh.gui.widgets import dec_done_text, decide_many_text
     assert dec_done_text({"blacklisted": "192.168.0.35/32"}, "deny", None) == \
@@ -461,176 +324,6 @@ def test_decision_messages():
     assert decide_many_text({"done": [], "errors": [{"id": 4, "error": "x"}]}, "allow", 0) == \
         ("Разрешено всегда: 0, ошибок: 1 — x", "err")
     assert decide_many_text({"done": [1]}, "deny", None, True)[0] == "Внесено в чёрный список: 1"
-
-
-def test_deny_to_blacklist_from_queue(app):
-    """«В чёрный список»: решение «запретить» с blacklist=true — адрес в чёрном списке, запрет порта виден на вкладке «Порты»."""
-    win = open_window()
-    c = win.client
-    rq = open_section(win, "requests")
-    rq.queue.select_keys([3])
-    assert rq.b_bl.isEnabled()
-    rq.b_bl.click()
-    wait_until(lambda: any(i["net"] == "10.10.0.31/32" for i in c.blacklist()["items"]))
-    item = next(i for i in c.blacklist()["items"] if i["net"] == "10.10.0.31/32")
-    assert item["source"] == "запрос №3" and item["who"] == "dorlov"
-    wait_until(lambda: 3 not in rq.queue.keys)
-    bl = open_section(win, "blacklist")
-    assert "10.10.0.31/32" in bl.table.keys
-    bl.view.set_value("ports", True)
-    assert bl.stack.currentIndex() == 1
-    rows = {k: i for i, k in enumerate(bl.ports_table.keys)}
-    assert bl.ports_table.item(rows[next(d["id"] for d in c.blacklist()["ports"] if d["device"] == "10.10.0.31")], 1).text() == "5432/tcp"
-    close(win)
-
-
-def test_requests_decisions_table_and_filter(app):
-    win = open_window()
-    rq = open_section(win, "requests")
-    heads = [rq.table.horizontalHeaderItem(i).text() for i in range(rq.table.columnCount())]
-    assert heads == ["Время", "Кто", "Вид", "Объект", "Вердикт", "Действует до", "Где видно"]
-    n_all = len(rq.table.keys)
-    row = rq.table.keys.index(11)
-    cell = lambda r, c: rq.table.item(r, c).text()                      # noqa: E731
-    assert (cell(row, 2), cell(row, 3), cell(row, 5), cell(row, 6)) == (
-        "адрес и порт", "198.51.100.140 → порт 443/tcp", "бессрочно", "Соединения")
-    assert rq.table.item(row, 3).toolTip() == "Пустить клиента к nginx?"
-    rq.filter.set_value("drop", True)
-    assert 0 < len(rq.table.keys) < n_all
-    where = {"адрес и порт": "Чёрный список → Порты", "программа": "Чёрный список → Приложения",
-             "сайт": "Чёрный список → Сайты"}
-    assert all(cell(r, 4) == "■ отброшено" and cell(r, 6) == where[cell(r, 2)] for r in range(rq.table.rowCount()))
-    assert {cell(r, 2) for r in range(rq.table.rowCount())} == {"адрес и порт", "программа", "сайт"}
-    rq.filter.set_value("accept", True)
-    assert all(cell(r, 4) == "● разрешено" for r in range(rq.table.rowCount()))
-    assert "Разрешено" in rq.filter.buttons["accept"].text()
-    close(win)
-
-
-def test_blacklist_tabs_ports_apps_sites(app, monkeypatch):
-    from PyQt6.QtWidgets import QMessageBox
-    asked = []
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.StandardButton.Yes)
-    win = open_window()
-    c = win.client
-    bl = open_section(win, "blacklist")
-    assert bl.subtitle() == "Всё, что запрещено: адреса, порты, программы, сайты"
-    assert [bl.view.buttons[k].text() for k in ("addr", "ports", "apps", "sites")] == [
-        "Адреса  8", "Порты  2", "Приложения  2", "Сайты  2"]
-    heads = [bl.table.horizontalHeaderItem(i).text() for i in range(bl.table.columnCount())]
-    assert heads[:5] == ["Адрес / подсеть", "Откуда", "Причина", "Кто", "Добавлен"]
-    rows = {k: i for i, k in enumerate(bl.table.keys)}
-    src = lambda net: bl.table.item(rows[net], 1).text()                  # noqa: E731
-    assert src("203.0.113.47") == "запрос №12" and src("192.0.2.88") == "разрыв соединения"
-    assert src("203.0.113.9") == "вручную" and src("198.51.100.71") == "правила / командная строка"
-    assert bl.table.item(rows["203.0.113.47"], 2).text() == "перебор паролей SSH"
-    assert bl.table.item(rows["203.0.113.47"], 3).text() == "dorlov"
-    assert bl.table.item(rows["198.51.100.71"], 3).text() == "—"
-    assert bl.stack.currentIndex() == 0 and not bl.del_btn.isEnabled()
-    # адреса: снятие с подтверждением
-    bl.table.selectRow(rows["192.0.2.0/26"] if "192.0.2.0/26" in rows else 0)
-    bl.del_btn.click()
-    assert asked and asked[-1][1] == "Снять блокировку"
-    wait_until(lambda: len(c.blacklist()["items"]) == 7)
-    # порты: адрес устройства, порт, узел
-    bl.view.set_value("ports", True)
-    assert bl.stack.currentIndex() == 1
-    heads = [bl.ports_table.horizontalHeaderItem(i).text() for i in range(bl.ports_table.columnCount())]
-    assert heads == ["Адрес устройства", "Порт", "Узел", "Кто", "Когда", "Действует до", "Основание"]
-    t = bl.ports_table
-    cell = lambda r, col: t.item(r, col).text()                            # noqa: E731
-    assert t.keys == [12, 16] and not bl.b_port.isEnabled()
-    assert (cell(0, 0), cell(0, 1), cell(0, 2), cell(0, 3), cell(0, 6)) == (
-        "203.0.113.47", "22/tcp", "192.168.56.102", "dorlov", "запрос №12")
-    assert (cell(1, 0), cell(1, 1), cell(1, 2)) == ("10.10.0.77", "5432/tcp", "транзит → 10.10.0.20")
-    t.selectRow(0)
-    assert bl.b_port.isEnabled()
-    bl.b_port.click()
-    wait_until(lambda: t.keys == [16])
-    assert asked[-1][1] == "Снять запрет" and "203.0.113.47 → порт 22/tcp" in asked[-1][2]
-    # приложения: решение оператора и исключение администратора
-    bl.view.set_value("apps", True)
-    assert bl.stack.currentIndex() == 2
-    a = bl.apps_table
-    heads = [a.horizontalHeaderItem(i).text() for i in range(a.columnCount())]
-    assert heads == ["Программа", "Область", "Пользователь", "Источник", "Кто", "Когда", "Действует до"]
-    assert a.keys == [("operator", 33), ("admin", 2)]
-    assert (a.item(0, 0).text(), a.item(0, 1).text(), a.item(0, 3).text()) == (
-        "/usr/bin/nc.openbsd", "программа", "решение оператора")
-    assert (a.item(1, 0).text(), a.item(1, 1).text(), a.item(1, 3).text()) == (
-        "/tmp/", "папка", "исключение администратора")
-    a.selectRow(1)
-    assert bl.b_app.isEnabled()                                            # администратор снимает исключение
-    bl.b_app.click()
-    wait_until(lambda: [e["id"] for e in c.app_ex] == [1])
-    wait_until(lambda: a.keys == [("operator", 33)])
-    # сайты
-    bl.view.set_value("sites", True)
-    assert bl.stack.currentIndex() == 3
-    st = bl.sites_table
-    heads = [st.horizontalHeaderItem(i).text() for i in range(st.columnCount())]
-    assert heads == ["Сайт", "Источник", "Кто", "Когда", "Действует до"]
-    assert st.keys == [("operator", 51), ("admin", 2)]
-    assert (st.item(0, 0).text(), st.item(0, 1).text()) == ("sberbank-online.xyz", "решение оператора")
-    assert (st.item(1, 0).text(), st.item(1, 1).text(), st.item(1, 2).text()) == (
-        "casino-bonus.top", "исключение администратора", "dorlov")
-    st.selectRow(0)
-    bl.b_site.click()
-    wait_until(lambda: not c.site_dec)
-    wait_until(lambda: st.keys == [("admin", 2)])
-    # выбранная вкладка не сбрасывается при обновлении
-    bl.refresh()
-    wait_until(lambda: not bl.loading)
-    assert bl.view.value == "sites" and bl.stack.currentIndex() == 3
-    close(win)
-
-
-def test_blacklist_operator_cannot_remove_admin_exception(app, monkeypatch):
-    from PyQt6.QtWidgets import QMessageBox
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
-    win = open_window("operator")
-    bl = open_section(win, "blacklist")
-    bl.view.set_value("apps", True)
-    bl.apps_table.selectRow(1)                                             # исключение администратора
-    assert not bl.b_app.isEnabled() and bl.b_app.toolTip() == "Исключение администратора снимает администратор"
-    bl.apps_table.selectRow(0)                                             # решение оператора
-    assert bl.b_app.isEnabled()
-    bl.view.set_value("sites", True)
-    bl.sites_table.selectRow(1)
-    assert not bl.b_site.isEnabled()
-    bl.sites_table.selectRow(0)
-    assert bl.b_site.isEnabled()
-    close(win)
-
-
-def test_apps_and_sites_operator_decisions(app, monkeypatch):
-    from PyQt6.QtWidgets import QMessageBox
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
-    win = open_window()
-    c = win.client
-    ap = open_section(win, "apps")
-    wait_until(lambda: len(ap.table.keys) == 10)
-    ap.view.set_value("ex", True)
-    wait_until(lambda: len(ap.dec.table.keys) == 3)
-    assert ap.dec.table.keys == [31, 32, 33]
-    assert ap.dec.table.item(2, 0).text() == "/usr/bin/nc.openbsd" and ap.dec.table.item(2, 1).text() == "■ отброшено"
-    assert ap.dec.table.item(0, 1).text() == "● разрешено" and ap.dec.table.item(0, 4).text() == "бессрочно"
-    assert not ap.dec.btn.isEnabled()
-    ap.dec.table.selectRow(2)
-    assert ap.dec.btn.isEnabled()
-    ap.dec.btn.click()
-    wait_until(lambda: 33 in c.forgotten)
-    wait_until(lambda: len(ap.dec.table.keys) == 2)
-    sp = open_section(win, "sites")
-    wait_until(lambda: len(sp.table.keys) == 10)
-    sp.view.set_value("ex", True)
-    wait_until(lambda: sp.dec.table.keys == [51])
-    assert sp.dec.table.item(0, 0).text() == "sberbank-online.xyz" and sp.dec.table.item(0, 1).text() == "■ отброшено"
-    sp.dec.table.selectRow(0)
-    sp.dec.btn.click()
-    wait_until(lambda: not c.site_dec)
-    wait_until(lambda: not sp.dec.table.keys)
-    close(win)
 
 
 def test_connections_basis_column(app):
@@ -648,52 +341,6 @@ def test_connections_basis_column(app):
     assert it.text() == "◆ решение оператора" and "кто: kmarina; до: " in tip and "бессрочно" not in tip
     assert cn.table.item(rows[("tcp", "203.0.113.15:61800", "192.168.56.102:443")], col).text() == ""
     close(win)
-
-
-def test_demo_decisions_blacklist_and_roles():
-    c = DemoClient()
-    dec = c.decisions()["decisions"]
-    assert {d["kind"] for d in dec} == {"input", "app", "domain"} and all(d["object"] and d["where"] for d in dec)
-    assert [d["id"] for d in c.decisions(kind="app")["decisions"]] == [31, 32, 33]
-    assert all(d["verdict"] == "drop" for d in c.decisions(verdict="drop")["decisions"])
-    bl = c.blacklist()
-    assert {i["source"] for i in bl["items"] if i.get("source")} == {"запрос №12", "разрыв соединения", "вручную"}
-    assert any(not i.get("source") for i in bl["items"]) and bl["denied"] and all(d["verdict"] == "drop"
-                                                                                for d in bl["denied"])
-    assert [(d["device"], d["port"], d["target"], d["hook"]) for d in bl["ports"]] == [
-        ("203.0.113.47", 22, "192.168.56.102", "input"), ("10.10.0.77", 5432, "10.10.0.20", "forward")]
-    assert [(a["src"], a["object"]) for a in bl["apps"]] == [("operator", "/usr/bin/nc.openbsd"), ("admin", "/tmp/")]
-    assert [(a["src"], a["object"]) for a in bl["sites"]] == [("operator", "sberbank-online.xyz"),
-                                                              ("admin", "casino-bonus.top")]
-    assert all(d["where"].startswith("Чёрный список → ") for d in bl["denied"])
-    with pytest.raises(ApiError) as e:
-        c.decide(2, "deny", None, True)                           # программа — в чёрный список нельзя
-    assert e.value.status == 400
-    with pytest.raises(ApiError):
-        c.decide(3, "allow", None, True)                          # разрешение — тоже
-    r = c.decide(1, "deny", None, True)
-    assert r["blacklisted"] == "203.0.113.47/32" and r["where"] == "Чёрный список → Адреса" and r["kind"] == "input"
-    assert [i["net"] for i in c.blacklist()["items"]].count("203.0.113.47/32") == 1
-    assert c.blacklist()["items"][0]["source"] == "запрос №1"
-    many = c.decide_many([4, 5, 4, 999], "deny", None, True)                  # повтор и несуществующий номер
-    assert [d["prompt"] for d in many["done"]] == [4, 5] and [e["id"] for e in many["errors"]] == [999]
-    assert many["errors"][0]["error"] == "запрос 999 уже решён"
-    assert {"198.51.100.14/32", "198.51.100.77/32"} <= {i["net"] for i in c.blacklist()["items"]}
-    assert c.decide_many([2, 13], "deny", None, True)["errors"][0]["id"] == 2        # программы — не в чёрный список
-    keep = c.prompts()
-    assert "ttl" not in keep and keep["keep"] == 7 * 86400 and len(keep["prompts"]) == 12
-    r = c.decide(3, "allow", 0)
-    assert r["where"] == "Соединения" and r["blacklisted"] is None
-    conns = {(x["src"], x["dst"]): x["decision"] for x in c.connections()["conns"]}
-    assert conns[("198.51.100.140:52011", "192.168.56.102:443")]["object"] == "198.51.100.140 → порт 443/tcp"
-    assert conns[("203.0.113.15:61800", "192.168.56.102:443")] is None
-    viewer = DemoClient(role="viewer")
-    with pytest.raises(ApiError) as e:
-        viewer.decide(1, "deny", None, True)
-    assert e.value.status == 403
-    with pytest.raises(ApiError) as e:
-        viewer.decide_many([1], "deny")
-    assert e.value.status == 403
 
 
 def test_rules_check_apply_rollback(app):
@@ -740,7 +387,7 @@ def test_journal_filters_and_incremental(app):
 
 def test_prompt_rows():
     """Сведения о запросе для панели подробностей: программа, PID, пользователь, направление, адрес, протокол."""
-    p = DemoClient().prompts()["prompts"]
+    p = demo().prompts()["prompts"]
     p = next(x for x in p if x["id"] == 2)
     from rubezh.gui.widgets import prompt_rows
     rows = dict(prompt_rows(p))
@@ -751,18 +398,18 @@ def test_prompt_rows():
 def test_tray_service_has_no_popups(app, monkeypatch):
     """Трей только считает запросы и меняет режим: окон запросов и уведомлений на каждый запрос нет."""
     import rubezh.gui.tray as tray_mod
-    assert not hasattr(tray_mod, "PromptDialog")
+    assert not hasattr(tray_mod, "PromptDialog") and not hasattr(TrayService, "notify")   # уведомлений из трея нет
     shown = []
-    monkeypatch.setattr(TrayService, "notify", lambda self, title, text: shown.append(title))
-    client = DemoClient()
+    monkeypatch.setattr(tray_mod.QSystemTrayIcon, "showMessage", lambda self, *a: shown.append(a))
+    client = demo()
     svc = TrayService()
     assert not svc.available                            # offscreen: системного трея нет
     svc.attach(client, "admin")
-    wait_until(lambda: svc.pending == 15)
+    wait_until(lambda: svc.pending == 13)
     QTest.qWait(100)
     assert not hasattr(svc, "dialogs") and not shown
     assert not [w for w in app.topLevelWidgets() if w.isVisible()]
-    assert len(client.prompts()["prompts"]) == 15       # запросы ждут решения в очереди
+    assert len(client.prompts()["prompts"]) == 13       # запросы ждут решения в очереди
     svc.mode_actions["strict"].trigger()
     wait_until(lambda: svc.mode == "strict" and svc.mode_menu.title() == "Режим: Строгий")
     svc.stop()
@@ -771,8 +418,8 @@ def test_tray_service_has_no_popups(app, monkeypatch):
 
 def test_tray_service_viewer_counts_prompts(app):
     svc = TrayService()
-    svc.attach(DemoClient(role="viewer"), "viewer")
-    wait_until(lambda: svc.mode == "interactive" and svc.pending == 15)
+    svc.attach(demo(role="viewer"), "viewer")
+    wait_until(lambda: svc.mode == "interactive" and svc.pending == 13)
     assert not svc.mode_menu.isEnabled()
     svc.stop()
 
@@ -814,7 +461,7 @@ def test_highlighter_colors(app):
 
 
 def test_listing_parser():
-    ch = parse_listing(DemoClient().rules()["listing"])
+    ch = parse_listing(demo().rules()["listing"])
     assert [c["name"] for c in ch] == ["early", "input", "output", "forward", "lan_out"]
     assert ch[0]["hook"] == "ingress" and len(ch[0]["rules"]) == 1                # ранний отсев (этап 16)
     assert ch[1]["hook"] == "input" and ch[1]["policy"] == "drop" and len(ch[1]["rules"]) == 11
@@ -844,9 +491,9 @@ def test_controller_login_logout_cycle(app, tmp_path, monkeypatch):
     ctl = Controller(args)
     ctl.start()
     assert ctl.login.isVisible() and ctl.win is None
-    ctl.login.logged_in.emit(DemoClient(), {"login": "admin", "role": "admin"})     # успешный вход
+    ctl.login.logged_in.emit(demo(), {"login": "admin", "role": "admin"})     # успешный вход
     assert ctl.win.isVisible() and not ctl.login.isVisible()
-    wait_until(lambda: ctl.win.status is not None and ctl.tray.pending == 15)      # трей считает запросы, окон нет
+    wait_until(lambda: ctl.win.status is not None and ctl.tray.pending == 13)      # трей считает запросы, окон нет
     win = ctl.win
     win.logout()                                                                    # «Выйти»
     wait_until(lambda: ctl.win is None and ctl.login.isVisible())
@@ -925,153 +572,12 @@ def test_early_chain_and_builder(app):
     close(win)
 
 
-def test_apps_trust_page(app, monkeypatch):
-    """Этап 17: «Приложения» — фильтр программ, режим работы для незнакомых, происхождение, решения по программе и группе,
-    «Обучение → правила», исключения; переключатель cgroup и в «Настройках»."""
-    from PyQt6.QtWidgets import QMessageBox
-    asked = []
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.StandardButton.Yes)
-    win = open_window()
-    c = win.client
-    ap = open_section(win, "apps")
-    wait_until(lambda: len(ap.table.keys) == 10)
-    assert "Фильтр программ включён" in ap.cg_state.text() and "«Интерактивный»" in ap.cg_hint.text()
-    assert not hasattr(ap, "profile")
-    assert not ap.alarm.isHidden() and "Изменённых программ из пакетов: 1" in ap.alarm.text()
-    rows = {k: i for i, k in enumerate(ap.table.keys)}
-    assert ap.table.item(rows["/opt/monitor/bin/agent"], 6).text() == "● разрешена"      # исключение для папки
-    assert ap.table.item(rows["/usr/sbin/sshd"], 1).text().startswith("⚠ из пакета, но изменена")
-    assert ap.table.item(rows["/home/danila/.cache/x/miner"], 6).text() == "◆ по режиму работы"
-    assert ap.table.item(rows["/usr/bin/curl"], 6).text() == "● разрешена"              # из пакета
-    assert ap.table.item(rows["/usr/bin/curl"], 5).text() == "93.184.216.34:443/tcp, 1.1.1.1:443/tcp"
-    assert "8.5.0-2ubuntu10.6" in ap.table.item(rows["/usr/bin/curl"], 1).toolTip()
-    ap.filter.set_value("foreign", True)
-    wait_until(lambda: len(ap.table.keys) == 2)
-    ap.filter.set_value("all", True)
-    ap.table.selectRow(rows["/home/danila/.cache/x/miner"])
-    assert ap.b_deny.isEnabled() and not ap.b_forget.isEnabled()
-    ap.b_deny.click()
-    wait_until(lambda: any(e["value"] == "/home/danila/.cache/x/miner" for e in c.app_ex))
-    wait_until(lambda: ap.table.item(rows["/home/danila/.cache/x/miner"], 6).text() == "■ запрещена")
-    # режим работы «Строгий» — подсказка о незнакомых программах меняется
-    c.set_mode("strict")
-    ap.refresh()
-    wait_until(lambda: "«Строгий»" in ap.cg_hint.text())
-    c.set_mode("interactive")
-    # обучение → правила
-    ap.view.set_value("learn", True)
-    assert ap.stack.currentIndex() == 1 and len(ap.learn.keys) == 9      # у curl правило уже есть
-    i = ap.learn.keys.index("/usr/sbin/sshd")
-    assert ap.learn.item(i, 5).text() == "■ запретить"                  # изменённую предлагаем запретить
-    ap.mark(False)
-    assert not ap.b_rules.isEnabled()
-    ap.learn_click(ap.learn.keys.index("/usr/bin/python3.12"), 0)
-    ap.learn_click(i, 0)
-    assert ap.learn_count.text() == "Отмечено: 2 из 9" and ap.b_rules.isEnabled()
-    ap.b_rules.click()
-    wait_until(lambda: c.status_ == "pending")
-    assert 'app path "/usr/bin/python3.12" accept' in c.text and 'app path "/usr/sbin/sshd" drop' in c.text
-    wait_until(lambda: len(ap.learn.keys) == 7)                          # покрытые правилами ушли из списка
-    # исключения
-    ap.view.set_value("ex", True)
-    wait_until(lambda: len(ap.ex.keys) == 3)
-    ap.ex.selectRow(0)
-    ap.b_exdel.click()
-    wait_until(lambda: len(c.app_ex) == 2)
-    # выключение фильтра программ — с подтверждением; в «Настройках» — та же кнопка
-    n = len(asked)
-    ap.cg_btn.click()
-    wait_until(lambda: not c.cgroup_on)
-    assert len(asked) == n + 1 and asked[-1][1] == "Выключить фильтр программ"
-    st = open_section(win, "settings")
-    wait_until(lambda: st.cg_btn.text() == "Включить фильтр программ")
-    st.cg_btn.click()
-    wait_until(lambda: c.cgroup_on)
-    assert len(asked) == n + 1                                          # включение — без вопроса
-    close(win)
-    viewer = open_window(role="viewer")
-    ap = open_section(viewer, "apps")
-    wait_until(lambda: len(ap.table.keys) == 10)
-    ap.table.selectRow(0)
-    assert not ap.b_allow.isEnabled() and not ap.cg_btn.isEnabled()
-    close(viewer)
-
-
 # ---------- этап 18: «Сайты» ----------
-def test_sites_page_visits_and_actions(app, monkeypatch):
-    """«Сайты»: карточка фильтра, таблица посещений с категориями и итогом, фильтры, исключение по основному домену,
-    «Забыть решение по запросу», проверка имени."""
-    from PyQt6.QtWidgets import QMessageBox
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
-    win = open_window()
-    c = win.client
-    assert [k for k, _, _ in SECTIONS].index("sites") == [k for k, _, _ in SECTIONS].index("apps") + 1
-    sp = open_section(win, "sites")
-    wait_until(lambda: len(sp.table.keys) == 10)
-    assert "Фильтр сайтов включён" in sp.f_state.text() and "«Интерактивный»" in sp.f_hint.text()
-    assert "108\xa0756 имён, обновлены" in sp.lists_lbl.text() and sp.upd_btn.isEnabled()
-    assert "Распознано имён: 2\xa0814" in sp.counters.text() and "заблокировано за сутки: 36" in sp.counters.text()
-    assert sp.noquic.isChecked() and not sp.nodoh.isChecked() and "известных серверов DoH: 37" in sp.nodoh_note.text()
-    assert sp.org_hint.isHidden()                                       # защищаемое имя в демо есть
-    rows = {k: i for i, k in enumerate(sp.table.keys)}
-    item = lambda name, col: sp.table.item(rows[name], col)             # noqa: E731
-    assert item("login.evil-bank.xyz", 1).text() == "■ опасный" and item("login.evil-bank.xyz", 6).text() == "■ блокируется"
-    assert item("login.evil-bank.xyz", 4).text() == "7 / 7"
-    assert item("www.gogle.com", 1).text() == "▲ подозрительный" and item("www.gogle.com", 6).text() == "◆ спросить оператора"
-    assert "google.com" in item("www.gogle.com", 2).text()
-    assert item("sberbank-online.xyz", 6).text() == "решение оператора: запрещён"
-    assert item("vk.com", 1).text() == "◆ исключение" and item("vk.com", 6).text() == "исключение: разрешён"
-    assert item("dns.google", 1).text() == "● сервер DoH"
-    assert item("yandex.ru", 1).text() == "обычный" and item("yandex.ru", 6).text() == "● разрешён"
-    assert item("www.cloudflare.com", 0).text().endswith("[ECH]") and "шифрует" in item("www.cloudflare.com", 0).toolTip()
-    assert item("portal.zavod-rubezh.ru", 3).text() == "10.10.0.2, 10.10.0.15 и ещё 1"
-    assert item("yandex.ru", 3).text() == "firefox, этот компьютер (DNS)"
-    # фильтры и поиск
-    sp.filter.set_value("bad", True)
-    wait_until(lambda: sorted(sp.table.keys) == ["login.evil-bank.xyz", "sberbank-online.xyz", "www.gogle.com"])
-    sp.filter.set_value("denied", True)
-    wait_until(lambda: sorted(sp.table.keys) == ["dns.google", "login.evil-bank.xyz", "sberbank-online.xyz"])
-    sp.filter.set_value("all", True)
-    sp.search.setText("evil")
-    wait_until(lambda: sp.table.keys == ["login.evil-bank.xyz"])
-    sp.search.setText("")
-    wait_until(lambda: len(sp.table.keys) == 10)
-    # исключение создаётся для основного домена
-    rows = {k: i for i, k in enumerate(sp.table.keys)}
-    sp.table.selectRow(rows["www.gogle.com"])
-    assert sp.b_deny.isEnabled() and not sp.b_forget.isEnabled()
-    assert "gogle.com и всех его поддоменов" in sp.b_deny.toolTip()
-    sp.b_deny.click()
-    wait_until(lambda: any(e["name"] == "gogle.com" and e["action"] == "deny" for e in c.site_ex))
-    wait_until(lambda: sp.table.item(rows["www.gogle.com"], 6).text() == "исключение: запрещён")
-    # решение по запросу можно забыть
-    sp.table.selectRow(rows["sberbank-online.xyz"])
-    assert sp.b_forget.isEnabled()
-    sp.b_forget.click()
-    wait_until(lambda: "sberbank-online.xyz" not in c.site_dec)
-    wait_until(lambda: sp.table.item(rows["sberbank-online.xyz"], 6).text() == "◆ спросить оператора")
-    # проверка имени
-    sp.check_in.setText("gogle.com")
-    sp.check_btn.click()
-    wait_until(lambda: sp.check_result is not None and sp.check_result["name"] == "gogle.com")
-    # выше создано исключение «запретить gogle.com» — проверка показывает исключение и причину сходства
-    assert not sp.check_res.isHidden() and "исключение" in sp.check_res.text() and "google.com" in sp.check_res.text()
-    sp.check_in.setText("evil-bank.xyz")
-    sp.check_btn.click()
-    wait_until(lambda: sp.check_result is not None and sp.check_result["name"] == "evil-bank.xyz")
-    assert "опасный" in sp.check_res.text()
-    sp.check_in.setText("не имя")
-    sp.check_btn.click()
-    wait_until(lambda: any("недопустимое имя" in k for k in win.recent))
-    wait_until(lambda: sp.check_btn.isEnabled())
-    close(win)
-
-
 def test_sites_filter_switch_options_and_update(app):
     win = open_window()
     c = win.client
     sp = open_section(win, "sites")
-    wait_until(lambda: len(sp.table.keys) == 10)
+    wait_until(lambda: len(sp.table.keys) == 11)                        # 10 посещённых + «casino-bonus.top» с решением
     assert sp.f_btn.text() == "Выключить фильтр сайтов"
     sp.f_btn.click()
     wait_until(lambda: not c.sites_on)
@@ -1101,30 +607,684 @@ def test_sites_filter_switch_options_and_update(app):
     close(win)
 
 
-def test_sites_exceptions_lists_and_protect(app, monkeypatch, tmp_path):
-    from PyQt6.QtWidgets import QDialog, QFileDialog, QMessageBox
+def test_sites_in_overview_connections_and_journal(app):
+    win = open_window()
+    ov = open_section(win, "overview")
+    wait_until(lambda: not ov.sites_card.isHidden())
+    assert ov.sites_value.text() == "41" and "заблокировано" in ov.sites_text.text()
+    texts = [ov.events.item(r, 3).text() for r in range(ov.events.rowCount())]
+    assert any(t.endswith("→ login.evil-bank.xyz (203.0.113.77:443)") for t in texts)
+    win.client.sites_on = False
+    ov.refresh()
+    wait_until(lambda: "выключен" in ov.sites_text.text())
+    assert ov.sites_value.isHidden()
+    cn = open_section(win, "connections")
+    assert cn.table.horizontalHeaderItem(4).text() == "Сайт"
+    assert "www.gogle.com" in {cn.table.item(r, 4).text() for r in range(cn.table.rowCount())}
+    cn.search.setText("gogle")
+    wait_until(lambda: len(cn.table.keys) == 1)
+    jr = open_section(win, "journal")
+    jr.kind.setCurrentIndex(jr.kind.findData("domain"))
+    wait_until(lambda: jr.events and all(e["kind"] == "domain" for e in jr.events))
+    texts = [jr.table.item(r, 3).text() for r in range(jr.table.rowCount())]
+    assert any("→ login.evil-bank.xyz (203.0.113.77:443)" in t for t in texts)
+    jr.table.selectRow(0)
+    assert "Сайт: " in jr.detail.text()
+    close(win)
+
+
+def test_demo_sites_client_rules():
+    admin, viewer = demo(), demo(role="viewer")
+    assert len(admin.sites()["domains"]) == 10
+    assert admin.site_check("evil-bank.xyz")["cat"] == "listed" and admin.site_check("example.com")["cat"] == "normal"
+    assert admin.site_check("gogle.com")["verdict"] == "block" and admin.site_check("gogle.com")["registrable"] == "gogle.com"
+    for bad in ("", "не имя", "a..b", "x"):
+        with pytest.raises(ApiError) as e:
+            admin.site_check(bad)
+        assert e.value.status == 400
+    with pytest.raises(ApiError) as e:
+        admin.site_source_del(1)                                        # встроенный список — только выключить
+    assert e.value.status == 400
+    with pytest.raises(ApiError):
+        admin.site_trust("example.com", "разрешить")
+    with pytest.raises(ApiError):
+        admin.site_import("пусто", "# только комментарий\n")
+    for call in (lambda: viewer.set_sites(False), lambda: viewer.site_trust("a.com", "allow"),
+                 lambda: viewer.site_protect("a.com"), lambda: viewer.site_update()):
+        with pytest.raises(ApiError) as e:
+            call()
+        assert e.value.status == 403
+    viewer.site_check("example.com")                                    # просмотр и проверка — всем
+    assert viewer.sites()["enabled"]
+
+
+# ---------- этап 20: единые решения ----------
+def yes_always(monkeypatch):
+    """Подтверждения QMessageBox.question — «Да»; список заданных вопросов возвращается."""
+    from PyQt6.QtWidgets import QMessageBox
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.StandardButton.Yes)
+    return asked
+
+
+def test_viewer_cannot_change_anything(app):
+    win = open_window("viewer")
+    bl = open_section(win, "blacklist")
+    assert not bl.add_btn.isEnabled() and not bl.del_btn.isEnabled()
+    bl.view.set_value("ports", True)                    # запреты по портам видны, снять нельзя
+    assert bl.ports_table.keys
+    bl.ports_table.selectRow(0)
+    assert not bl.b_port.isEnabled()
+    bl.view.set_value("apps", True)
+    bl.apps_table.selectRow(0)
+    assert not bl.b_app.isEnabled()
+    ap = open_section(win, "apps")
+    wait_until(lambda: len(ap.table.keys) == 13)
+    ap.table.selectRow(0)
+    assert not any(b.isEnabled() for b in (ap.b_allow, ap.b_deny, ap.b_ask, ap.b_mode, ap.b_add))
+    assert "Недоступно" in ap.b_allow.toolTip()
+    sp = open_section(win, "sites")
+    wait_until(lambda: len(sp.table.keys) == 11)
+    sp.table.selectRow(0)
+    assert not any(b.isEnabled() for b in (sp.b_allow, sp.b_deny, sp.b_mode, sp.b_add))
+    cn = open_section(win, "connections")
+    cn.table.selectRow(0)
+    assert not cn.btn_kill.isEnabled() and not cn.btn_block.isEnabled()
+    rq = open_section(win, "requests")
+    assert rq.queue.keys and not rq.b_deny.isEnabled()
+    rq.queue.select_keys([1])
+    assert not any(b.isEnabled() for b in (rq.b_once, rq.b_always, rq.b_deny, rq.b_bl))
+    assert "Недоступно" in rq.b_once.toolTip()
+    rq.btn_all.click()
+    assert len(rq.queue.selected_keys()) == 13 and not rq.b_deny.isEnabled()
+    rq.table.selectRow(0)
+    assert not rq.btn_del.isEnabled()
+    st = open_section(win, "settings")
+    assert not st.mode_buttons["strict"].isEnabled() and not st.users_box.isVisibleTo(st)
+    wait_until(lambda: st.timeout is not None)
+    assert not st.tm_input.isEnabled() and not st.tm_add_btn.isEnabled() and not st.tm_auto.isEnabled()
+    rl = open_section(win, "rules")
+    assert not rl.apply_btn.isEnabled() and not rl.rollback_btn.isEnabled()
+    wait_until(lambda: rl.managed_table.keys)
+    rl.managed_table.selectRow(0)
+    assert not rl.managed_del.isEnabled()
+    close(win)
+
+
+def test_decide_request_and_delete_everywhere(app, monkeypatch):
+    """Решение по одному запросу — без подтверждения; оно сразу видно в «Принятых решениях»; удаление — с вопросом."""
+    asked = yes_always(monkeypatch)
+    win = open_window()
+    c = win.client
+    rq = open_section(win, "requests")
+    before = len(rq.table.keys)
+    assert len(rq.queue.keys) == 13 and rq.head.text() == "Ожидают решения · 13"
+    assert not any(b.isEnabled() for b in (rq.b_once, rq.b_always, rq.b_deny, rq.b_bl))      # ничего не выделено
+    rq.queue.select_keys([2])
+    assert rq.b_always.isEnabled() and rq.b_deny.isEnabled() and not rq.b_bl.isEnabled()      # программа — не в чёрный список
+    assert rq.b_deny.text() == "Запретить"
+    rq.queue.select_keys([3])
+    assert rq.b_deny.text() == "Запретить порт" and rq.b_bl.isEnabled()
+    rq.queue.select_keys([2])
+    rq.b_always.click()                                 # «Разрешить всегда»
+    wait_until(lambda: len(rq.queue.keys) == 12)
+    wait_until(lambda: len(rq.table.keys) == before + 1)
+    assert not asked and win.nav["requests"].badge.text() in ("12", "13")
+    v = next(v for v in c.verdicts_ if v["prompt"] == 2)
+    assert (v["kind"], v["object"], v["action"], v["origin"]) == ("app", "/usr/bin/curl", "allow", "prompt")
+    rq.table.selectRow(rq.table.keys.index(v["id"]))
+    assert rq.btn_del.isEnabled()
+    rq.btn_del.click()
+    wait_until(lambda: v["id"] not in rq.table.keys)
+    assert asked[-1][1] == "Удалить решение" and asked[-1][2] == (
+        "Решение будет удалено везде: в чёрном списке, правилах и разделах. Следующее подключение снова пойдёт "
+        "по правилам и режиму работы.")
+    assert c._find("app", "path", "/usr/bin/curl") is None
+    close(win)
+
+
+def test_requests_queue_table_filter_and_detail(app):
+    """Очередь: столбцы, порядок (ближайшие к автоблокировке первыми), вид, поиск, подробности, «Выделить все»."""
+    win = open_window()
+    c = win.client
+    rq = open_section(win, "requests")
+    heads = [rq.queue.horizontalHeaderItem(i).text() for i in range(rq.queue.columnCount())]
+    assert heads == ["Вид", "Откуда", "Куда", "Попыток", "Первая попытка", "Последняя", "Осталось"]
+    pr = c.prompts()
+    assert pr["ttl"] == 120 and all(p["deadline"] == p["created"] + 120 + 3600 for p in pr["prompts"])
+    assert rq.queue.keys == [p["id"] for p in sorted(pr["prompts"], key=lambda p: (p["deadline"], p["id"]))]
+    row = {k: i for i, k in enumerate(rq.queue.keys)}
+    cell = lambda pid, col: rq.queue.item(row[pid], col).text()                    # noqa: E731
+    assert (cell(1, 0), cell(1, 1), cell(1, 2), cell(1, 3)) == ("Соединение", "203.0.113.55", "192.168.56.102:22/tcp", "9")
+    assert (cell(2, 0), cell(2, 1), cell(2, 2)) == ("Программа", "curl (danila)", "93.184.216.34:443/tcp")
+    assert [rq.kind.buttons[k].text() for k in ("all", "input", "app")] == ["Все  13", "Соединения  11", "Программы  2"]
+    assert "domain" not in rq.kind.buttons
+    rq.kind.set_value("input", True)
+    assert len(rq.queue.keys) == 11
+    rq.search.setText("203.0.113")
+    assert sorted(rq.queue.keys) == [1, 6, 7, 12]
+    rq.btn_all.click()                                  # выделяются только показанные
+    assert sorted(rq.queue.selected_keys()) == [1, 6, 7, 12] and rq.sel_label.text() == "Выделено: 4"
+    rq.search.setText("")
+    rq.kind.set_value("all", True)
+    rq.queue.clearSelection()
+    rq.queue.select_keys([1])
+    assert not rq.detail_box.isHidden()
+    texts = [w.text() for w in rq.detail_box.findChildren(type(rq.head))]
+    assert "9" in texts and "203.0.113.55:51822" in texts and "192.168.56.102:22" in texts
+    rq.queue.select_keys([1, 3])
+    assert rq.detail_box.isHidden()
+    rq.search.setText("danila")                          # поиск по пользователю программы
+    assert sorted(rq.queue.keys) == [2, 13]
+    rq.search.setText("tool")
+    assert rq.queue.keys == [13]
+    close(win)
+
+
+def test_requests_auto_note_and_countdown(app):
+    """Пояснение над очередью берётся из настроек; «Осталось» идёт назад на месте: таблица не перестраивается."""
+    import time as _t
+    win = open_window()
+    win.timer.stop()                                    # данные страницы меняются только вручную
+    c = win.client
+    rq = open_section(win, "requests")
+    wait_until(lambda: rq.timeout is not None)
+    assert rq.auto.text() == ("Без решения через 120 с: входящее — адрес источника в чёрный список на 24 ч; программа — "
+                              "запрет. Адреса администратора и своей подсети блокируются только по порту. "
+                              "Настройка — в «Настройках».")
+    c.timeout_set(input="port")
+    rq.refresh()
+    wait_until(lambda: "запрет только порта" in rq.auto.text())
+    now = _t.time()
+    for p in rq.prompts:
+        p["deadline"] = now + 3600
+    rq.prompts[0]["deadline"] = now + 20
+    rq.prompts[1]["deadline"] = now + 100
+    rq.render()
+    first, second = rq.prompts[0]["id"], rq.prompts[1]["id"]
+    left = lambda pid: rq.queue.item(rq.queue.keys.index(pid), 6)               # noqa: E731
+    assert left(first).text() in ("20 с", "21 с") and left(second).text() in ("100 с", "101 с")
+    red = COLORS["drop"].upper()
+    assert left(first).foreground().color().name().upper() == red
+    assert left(second).foreground().color().name().upper() != red
+    rq.queue.select_keys([first, second])
+    it, sig = left(first), rq.queue._sig
+    rq.prompts[0]["deadline"] = _t.time() + 7
+    rq.prompts[1]["deadline"] = _t.time() + 29
+    rq.tick()
+    assert left(first) is it and rq.queue._sig == sig                          # ячейка обновлена на месте
+    assert left(first).text() in ("7 с", "8 с") and sorted(rq.queue.selected_keys()) == sorted([first, second])
+    assert left(second).foreground().color().name().upper() == red             # меньше 30 с — красным
+    close(win)
+
+
+def test_demo_prompt_expiry_applies_auto_block():
+    """Через 120 с без решения запрос блокируется сам: адрес — в чёрный список, защищённый адрес — только порт,
+    программа — запрет; настройка «только порт» действует."""
+    import time as _t
+    c = demo()
+    mk = lambda pid, src, kind="input": {                                           # noqa: E731
+        "id": pid, "created": _t.time() - 130, "last": _t.time() - 5, "hits": 1, "kind": kind, "title": "t",
+        "deadline": _t.time() - 10, "info": {"src": src, "dst": "192.168.56.102", "dport": 22, "proto": "tcp",
+                                             "hook": "input"}}
+    c.prompts_[:] = [mk(70, "203.0.113.200"), mk(71, "10.10.0.5"), mk(72, "192.168.56.77"),
+                     {"id": 73, "created": _t.time() - 130, "last": _t.time() - 5, "hits": 1, "kind": "app", "title": "t",
+                      "deadline": _t.time() - 10, "info": {"path": "/home/danila/new-tool", "comm": "new-tool"}}]
+    assert c.prompts()["prompts"] == []
+    v = c._find("address", "", "203.0.113.200")
+    assert v and v["origin"] == "auto" and v["who"] == "rubezhd" and v["action"] == "deny"
+    assert v["origin_text"] == "нет решения за 120 с, запрос №70" and v["expires"] > _t.time() + 80000
+    assert c._find("address", "", "10.10.0.5") is None and c._find("address", "", "192.168.56.77") is None
+    assert c._find("port", "input", "10.10.0.5|tcp|22")["origin"] == "auto"               # свой адрес из списка защиты
+    assert c._find("port", "input", "192.168.56.77|tcp|22")["origin"] == "auto"           # подсеть LAN (автоматически)
+    assert c._find("app", "path", "/home/danila/new-tool")["action"] == "deny"
+    c.timeout_set(input="port")
+    c.prompts_[:] = [mk(80, "203.0.113.201")]
+    c.prompts()
+    assert c._find("address", "", "203.0.113.201") is None and c._find("port", "input", "203.0.113.201|tcp|22")
+
+
+def test_requests_mass_decision(app, monkeypatch):
+    """Массовое решение: подтверждение при нескольких запросах, итог «Запрещено: N, ошибок: M», чёрный список только
+    для входящих, выделение не теряется при обновлении."""
+    asked = yes_always(monkeypatch)
+    win = open_window()
+    c = win.client
+    shown = []
+    monkeypatch.setattr(win, "notify", lambda text, kind="info": shown.append((text, kind)))
+    rq = open_section(win, "requests")
+    # выделение сохраняется, когда данные запроса обновились
+    rq.queue.select_keys([4, 5])
+    next(p for p in c.prompts_ if p["id"] == 4)["hits"] = 99
+    rq.refresh()
+    wait_until(lambda: any(rq.queue.item(r, 3).text() == "99" for r in range(rq.queue.rowCount())))
+    assert sorted(rq.queue.selected_keys()) == [4, 5]
+    # один запрос исчез (решён в другом месте): ошибка не мешает остальным
+    c.prompts_[:] = [p for p in c.prompts_ if p["id"] != 5]
+    rq.b_deny.click()
+    wait_until(lambda: shown)
+    assert asked[-1][2] == "Запретить порт 2 запроса?"
+    assert shown[-1] == ("Запрещено: 1, ошибок: 1 — запрос 5 уже решён", "ok")
+    assert all(p["id"] not in (4, 5) for p in c.prompts()["prompts"])
+    assert c._find("port", "input", "198.51.100.14|tcp|22")["action"] == "deny"
+    # смешанное выделение: в чёрный список нельзя, подсказка объясняет; кнопка зовётся «Запретить»
+    rq.queue.select_keys([1, 2])
+    assert rq.b_deny.isEnabled() and not rq.b_bl.isEnabled() and "только адреса входящих" in rq.b_bl.toolTip()
+    assert rq.b_deny.text() == "Запретить"
+    # все входящие сразу — в чёрный список
+    rq.kind.set_value("input", True)
+    rq.btn_all.click()
+    n = len(rq.queue.keys)
+    assert n == 9 and rq.b_bl.isEnabled() and "Внести адрес" in rq.b_bl.toolTip()
+    rq.b_bl.click()
+    assert asked[-1][2] == f"Запретить и внести в чёрный список {n} запросов?"
+    wait_until(lambda: not rq.queue.keys)
+    nets = {i["net"] for i in c.blacklist()["items"]}
+    assert {"203.0.113.55/32", "198.18.0.5/32", "203.0.113.230/32", "10.10.0.31/32"} <= nets
+    assert shown[-1][0] == f"Внесено в чёрный список: {n}" and len(c.prompts()["prompts"]) == 2
+    # один запрос — без подтверждения; «разрешить один раз» (60 с)
+    rq.kind.set_value("all", True)
+    asked.clear()
+    rq.queue.select_keys([13])
+    rq.b_once.click()
+    wait_until(lambda: len(c.prompts()["prompts"]) == 1)
+    assert not asked and shown[-1][0] == "Разрешено один раз: 1"
+    assert c._find("app", "file", "/home/danila/tool")["expires"] > 0
+    close(win)
+
+
+def test_deny_to_blacklist_from_queue(app):
+    """«В чёрный список»: адрес в чёрном списке виден на вкладке «Адреса», в «Принятых решениях» и в блоке правил."""
+    win = open_window()
+    c = win.client
+    rq = open_section(win, "requests")
+    rq.queue.select_keys([3])
+    assert rq.b_bl.isEnabled()
+    rq.b_bl.click()
+    wait_until(lambda: any(i["net"] == "10.10.0.31/32" for i in c.blacklist()["items"]))
+    item = next(i for i in c.blacklist()["items"] if i["net"] == "10.10.0.31/32")
+    assert item["source"] == "по запросу №3" and item["who"] == "dorlov" and item["id"]
+    wait_until(lambda: 3 not in rq.queue.keys)
+    wait_until(lambda: item["id"] in rq.table.keys)
+    bl = open_section(win, "blacklist")
+    assert "10.10.0.31/32" in bl.table.keys
+    assert "10.10.0.31" in c.rules()["managed"]["text"]
+    close(win)
+
+
+def test_requests_decisions_table_and_filter(app):
+    win = open_window()
+    c = win.client
+    rq = open_section(win, "requests")
+    heads = [rq.table.horizontalHeaderItem(i).text() for i in range(rq.table.columnCount())]
+    assert heads == ["Время", "Кто", "Вид", "Объект", "Действие", "Происхождение", "Действует до", "Где видно"]
+    vs = c.verdicts()["verdicts"]
+    assert len(rq.table.keys) == len(vs) == 19
+    assert rq.table.keys == [v["id"] for v in vs]
+    row = rq.table.keys.index(next(v["id"] for v in vs if v["object"] == "198.51.100.140|tcp|443"))
+    cell = lambda r, col: rq.table.item(r, col).text()                      # noqa: E731
+    assert (cell(row, 2), cell(row, 3), cell(row, 4), cell(row, 5), cell(row, 6), cell(row, 7)) == (
+        "адрес → порт", "198.51.100.140 → порт 443/tcp", "● разрешено", "по запросу №8", "бессрочно", "Соединения")
+    assert {cell(r, 2) for r in range(rq.table.rowCount())} == {"адрес", "адрес → порт", "программа", "сайт"}
+    assert {cell(r, 5) for r in range(rq.table.rowCount())} >= {"вручную", "разрыв соединения", "по запросу №12",
+                                                                "нет решения за 120 с, запрос №27"}
+    ask = next(r for r in range(rq.table.rowCount()) if cell(r, 3) == "python3.12")
+    assert cell(ask, 4) == "◆ спросить"
+    rq.filter.set_value("deny", True)
+    assert 0 < len(rq.table.keys) < 19
+    assert all(cell(r, 4) == "■ запрещено" for r in range(rq.table.rowCount()))
+    assert all(cell(r, 7).startswith(("Чёрный список →", "Приложения")) or "Правила" in cell(r, 7)
+               for r in range(rq.table.rowCount()))
+    rq.filter.set_value("allow", True)
+    assert all(cell(r, 4) == "● разрешено" for r in range(rq.table.rowCount()))
+    assert rq.filter.buttons["allow"].text().startswith("Разрешено") and "ask" not in rq.filter.buttons
+    close(win)
+
+
+def test_blacklist_tabs_unified(app, monkeypatch):
+    """Чёрный список — представление единых решений: источник, имена программ, снятие везде."""
+    asked = yes_always(monkeypatch)
+    win = open_window()
+    c = win.client
+    bl = open_section(win, "blacklist")
+    assert bl.subtitle() == "Всё, что запрещено: адреса, порты, программы, сайты"
+    assert [bl.view.buttons[k].text() for k in ("addr", "ports", "apps", "sites")] == [
+        "Адреса  9", "Порты  2", "Приложения  3", "Сайты  2"]
+    heads = [bl.table.horizontalHeaderItem(i).text() for i in range(bl.table.columnCount())]
+    assert heads[:5] == ["Адрес / подсеть", "Откуда", "Причина", "Кто", "Добавлен"]
+    rows = {k: i for i, k in enumerate(bl.table.keys)}
+    src = lambda net: bl.table.item(rows[net], 1).text()                  # noqa: E731
+    assert src("203.0.113.47/32") == "по запросу №12" and src("192.0.2.88/32") == "разрыв соединения"
+    assert src("203.0.113.9/32") == "вручную" and src("198.51.100.71") == "правила / командная строка"
+    assert src("203.0.113.231/32") == "нет решения за 120 с, запрос №11"
+    assert bl.table.item(rows["203.0.113.47/32"], 2).text() == "перебор паролей SSH"
+    assert bl.table.item(rows["203.0.113.47/32"], 3).text() == "dorlov"
+    assert bl.table.item(rows["198.51.100.71"], 3).text() == "—"
+    assert bl.stack.currentIndex() == 0 and not bl.del_btn.isEnabled()
+    # адрес с решением снимается по id и исчезает из всех разделов
+    vid = c._find("address", "", "192.0.2.88")["id"]
+    bl.table.selectRow(rows["192.0.2.88/32"])
+    bl.del_btn.click()
+    assert asked[-1][1] == "Снять блокировку"
+    wait_until(lambda: "192.0.2.88/32" not in bl.table.keys)
+    assert not any(v["id"] == vid for v in c.verdicts()["verdicts"]) and "192.0.2.88" not in c.rules()["managed"]["text"]
+    # адрес без решения (правила, командная строка) — через /api/blacklist
+    bl.table.selectRow(bl.table.keys.index("192.0.2.0/26"))
+    bl.del_btn.click()
+    wait_until(lambda: "192.0.2.0/26" not in bl.table.keys)
+    # порты
+    bl.view.set_value("ports", True)
+    assert bl.stack.currentIndex() == 1
+    heads = [bl.ports_table.horizontalHeaderItem(i).text() for i in range(bl.ports_table.columnCount())]
+    assert heads == ["Адрес устройства", "Порт", "Узел", "Кто", "Когда", "Действует до", "Основание"]
+    t = bl.ports_table
+    assert t.keys == [d["id"] for d in c.blacklist()["ports"]] and len(t.keys) == 2 and not bl.b_port.isEnabled()
+    row = {t.item(r, 0).text(): r for r in range(t.rowCount())}
+    cell = lambda r, col: t.item(r, col).text()                            # noqa: E731
+    assert (cell(row["10.10.0.77"], 1), cell(row["10.10.0.77"], 2), cell(row["10.10.0.77"], 6)) == (
+        "5432/tcp", "транзит → 10.10.0.20", "по запросу №16")
+    assert cell(row["10.10.0.5"], 6) == "нет решения за 120 с, запрос №9"
+    t.selectRow(row["10.10.0.77"])
+    assert bl.b_port.isEnabled()
+    bl.b_port.click()
+    wait_until(lambda: len(t.keys) == 1)
+    assert asked[-1][1] == "Снять запрет" and "10.10.0.77 → порт 5432/tcp" in asked[-1][2] and "везде" in asked[-1][2]
+    # приложения: «Программа» — название, путь в подсказке, «Источник» — происхождение
+    bl.view.set_value("apps", True)
+    assert bl.stack.currentIndex() == 2
+    a = bl.apps_table
+    heads = [a.horizontalHeaderItem(i).text() for i in range(a.columnCount())]
+    assert heads == ["Программа", "Область", "Пользователь", "Источник", "Кто", "Когда", "Действует до"]
+    names = {a.item(r, 0).text(): r for r in range(a.rowCount())}
+    assert set(names) == {"miner", "netcat", "папка /tmp/"}
+    assert a.item(names["netcat"], 0).toolTip() == "/usr/bin/nc.openbsd"
+    assert (a.item(names["netcat"], 1).text(), a.item(names["netcat"], 3).text()) == ("программа", "по запросу №33")
+    assert (a.item(names["папка /tmp/"], 1).text(), a.item(names["папка /tmp/"], 3).text()) == ("папка", "вручную")
+    assert a.item(names["miner"], 3).text() == "нет решения за 120 с, запрос №27"
+    a.selectRow(names["miner"])
+    bl.b_app.click()
+    wait_until(lambda: "miner" not in {a.item(r, 0).text() for r in range(a.rowCount())})
+    assert c.apps()["apps"][-1]["state"] == "mode"                          # программа снова — по режиму работы
+    # сайты
+    bl.view.set_value("sites", True)
+    assert bl.stack.currentIndex() == 3
+    st = bl.sites_table
+    heads = [st.horizontalHeaderItem(i).text() for i in range(st.columnCount())]
+    assert heads == ["Сайт", "Источник", "Кто", "Когда", "Действует до"]
+    assert [st.item(r, 0).text() for r in range(st.rowCount())] == ["sberbank-online.xyz", "casino-bonus.top"]
+    assert st.item(0, 1).text() == "по запросу №14" and st.item(1, 1).text() == "вручную"
+    st.selectRow(0)
+    bl.b_site.click()
+    wait_until(lambda: len(st.keys) == 1)
+    assert c._find("site", "", "sberbank-online.xyz") is None
+    d = next(x for x in c.sites()["domains"] if x["name"] == "sberbank-online.xyz")
+    assert d["exception"] is None
+    # выбранная вкладка не сбрасывается при обновлении
+    bl.refresh()
+    wait_until(lambda: not bl.loading)
+    assert bl.view.value == "sites" and bl.stack.currentIndex() == 3
+    close(win)
+
+
+def test_blacklist_operator_cannot_remove_admin_decisions(app, monkeypatch):
+    yes_always(monkeypatch)
+    win = open_window("operator")
+    bl = open_section(win, "blacklist")
+    bl.view.set_value("apps", True)
+    a = bl.apps_table
+    names = {a.item(r, 0).text(): r for r in range(a.rowCount())}
+    a.selectRow(names["папка /tmp/"])                                        # решение по папке — администратор
+    assert not bl.b_app.isEnabled() and bl.b_app.toolTip() == "Решения по пакету и папке снимает администратор"
+    a.selectRow(names["netcat"])                                             # решение по пути — оператор
+    assert bl.b_app.isEnabled()
+    close(win)
+
+
+def test_apps_single_table_states_and_filters(app, monkeypatch):
+    """«Приложения»: одна таблица с названиями и состояниями, фильтр со счётчиками, поиск, подробности."""
+    asked = yes_always(monkeypatch)
+    win = open_window()
+    c = win.client
+    ap = open_section(win, "apps")
+    wait_until(lambda: len(ap.table.keys) == 13)
+    assert not hasattr(ap, "view") and not hasattr(ap, "stack") and not hasattr(ap, "dec") and not hasattr(ap, "b_group")
+    assert "Фильтр программ включён" in ap.cg_state.text() and "«Интерактивный»" in ap.cg_hint.text()
+    assert not ap.alarm.isHidden() and "Изменённых программ из пакетов: 1" in ap.alarm.text()
+    heads = [ap.table.horizontalHeaderItem(i).text() for i in range(ap.table.columnCount())]
+    assert heads == ["Название", "Пакет", "Происхождение", "Состояние", "Последняя активность", "Куда"]
+    rows = {k: i for i, k in enumerate(ap.table.keys)}
+    state = lambda path: ap.table.item(rows[path], 3).text()                    # noqa: E731
+    assert state("/snap/firefox/6738/usr/lib/firefox/firefox") == "● разрешена"
+    assert state("/usr/libexec/gnome-terminal-server") == "● разрешена (из пакета)"
+    assert state("/usr/bin/curl") == "⏱ ждёт решения" and state("/home/danila/tool") == "⏱ ждёт решения"
+    assert state("/usr/bin/python3.12") == "◆ спросить" and state("/var/ossec/bin/wazuh-modulesd") == "○ по режиму работы"
+    assert state("/usr/bin/nc.openbsd") == "■ запрещена" and state("/usr/sbin/sshd") == "■ запрещена (изменена)"
+    assert state("/opt/monitor/bin/agent") == "● разрешена"                      # решение по папке
+    name = ap.table.item(rows["/snap/firefox/6738/usr/lib/firefox/firefox"], 0)
+    assert name.text() == "Firefox" and name.font().bold()
+    assert "/snap/firefox/6738/usr/lib/firefox/firefox" in name.toolTip() and "Веб-браузер" in name.toolTip()
+    assert ap.table.item(rows["/usr/bin/curl"], 1).text() == "curl" and ap.table.item(rows["/home/danila/tool"], 1).text() == "—"
+    assert ap.table.item(rows["/usr/bin/curl"], 5).text() == "www.gogle.com, 1.1.1.1:443/tcp"
+    assert ap.table.item(rows["/usr/sbin/sshd"], 2).text().startswith("⚠ из пакета, но изменена")
+    assert "8.5.0-2ubuntu10.6" in ap.table.item(rows["/usr/bin/curl"], 2).toolTip()
+    assert [ap.filter.buttons[k].text() for k, _ in ap.filter.items.items()] == [
+        "Все  13", "Разрешены  6", "Запрещены  3", "Спросить  1", "По режиму  1", "Ждут решения  2"]
+    ap.filter.set_value("pending", True)
+    assert sorted(ap.table.keys) == ["/home/danila/tool", "/usr/bin/curl"]
+    ap.filter.set_value("all", True)
+    ap.search.setText("ossec")                                                   # поиск по пути
+    assert ap.table.keys == ["/var/ossec/bin/wazuh-modulesd"]
+    ap.search.setText("netcat")                                                  # по названию и по пакету
+    assert ap.table.keys == ["/usr/bin/nc.openbsd"]
+    ap.search.setText("Терминал")
+    assert ap.table.keys == ["/usr/libexec/gnome-terminal-server"]
+    ap.search.setText("")
+    # подробности одной программы; для ждущей — переход в «Запросы»
+    ap.table.select_keys(["/usr/bin/curl"])
+    assert not ap.detail_box.isHidden()
+    texts = [w.text() for w in ap.detail_box.findChildren(type(ap.cg_state))]
+    assert "/usr/bin/curl" in texts and "curl, версия 8.5.0-2ubuntu10.6" in texts
+    assert any("www.gogle.com" in t for t in texts)
+    btn = next(b for b in ap.detail_box.findChildren(type(ap.cg_btn)) if b.text() == "Открыть в «Запросах»")
+    btn.click()
+    assert win.current == "requests"
+    win.show_section("apps")
+    wait_until(lambda: not ap.loading)
+    ap.table.select_keys(["/usr/bin/nc.openbsd"])
+    texts = [w.text() for w in ap.detail_box.findChildren(type(ap.cg_state))]
+    assert any("kmarina" in t and "срок: " in t for t in texts)
+    # множественный выбор: запретить обе ждущие программы (verdicts/many, область path)
+    ap.table.select_keys(["/usr/bin/curl", "/home/danila/tool"])
+    assert ap.sel_label.text() == "Выделено: 2" and ap.detail_box.isHidden()
+    ap.b_deny.click()
+    wait_until(lambda: c._find("app", "path", "/home/danila/tool") and c._find("app", "path", "/usr/bin/curl"))
+    wait_until(lambda: state("/usr/bin/curl") == "■ запрещена" and state("/home/danila/tool") == "■ запрещена")
+    assert c._find("app", "path", "/usr/bin/curl")["scope"] == "path" and not asked
+    assert [p["id"] for p in c.prompts()["prompts"] if p["kind"] == "app"] == []      # запросы по ним закрыты
+    ap.table.select_keys(["/usr/bin/curl"])
+    ap.b_mode.click()                                                            # «По режиму работы» снимает решение
+    wait_until(lambda: c._find("app", "path", "/usr/bin/curl") is None)
+    wait_until(lambda: state("/usr/bin/curl") == "● разрешена (из пакета)")
+    ap.table.select_keys(["/usr/bin/python3.12"])
+    ap.b_allow.click()
+    wait_until(lambda: state("/usr/bin/python3.12") == "● разрешена")
+    assert ap.b_ask.isEnabled()
+    ap.b_ask.click()                                                             # «Спросить» — администратор
+    wait_until(lambda: state("/usr/bin/python3.12") == "◆ спросить")
+    # выключение фильтра программ — с подтверждением; в «Настройках» — та же кнопка
+    ap.cg_btn.click()
+    wait_until(lambda: not c.cgroup_on)
+    assert asked[-1][1] == "Выключить фильтр программ"
+    st = open_section(win, "settings")
+    wait_until(lambda: st.cg_btn.text() == "Включить фильтр программ")
+    st.cg_btn.click()
+    wait_until(lambda: c.cgroup_on)
+    close(win)
+
+
+def test_apps_add_program_and_rights(app, monkeypatch):
+    from PyQt6.QtWidgets import QDialog
+    from rubezh.gui.pages import apps as apps_page
+    win = open_window()
+    c = win.client
+    ap = open_section(win, "apps")
+    wait_until(lambda: len(ap.table.keys) == 13)
+    dlg = apps_page.AddAppDialog(ap, c, True)
+    wait_until(lambda: len(dlg.table.keys) == 12)
+    assert not dlg.b_allow.isEnabled()
+    dlg.search.setText("vlc")
+    wait_until(lambda: dlg.table.keys == ["/usr/bin/vlc"])
+    assert dlg.table.item(0, 0).text() == "VLC" and dlg.table.item(0, 2).text() == "vlc"
+    dlg.table.selectRow(0)
+    assert dlg.b_allow.isEnabled() and dlg.b_deny.isEnabled() and dlg.b_ask.isEnabled()
+    dlg.b_ask.click()
+    assert dlg.choice[0] == "ask" and dlg.choice[1]["path"] == "/usr/bin/vlc"
+    dlg.close()
+    assert not apps_page.AddAppDialog(ap, c, False).b_ask.isEnabled()
+
+    class FakeDialog:
+        choice = ("deny", {"name": "VLC", "path": "/usr/bin/vlc", "pkg": "vlc"})
+
+        def __init__(self, parent, client, admin):
+            pass
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(apps_page, "AddAppDialog", FakeDialog)
+    ap.b_add.click()
+    wait_until(lambda: c._find("app", "path", "/usr/bin/vlc"))
+    assert c._find("app", "path", "/usr/bin/vlc")["action"] == "deny"
+    close(win)
+    oper = open_window("operator")
+    ap = open_section(oper, "apps")
+    wait_until(lambda: len(ap.table.keys) == 13)
+    ap.table.select_keys(["/usr/bin/python3.12"])
+    assert ap.b_allow.isEnabled() and ap.b_mode.isEnabled() and not ap.b_ask.isEnabled()
+    assert "администратор" in ap.b_ask.toolTip()
+    close(oper)
+
+
+# ---------- этап 18: «Сайты» (этап 20: решения в одной таблице) ----------
+def test_sites_page_visits_and_decisions(app, monkeypatch):
+    """«Сайты»: карточка фильтра, одна таблица посещений с решениями, фильтры, решения для нескольких сайтов сразу,
+    сайты с решением без посещений, «Добавить сайт…», проверка имени."""
+    from PyQt6.QtWidgets import QDialog
     from rubezh.gui.pages import sites as sites_page
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    yes_always(monkeypatch)
+    win = open_window()
+    c = win.client
+    assert [k for k, _, _ in SECTIONS].index("sites") == [k for k, _, _ in SECTIONS].index("apps") + 1
+    sp = open_section(win, "sites")
+    wait_until(lambda: len(sp.table.keys) == 11)                        # 10 посещений и casino-bonus.top без посещений
+    assert not hasattr(sp, "ex") and not hasattr(sp, "dec") and not hasattr(sp, "b_forget") and not hasattr(sp, "b_ask")
+    assert [sp.view.buttons[k].text() for k in sp.view.buttons] == ["Посещения", "Списки"]
+    heads = [sp.table.horizontalHeaderItem(i).text() for i in range(sp.table.columnCount())]
+    assert heads == ["Сайт", "Категория", "Причина", "Кто", "Всего / отказов", "Последнее", "Итог", "Решение"]
+    assert "Фильтр сайтов включён" in sp.f_state.text() and "сразу блокируются" in sp.f_hint.text()
+    assert "запрос" not in sp.f_hint.text().replace("запросов оператору нет", "")
+    assert "108\xa0756 имён, обновлены" in sp.lists_lbl.text() and sp.upd_btn.isEnabled()
+    assert "ожидают решения" not in sp.counters.text() and "заблокировано за сутки: 36" in sp.counters.text()
+    assert sp.noquic.isChecked() and not sp.nodoh.isChecked() and "известных серверов DoH: 37" in sp.nodoh_note.text()
+    rows = {k: i for i, k in enumerate(sp.table.keys)}
+    item = lambda name, col: sp.table.item(rows[name], col)             # noqa: E731
+    assert item("login.evil-bank.xyz", 1).text() == "■ опасный" and item("login.evil-bank.xyz", 6).text() == "■ блокируется"
+    assert item("login.evil-bank.xyz", 4).text() == "7 / 7" and item("login.evil-bank.xyz", 7).text() == "○ по режиму работы"
+    assert item("www.gogle.com", 1).text() == "▲ подозрительный" and item("www.gogle.com", 6).text() == "■ блокируется"
+    assert "google.com" in item("www.gogle.com", 2).text()
+    assert item("sberbank-online.xyz", 7).text() == "■ запрещён" and item("vk.com", 7).text() == "● разрешён"
+    assert item("vk.com", 1).text() == "◆ есть решение" and item("yandex.ru", 7).text() == "○ по режиму работы"
+    assert item("casino-bonus.top", 7).text() == "■ запрещён" and item("casino-bonus.top", 4).text() == "0 / 0"
+    assert item("dns.google", 1).text() == "● сервер DoH"
+    assert item("yandex.ru", 1).text() == "обычный" and item("yandex.ru", 6).text() == "● разрешён"
+    assert item("www.cloudflare.com", 0).text().endswith("[ECH]") and "шифрует" in item("www.cloudflare.com", 0).toolTip()
+    assert item("portal.zavod-rubezh.ru", 3).text() == "10.10.0.2, 10.10.0.15 и ещё 1"
+    # фильтры и поиск
+    sp.filter.set_value("bad", True)                                    # с решением категория — «есть решение»
+    wait_until(lambda: sorted(sp.table.keys) == ["login.evil-bank.xyz", "www.gogle.com"])
+    sp.filter.set_value("denied", True)
+    wait_until(lambda: sorted(sp.table.keys) == ["dns.google", "login.evil-bank.xyz", "sberbank-online.xyz"])
+    sp.filter.set_value("decided", True)
+    wait_until(lambda: sorted(sp.table.keys) == ["casino-bonus.top", "sberbank-online.xyz", "vk.com"])
+    sp.filter.set_value("all", True)
+    sp.search.setText("evil")
+    wait_until(lambda: sp.table.keys == ["login.evil-bank.xyz"])
+    sp.search.setText("")
+    wait_until(lambda: len(sp.table.keys) == 11)
+    # решение сразу для нескольких сайтов: объект — основной домен
+    rows = {k: i for i, k in enumerate(sp.table.keys)}
+    assert not sp.b_deny.isEnabled() and sp.sel_label.text().startswith("Выделите")
+    sp.table.select_keys(["www.gogle.com", "yandex.ru"])
+    assert sp.b_deny.isEnabled() and sp.sel_label.text() == "Выделено: 2"
+    assert "всех его поддоменов" in sp.b_deny.toolTip()
+    sp.b_deny.click()
+    wait_until(lambda: c._find("site", "", "gogle.com") and c._find("site", "", "yandex.ru"))
+    assert c._find("site", "", "gogle.com")["action"] == "deny" and c._find("site", "", "gogle.com")["origin"] == "manual"
+    wait_until(lambda: sp.table.item(rows["www.gogle.com"], 7).text() == "■ запрещён")
+    # «По режиму работы» снимает решение, и сайт без посещений исчезает из списка
+    sp.table.select_keys(["vk.com", "casino-bonus.top"])
+    sp.b_mode.click()
+    wait_until(lambda: c._find("site", "", "vk.com") is None and c._find("site", "", "casino-bonus.top") is None)
+    wait_until(lambda: "casino-bonus.top" not in sp.table.keys and len(sp.table.keys) == 10)
+    assert sp.table.item(sp.table.keys.index("vk.com"), 7).text() == "○ по режиму работы"
+    sp.table.select_keys(["vk.com"])
+    sp.b_allow.click()
+    wait_until(lambda: c._find("site", "", "vk.com") and c._find("site", "", "vk.com")["action"] == "allow")
+    # «Добавить сайт…»
+    class FakeDialog:
+        def __init__(self, parent):
+            pass
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def value(self):
+            return "example.org", "deny"
+
+    monkeypatch.setattr(sites_page, "AddSiteDialog", FakeDialog)
+    sp.b_add.click()
+    wait_until(lambda: c._find("site", "", "example.org"))
+    wait_until(lambda: "example.org" in sp.table.keys)
+    assert sp.table.item(sp.table.keys.index("example.org"), 7).text() == "■ запрещён"
+    # проверка имени
+    sp.check_in.setText("gogle.com")
+    sp.check_btn.click()
+    wait_until(lambda: sp.check_result is not None and sp.check_result["name"] == "gogle.com")
+    assert not sp.check_res.isHidden() and "есть решение" in sp.check_res.text() and "google.com" in sp.check_res.text()
+    sp.check_in.setText("evil-bank.xyz")
+    sp.check_btn.click()
+    wait_until(lambda: sp.check_result is not None and sp.check_result["name"] == "evil-bank.xyz")
+    assert "опасный" in sp.check_res.text()
+    sp.check_in.setText("не имя")
+    sp.check_btn.click()
+    wait_until(lambda: any("недопустимое имя" in k for k in win.recent))
+    wait_until(lambda: sp.check_btn.isEnabled())
+    close(win)
+
+
+def test_add_site_dialog(app):
+    from rubezh.gui.pages.sites import AddSiteDialog
+    from PyQt6.QtWidgets import QDialogButtonBox
+    d = AddSiteDialog(None)
+    ok = d.bb.button(QDialogButtonBox.StandardButton.Ok)
+    assert not ok.isEnabled()
+    d.name.setText("  Example.org ")
+    d.action.setCurrentIndex(d.action.findData("allow"))
+    assert ok.isEnabled() and d.value() == ("Example.org", "allow")
+    d.close()
+
+
+def test_sites_lists_and_protect(app, monkeypatch, tmp_path):
+    from PyQt6.QtWidgets import QDialog, QFileDialog
+    from rubezh.gui.pages import sites as sites_page
+    yes_always(monkeypatch)
     win = open_window()
     c = win.client
     sp = open_section(win, "sites")
-    wait_until(lambda: len(sp.table.keys) == 10)
-    # исключения
-    sp.view.set_value("ex", True)
-    assert sp.stack.currentIndex() == 1 and not sp.filter.isVisibleTo(sp)
-    wait_until(lambda: sp.ex.keys == [1, 2])
-    assert sp.ex.item(0, 0).text() == "vk.com" and sp.ex.item(0, 1).text() == "разрешить"
-    sp.ex_name.setText("example.org")
-    sp.ex_act.setCurrentIndex(sp.ex_act.findData("deny"))
-    sp.ex_add.click()
-    wait_until(lambda: any(e["name"] == "example.org" and e["action"] == "deny" for e in c.site_ex))
-    wait_until(lambda: len(sp.ex.keys) == 3)
-    assert not sp.ex_name.text()
-    sp.ex.selectRow(0)
-    sp.b_exdel.click()
-    wait_until(lambda: len(c.site_ex) == 2)
+    wait_until(lambda: len(sp.table.keys) == 11)
     # списки
     sp.view.set_value("lists", True)
+    assert sp.stack.currentIndex() == 1 and not sp.filter.isVisibleTo(sp) and not sp.b_add.isVisibleTo(sp)
     wait_until(lambda: len(sp.src.keys) == 4)
     assert sp.src.item(0, 0).text() == "☑" and sp.src.item(3, 0).text() == "☐"
     assert sp.src.item(1, 3).text() == "94\xa0312" and sp.src.item(0, 5).text() == "● загружен"
@@ -1176,14 +1336,12 @@ def test_sites_exceptions_lists_and_protect(app, monkeypatch, tmp_path):
 def test_sites_viewer_and_operator_rights(app):
     viewer = open_window("viewer")
     sp = open_section(viewer, "sites")
-    wait_until(lambda: len(sp.table.keys) == 10)
-    sp.table.selectRow(sp.table.keys.index("sberbank-online.xyz"))
+    wait_until(lambda: len(sp.table.keys) == 11)
+    sp.table.select_keys(["sberbank-online.xyz"])
     assert not sp.f_btn.isEnabled() and not sp.upd_btn.isEnabled()
     assert not sp.noquic.isEnabled() and not sp.nodoh.isEnabled()
-    assert not sp.b_allow.isEnabled() and not sp.b_deny.isEnabled() and not sp.b_ask.isEnabled()
-    assert not sp.b_forget.isEnabled()
-    assert not sp.ex_add.isEnabled() and not sp.b_srcadd.isEnabled() and not sp.b_import.isEnabled()
-    assert not sp.prot_add.isEnabled()
+    assert not sp.b_allow.isEnabled() and not sp.b_deny.isEnabled() and not sp.b_mode.isEnabled() and not sp.b_add.isEnabled()
+    assert not sp.b_srcadd.isEnabled() and not sp.b_import.isEnabled() and not sp.prot_add.isEnabled()
     sp.check_in.setText("evil-bank.xyz")                               # проверка имени доступна всем ролям
     assert sp.check_btn.isEnabled()
     sp.check_btn.click()
@@ -1192,75 +1350,185 @@ def test_sites_viewer_and_operator_rights(app):
     close(viewer)
     oper = open_window("operator")
     sp = open_section(oper, "sites")
-    wait_until(lambda: len(sp.table.keys) == 10)
-    sp.table.selectRow(sp.table.keys.index("sberbank-online.xyz"))
-    assert sp.b_forget.isEnabled() and not sp.b_allow.isEnabled() and not sp.f_btn.isEnabled()
+    wait_until(lambda: len(sp.table.keys) == 11)
+    sp.table.select_keys(["sberbank-online.xyz"])
+    assert sp.b_allow.isEnabled() and sp.b_mode.isEnabled() and sp.b_add.isEnabled() and not sp.f_btn.isEnabled()
     close(oper)
 
 
-def test_sites_in_overview_connections_and_journal(app):
+def test_rules_managed_block(app, monkeypatch):
+    """«Правила → Решения»: блок только для чтения, список решений, «Снять» удаляет решение везде."""
+    asked = yes_always(monkeypatch)
     win = open_window()
-    ov = open_section(win, "overview")
-    wait_until(lambda: not ov.sites_card.isHidden())
-    assert ov.sites_value.text() == "41" and "ожидают решения: 1" in ov.sites_text.text()
-    texts = [ov.events.item(r, 3).text() for r in range(ov.events.rowCount())]
-    assert any(t.endswith("→ login.evil-bank.xyz (203.0.113.77:443)") for t in texts)
-    win.client.sites_on = False
-    ov.refresh()
-    wait_until(lambda: "выключен" in ov.sites_text.text())
-    assert ov.sites_value.isHidden()
-    cn = open_section(win, "connections")
-    assert cn.table.horizontalHeaderItem(4).text() == "Сайт"
-    assert "www.gogle.com" in {cn.table.item(r, 4).text() for r in range(cn.table.rowCount())}
-    cn.search.setText("gogle")
-    wait_until(lambda: len(cn.table.keys) == 1)
-    jr = open_section(win, "journal")
-    jr.kind.setCurrentIndex(jr.kind.findData("domain"))
-    wait_until(lambda: jr.events and all(e["kind"] == "domain" for e in jr.events))
-    texts = [jr.table.item(r, 3).text() for r in range(jr.table.rowCount())]
-    assert any("→ login.evil-bank.xyz (203.0.113.77:443)" in t for t in texts)
-    jr.table.selectRow(0)
-    assert "Сайт: " in jr.detail.text()
+    c = win.client
+    rl = open_section(win, "rules")
+    wait_until(lambda: rl.data is not None and rl.managed_table.keys)
+    assert len(rl.managed_table.keys) == 13 and rl.view.buttons["managed"].text() == "Решения  13"
+    rl.view.buttons["managed"].click()
+    assert rl.view.value == "managed" and rl.stack.currentIndex() == 2
+    text = rl.managed_text.toPlainText()
+    assert rl.managed_text.isReadOnly() and "управляется Рубежом" in text
+    assert 'app path "/usr/bin/nc.openbsd" reject' in text and "elements = { 203.0.113.47" in text
+    assert "rzd_sites" in text and "ip saddr 10.10.0.77 tcp dport 5432 drop" in text
+    assert rl.managed_err.isHidden()
+    heads = [rl.managed_table.horizontalHeaderItem(i).text() for i in range(rl.managed_table.columnCount())]
+    assert heads == ["Вид", "Объект", "Происхождение", "Кто", "Срок"]
+    nc = c._find("app", "path", "/usr/bin/nc.openbsd")["id"]
+    r = rl.managed_table.keys.index(nc)
+    assert [rl.managed_table.item(r, k).text() for k in range(4)] == ["программа", "netcat", "по запросу №33", "kmarina"]
+    folder = rl.managed_table.keys.index(c._find("app", "folder", "/tmp/")["id"])
+    assert rl.managed_table.item(folder, 0).text() == "программа (папка)"
+    assert not rl.managed_del.isEnabled()
+    rl.managed_table.selectRow(r)
+    assert rl.managed_del.isEnabled()
+    rl.managed_del.click()
+    wait_until(lambda: nc not in rl.managed_table.keys)
+    assert asked[-1][1] == "Снять решение" and "Решение будет удалено везде" in asked[-1][2]
+    assert c._find("app", "path", "/usr/bin/nc.openbsd") is None and "nc.openbsd" not in c.rules()["managed"]["text"]
+    wait_until(lambda: "nc.openbsd" not in rl.managed_text.toPlainText())
+    # ошибка блока показывается предупреждением
+    rl.data["managed"]["error"] = "ошибка компиляции блока"
+    rl.render_managed()
+    assert not rl.managed_err.isHidden()
     close(win)
+    oper = open_window("operator")
+    rl = open_section(oper, "rules")
+    wait_until(lambda: rl.managed_table.keys)
+    c0 = next(v["id"] for v in rl.managed()["verdicts"] if v["kind"] == "address")
+    rl.managed_table.selectRow(rl.managed_table.keys.index(next(v["id"] for v in rl.managed()["verdicts"]
+                                                                if v["scope"] == "folder")))
+    assert not rl.managed_del.isEnabled()                               # решение по папке — администратор
+    rl.managed_table.selectRow(rl.managed_table.keys.index(c0))
+    assert rl.managed_del.isEnabled()                                   # решение по адресу — оператор
+    close(oper)
 
 
-def test_domain_prompt_rows():
-    """Запрос вида «сайт»: подпись вида, сведения о сайте (не «входящее соединение»)."""
-    import time as _t
-    from rubezh.gui import fmt
-    from rubezh.gui.widgets import prompt_rows
-    p = {"id": 7, "created": _t.time(), "last": _t.time(), "hits": 2, "kind": "domain",
-         "title": "/usr/bin/firefox открывает www.gogle.com — похож на google.com (пропущена буква)",
-         "info": {"domain": "www.gogle.com", "registrable": "gogle.com", "reason": "похож на google.com (пропущена буква)",
-                  "client": "/usr/bin/firefox", "src": "192.168.56.102", "dst": "93.184.216.34", "dport": 443,
-                  "proto": "tcp", "hook": "connect", "via": "tls,dns"}}
-    rows = dict(prompt_rows(p))
-    assert fmt.KIND["domain"] == "Сайт"
-    assert rows["Сайт"] == "www.gogle.com" and rows["Основной домен"] == "gogle.com"
-    assert rows["Кто обращается"] == "/usr/bin/firefox" and rows["Адрес"] == "93.184.216.34:443"
-    assert rows["Имя получено из"] == "TLS (SNI), DNS" and "Направление" not in rows and "Откуда" not in rows
+def test_settings_timeout_card(app, monkeypatch):
+    """«Настройки → Нет решения за 120 с»: действие, срок, «никогда не блокировать автоматически»."""
+    win = open_window()
+    c = win.client
+    st = open_section(win, "settings")
+    wait_until(lambda: st.timeout is not None and st.tm_protect.keys)
+    assert st.tm_title.text() == "Нет решения за 120 с"
+    assert st.tm_input.currentData() == "blacklist" and st.tm_ttl.currentData() == 86400
+    assert st.tm_protect.keys == ["10.10.0.5/32"] and st.tm_auto.isChecked()
+    assert "192.168.56.0/24 — своя подсеть (enp0s8)" in st.tm_auto_list.text()
+    assert "192.168.56.1/32 — адрес входа администратора dorlov" in st.tm_auto_list.text()
+    assert st.tm_input.isEnabled() and st.tm_note.isHidden()
+    st.tm_input.setCurrentIndex(1)
+    st.tm_input.activated.emit(1)                                      # выбор пользователя
+    wait_until(lambda: c.timeout["input"] == "port")
+    st.tm_ttl.setCurrentIndex(1)
+    st.tm_ttl.activated.emit(1)
+    wait_until(lambda: c.timeout["ttl"] == 604800)
+    st.tm_net.setText("не адрес")
+    st.tm_add_btn.click()
+    assert c.timeout["protect"] == ["10.10.0.5/32"]
+    st.tm_net.setText("192.0.2.0/24")
+    st.tm_add_btn.click()
+    wait_until(lambda: c.timeout["protect"] == ["10.10.0.5/32", "192.0.2.0/24"])
+    wait_until(lambda: st.tm_protect.keys == ["10.10.0.5/32", "192.0.2.0/24"])
+    assert not st.tm_del_btn.isEnabled()
+    st.tm_protect.selectRow(0)
+    st.tm_del_btn.click()
+    wait_until(lambda: c.timeout["protect"] == ["192.0.2.0/24"])
+    st.tm_auto.click()                                                  # снять флажок «Автоматически…»
+    wait_until(lambda: not c.timeout["protect_auto"])
+    st.refresh()
+    wait_until(lambda: not st.loading)
+    assert st.tm_input.currentData() == "port" and st.tm_ttl.currentData() == 604800 and not st.tm_auto.isChecked()
+    close(win)
+    oper = open_window("operator")
+    st = open_section(oper, "settings")
+    wait_until(lambda: st.timeout is not None)
+    assert not st.tm_input.isEnabled() and not st.tm_ttl.isEnabled() and not st.tm_note.isHidden()
+    close(oper)
 
 
-def test_demo_sites_client_rules():
-    admin, viewer = DemoClient(), DemoClient(role="viewer")
-    assert len(admin.sites()["domains"]) == 10
-    assert admin.site_check("evil-bank.xyz")["cat"] == "listed" and admin.site_check("example.com")["cat"] == "normal"
-    assert admin.site_check("gogle.com")["verdict"] == "ask" and admin.site_check("gogle.com")["registrable"] == "gogle.com"
-    for bad in ("", "не имя", "a..b", "x"):
-        with pytest.raises(ApiError) as e:
-            admin.site_check(bad)
-        assert e.value.status == 400
+def test_demo_verdicts_and_roles():
+    c = DemoClient()
+    vs = c.verdicts()["verdicts"]
+    assert len(vs) == 19 and {v["kind"] for v in vs} == {"address", "port", "app", "site"}
+    assert {v["origin"] for v in vs} == {"prompt", "manual", "auto", "kill"} and {v["action"] for v in vs} == {"allow", "deny", "ask"}
+    assert all(v["label"] and v["origin_text"] and v["where"] for v in vs)
+    assert {v["object"] for v in c.verdicts(kind="app")["verdicts"]} >= {"/usr/bin/nc.openbsd", "/opt/monitor/", "/tmp/"}
+    assert all(v["action"] == "deny" for v in c.verdicts(action="deny")["verdicts"])
+    bl = c.blacklist()
+    assert {i["source"] for i in bl["items"] if i.get("source")} == {
+        "по запросу №12", "разрыв соединения", "вручную", "нет решения за 120 с, запрос №11"}
+    assert [i["net"] for i in bl["items"] if i["id"] is None] == ["198.51.100.0/24", "198.51.100.71", "192.0.2.0/26"]
+    assert [(d["device"], d["port"], d["target"], d["hook"]) for d in bl["ports"]] == [
+        ("10.10.0.5", 22, "192.168.56.102", "input"), ("10.10.0.77", 5432, "10.10.0.20", "forward")]
+    assert {(a["name"], a["scope"], a["src"]) for a in bl["apps"]} == {
+        ("netcat", "path", "operator"), ("miner", "path", "operator"), ("папка /tmp/", "folder", "admin")}
+    assert [(s["object"], s["label"]) for s in bl["sites"]] == [("sberbank-online.xyz", "sberbank-online.xyz"),
+                                                                ("casino-bonus.top", "casino-bonus.top")]
     with pytest.raises(ApiError) as e:
-        admin.site_source_del(1)                                        # встроенный список — только выключить
+        c.decide(2, "deny", None, True)                           # программа — в чёрный список нельзя
     assert e.value.status == 400
     with pytest.raises(ApiError):
-        admin.site_trust("example.com", "разрешить")
-    with pytest.raises(ApiError):
-        admin.site_import("пусто", "# только комментарий\n")
-    for call in (lambda: viewer.set_sites(False), lambda: viewer.site_trust("a.com", "allow"),
-                 lambda: viewer.site_protect("a.com"), lambda: viewer.site_update()):
+        c.decide(3, "allow", None, True)                          # разрешение — тоже
+    r = c.decide(1, "deny", None, True)
+    assert r["blacklisted"] == "203.0.113.55/32" and r["where"] == "Чёрный список → Адреса · Правила" and r["kind"] == "address"
+    assert [i["net"] for i in c.blacklist()["items"]].count("203.0.113.55/32") == 1
+    assert c.blacklist()["items"][0]["source"] == "по запросу №1"
+    many = c.decide_many([4, 5, 4, 999], "deny", None, True)                  # повтор и несуществующий номер
+    assert [d["prompt"] for d in many["done"]] == [4, 5] and [e["id"] for e in many["errors"]] == [999]
+    assert many["errors"][0]["error"] == "запрос 999 уже решён"
+    assert {"198.51.100.14/32", "198.51.100.77/32"} <= {i["net"] for i in c.blacklist()["items"]}
+    assert c.decide_many([2, 13], "deny", None, True)["errors"][0]["id"] == 2        # программы — не в чёрный список
+    keep = c.prompts()
+    assert keep["ttl"] == 120 and "keep" not in keep and len(keep["prompts"]) == 10
+    assert all(p["deadline"] == p["created"] + 120 for p in keep["prompts"])
+    r = c.decide(3, "allow", 0)
+    assert r["where"] == "Соединения" and r["blacklisted"] is None
+    conns = {(x["src"], x["dst"]): x["decision"] for x in c.connections()["conns"]}
+    assert conns[("198.51.100.140:52011", "192.168.56.102:443")]["object"] == "198.51.100.140 → порт 443/tcp"
+    assert conns[("203.0.113.15:61800", "192.168.56.102:443")] is None
+    # единое удаление и «по режиму работы»
+    vid = c._find("site", "", "vk.com")["id"]
+    assert c.verdict_put("site", "vk.com", "mode")["removed"] == vid and c._find("site", "", "vk.com") is None
+    many = c.verdict_many("deny", [{"kind": "site", "object": "a.example"}, {"kind": "site", "object": "не имя"},
+                                   {"kind": "app", "scope": "path", "object": "/usr/bin/x"}])
+    assert len(many["done"]) == 2 and many["errors"] == [{"object": "не имя", "error": "недопустимое имя сайта"}]
+    aid = c._find("site", "", "a.example")["id"]
+    assert c.verdict_del(aid) == {"deleted": aid} and c._find("site", "", "a.example") is None
+    with pytest.raises(ApiError) as e:
+        c.verdict_put("site", "a.example", "ask")
+    assert e.value.status == 400
+    assert c.timeout_set(input="port", ttl=0, protect=["192.0.2.7"], protect_auto=False)["protect"] == ["192.0.2.7/32"]
+    with pytest.raises(ApiError) as e:
+        c.timeout_set(input="что-то")
+    assert e.value.status == 400
+    op, viewer = DemoClient(role="operator"), DemoClient(role="viewer")
+    for call in (lambda: op.verdict_put("app", "/usr/bin/x", "ask"), lambda: op.verdict_put("app", "/opt/x", "deny", "folder"),
+                 lambda: op.verdict_del(op._find("app", "folder", "/tmp/")["id"]),
+                 lambda: op.verdict_del(op._find("app", "path", "/usr/bin/python3.12")["id"]),
+                 lambda: op.timeout_set(ttl=5), lambda: viewer.decide(1, "deny", None, True),
+                 lambda: viewer.decide_many([1], "deny"), lambda: viewer.verdict_put("site", "a.com", "deny"),
+                 lambda: viewer.verdict_del(1)):
         with pytest.raises(ApiError) as e:
             call()
         assert e.value.status == 403
-    viewer.site_check("example.com")                                    # просмотр и проверка — всем
-    assert viewer.sites()["enabled"]
+    op.verdict_put("app", "/usr/bin/x", "deny")                          # оператору доступны решения по пути
+    assert op.apps_installed("vlc")["items"][0]["pkg"] == "vlc" and len(op.apps_installed()["items"]) == 12
+    assert viewer.timeout_get()["prompt_ttl"] == 120 and len(viewer.verdicts()["verdicts"]) == 19
+
+
+def test_demo_apps_states_and_managed_text():
+    c = DemoClient()
+    a = c.apps()
+    assert a["counts"] == {"allow": 6, "deny": 3, "ask": 1, "mode": 1, "pending": 2}
+    by = {x["path"]: x for x in a["apps"]}
+    cur = by["/usr/bin/curl"]
+    assert cur["state"] == "pending" and cur["prompt"]["id"] == 2 and cur["verdict"] is None and not cur["state_auto"]
+    assert by["/usr/sbin/sshd"]["state"] == "deny" and by["/usr/sbin/sshd"]["state_auto"]
+    assert by["/usr/libexec/gnome-terminal-server"]["state_auto"] and by["/opt/monitor/bin/agent"]["verdict"]["scope"] == "folder"
+    assert by["/usr/bin/curl"]["dests"][0] == {"dst": "93.184.216.34", "dport": 443, "proto": "tcp", "n": 9,
+                                              "site": "www.gogle.com"}
+    assert {x["name"] for x in a["apps"]} >= {"Firefox", "Терминал", "curl", "python3.12", "wazuh-modulesd", "tool"}
+    m = c.rules()["managed"]
+    assert m["error"] is None and len(m["verdicts"]) == 13 and "table inet rubezh" in m["text"]
+    c.verdict_put("app", "/usr/bin/curl", "deny")
+    assert 'app path "/usr/bin/curl" reject' in c.rules()["managed"]["text"]
+    assert c.apps()["counts"]["pending"] == 1 and c.verdicts()["verdicts"][0]["origin_text"] == "вручную"

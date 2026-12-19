@@ -1,8 +1,9 @@
 """Чёрный список: всё, что запрещено — адреса, порты, программы, сайты.
 
 Вкладки: «Адреса» — набор @blacklist ядра (весь трафик адреса или подсети, с источником, причиной и автором);
-«Порты» — запреты оператора «адрес устройства → порт» (остальные порты устройству доступны); «Приложения» и «Сайты» —
-запреты оператора по запросам и исключения администратора «запретить». У каждой вкладки своя кнопка снятия."""
+«Порты» — запреты «адрес устройства → порт» (остальные порты устройству доступны); «Приложения» и «Сайты» —
+запреты программ и сайтов. Все вкладки — представления единых решений: «Снять» удаляет решение везде (в таблице
+решений, карте ядра, правилах и разделах «Запросы», «Приложения», «Сайты»)."""
 from __future__ import annotations
 
 import ipaddress
@@ -18,15 +19,15 @@ from .base import Page
 TTLS = [("1 час", 3600), ("24 часа", 86400), ("7 дней", 604800), ("бессрочно", 0)]
 NO_META = "правила / командная строка"             # записи без строки в таблице службы (ранний отсев, rubezhd blacklist)
 TABS = [("addr", "Адреса"), ("ports", "Порты"), ("apps", "Приложения"), ("sites", "Сайты")]
-SCOPE_RU = {"path": "программа", "package": "пакет", "folder": "папка"}
-SRC_RU = {"operator": "решение оператора", "admin": "исключение администратора"}
-ADMIN_TIP = "Исключение администратора снимает администратор"
+SCOPE_RU = {"path": "программа", "package": "пакет", "folder": "папка", "file": "файл (один раз)"}
+ADMIN_TIP = "Решения по пакету и папке снимает администратор"
+UNDO_ASK = "Запрет будет снят везде: в чёрном списке, правилах и разделах. Следующее подключение снова пойдёт по правилам и режиму работы."
 EXPLAIN = {
     "addr": "Весь трафик с адреса или подсети отбрасывается на любой порт (XDP/tc).",
     "ports": "Устройству запрещено подключаться к указанному порту; остальные порты ему доступны. "
              "Чтобы закрыть всё — внесите адрес во вкладку «Адреса».",
-    "apps": "Программе запрещён выход в сеть.",
-    "sites": "Соединения с сайтом и его поддоменами сбрасываются.",
+    "apps": "Программе запрещён выход в сеть. Запрет виден также в «Приложениях» и в правилах.",
+    "sites": "Соединения с сайтом и его поддоменами сбрасываются. Запрет виден также в «Сайтах» и в правилах.",
 }
 
 
@@ -120,7 +121,7 @@ class BlacklistPage(Page):
         self.b_port = self.add_tab("ports", self.ports_table, "Снять запрет", self.remove_port)
         self.apps_table = DataTable(["Программа", "Область", "Пользователь", "Источник", "Кто", "Когда",
                                      "Действует до"], [None, 110, 130, 210, 110, 125, 210],
-                                    "Запретов для программ нет.", mono=(0,))
+                                    "Запретов для программ нет.")
         self.b_app = self.add_tab("apps", self.apps_table, "Снять запрет", self.remove_app)
         self.sites_table = DataTable(["Сайт", "Источник", "Кто", "Когда", "Действует до"],
                                      [None, 210, 110, 125, 210], "Запретов для сайтов нет.", mono=(0,))
@@ -178,9 +179,8 @@ class BlacklistPage(Page):
                         Cell(fmt.fmt_num(i.get("hits")), color=COLORS["drop"], right=True)])
         self.table.set_rows(out, [i["net"] for i in rows])
         self.ports_table.set_rows([self.port_row(d, now) for d in self.ports], [d["id"] for d in self.ports])
-        self.apps_table.set_rows([self.app_row(d, now) for d in self.apps], [(d["src"], d["id"]) for d in self.apps])
-        self.sites_table.set_rows([self.site_row(d, now) for d in self.sites],
-                                  [(d["src"], d["id"]) for d in self.sites])
+        self.apps_table.set_rows([self.app_row(d, now) for d in self.apps], [d["id"] for d in self.apps])
+        self.sites_table.set_rows([self.site_row(d, now) for d in self.sites], [d["id"] for d in self.sites])
         self.update_buttons()
 
     @staticmethod
@@ -193,17 +193,19 @@ class BlacklistPage(Page):
         target = d.get("target") or "—"
         return [Cell(d.get("device") or "—", mono=True), Cell(f"{d.get('port')}/{d.get('proto') or 'tcp'}", mono=True),
                 Cell(f"транзит → {target}" if d.get("hook") == "forward" else target, mono=True), *self.when(d),
-                Cell(f"запрос №{d['prompt']}" if d.get("prompt") else "—", color=COLORS["muted"])]
+                Cell(d.get("origin_text") or "—", color=COLORS["muted"])]
 
     def app_row(self, d: dict, now: float) -> list:
         user = d.get("user")
-        return [Cell(d.get("object") or "—", mono=True, tip=d.get("object") or ""),
+        path = d.get("path") or d.get("name") or ""
+        return [Cell(d.get("name") or d.get("label") or path or "—", bold=True, tip=path),
                 SCOPE_RU.get(d.get("scope"), d.get("scope") or "—"),
                 Cell(user or "—", mono=True, color=None if user else COLORS["muted"]),
-                SRC_RU.get(d.get("src"), d.get("src") or "—"), *self.when(d)]
+                d.get("origin_text") or "—", *self.when(d)]
 
     def site_row(self, d: dict, now: float) -> list:
-        return [Cell(d.get("object") or "—", mono=True), SRC_RU.get(d.get("src"), d.get("src") or "—"), *self.when(d)]
+        return [Cell(d.get("label") or d.get("object") or "—", mono=True, tip=d.get("object") or ""),
+                d.get("origin_text") or "—", *self.when(d)]
 
     def update_buttons(self) -> None:
         ok = self.allowed("ops")
@@ -213,10 +215,11 @@ class BlacklistPage(Page):
         self.del_btn.setEnabled(ok and self.table.selected_key() is not None)
         self.b_port.setEnabled(ok and self.ports_table.selected_key() is not None)
         self.b_port.setToolTip("" if ok else self.denied_tip())
-        for btn, table in ((self.b_app, self.apps_table), (self.b_site, self.sites_table)):
+        for btn, table, items in ((self.b_app, self.apps_table, self.apps), (self.b_site, self.sites_table, self.sites)):
             key = table.selected_key()
-            admin_row = key is not None and key[0] == "admin"
-            can = ok and key is not None and (not admin_row or self.win.role == "admin")
+            d = next((d for d in items if key is not None and d["id"] == key), None)
+            admin_row = bool(d and d.get("scope") in ("package", "folder"))
+            can = ok and d is not None and (not admin_row or self.win.role == "admin")
             btn.setEnabled(can)
             btn.setToolTip(self.denied_tip() if not ok else ADMIN_TIP if admin_row and not can else "")
 
@@ -246,35 +249,31 @@ class BlacklistPage(Page):
         return QMessageBox.question(self, title, text) == QMessageBox.StandardButton.Yes
 
     def remove(self) -> None:
+        """Адрес с решением снимается по id (DELETE /api/verdicts/{id}); без решения (правила, командная строка) —
+        по адресу (DELETE /api/blacklist?net=)."""
         net = self.table.selected_key()
-        if net is None or not self.confirm("Снять блокировку", f"Снять блокировку с {net}? Трафик с этого адреса "
-                                           "снова будет обрабатываться правилами."):
+        item = next((i for i in self.items or [] if i["net"] == net), None)
+        if item is None or not self.confirm("Снять блокировку", f"Снять блокировку с {net}? Трафик с этого адреса "
+                                            "снова будет обрабатываться правилами."):
             return
-        self.act(lambda: self.client.blacklist_del(net), f"Блокировка {net} снята", lambda _: self.refresh())
+        vid = item.get("id")
+        call = (lambda: self.client.verdict_del(vid)) if vid is not None else (lambda: self.client.blacklist_del(net))
+        self.act(call, f"Блокировка {net} снята", lambda _: self.refresh())
+
+    def remove_verdict(self, items: list[dict], vid, what: str) -> None:
+        d = next((d for d in items if d["id"] == vid), None)
+        if d is None or not self.confirm("Снять запрет", f"Снять запрет: {what(d)}?\n\n{UNDO_ASK}"):
+            return
+        self.act(lambda: self.client.verdict_del(vid), "Запрет снят везде", lambda _: self.refresh())
 
     def remove_port(self) -> None:
-        did = self.ports_table.selected_key()
-        d = next((d for d in self.ports if d["id"] == did), None)
-        if d is None or not self.confirm("Снять запрет", f"Снять запрет: {d.get('device')} → порт {d.get('port')}/"
-                                         f"{d.get('proto') or 'tcp'}? Следующее соединение снова вызовет запрос."):
-            return
-        self.act(lambda: self.client.forget(did), "Запрет снят", lambda _: self.refresh())
-
-    def remove_trust(self, table: DataTable, items: list[dict], what: str, admin_del) -> None:
-        key = table.selected_key()
-        d = next((d for d in items if key is not None and (d["src"], d["id"]) == key), None)
-        if d is None:
-            return
-        admin = d["src"] == "admin"
-        text = (f"Удалить исключение администратора «запретить» для {what} {d.get('object')}?" if admin else
-                f"Снять запрет: {d.get('object')}? Следующее соединение снова вызовет запрос.")
-        if not self.confirm("Снять запрет", text):
-            return
-        self.act(lambda: admin_del(d["id"]) if admin else self.client.forget(d["id"]), "Запрет снят",
-                 lambda _: self.refresh())
+        self.remove_verdict(self.ports, self.ports_table.selected_key(),
+                            lambda d: f"{d.get('device')} → порт {d.get('port')}/{d.get('proto') or 'tcp'}")
 
     def remove_app(self) -> None:
-        self.remove_trust(self.apps_table, self.apps, "программы", lambda i: self.client.app_trust_del(i))
+        self.remove_verdict(self.apps, self.apps_table.selected_key(),
+                            lambda d: d.get("name") or d.get("label") or d.get("path") or "")
 
     def remove_site(self) -> None:
-        self.remove_trust(self.sites_table, self.sites, "сайта", lambda i: self.client.site_trust_del(i))
+        self.remove_verdict(self.sites, self.sites_table.selected_key(),
+                            lambda d: d.get("label") or d.get("object") or "")

@@ -411,14 +411,15 @@ def cmd_run(a) -> None:
             c.flags = with_mode(c.flags, svc["mode"])
             m.set_config(c)
         log(f"режим работы: {svc['mode']}")
-    n_dec = mgr.prompts.restore()
+    n_dec = mgr.verdicts.restore()
     if n_dec:
-        log(f"восстановлено решений по запросам: {n_dec}")
-    n_bl = mgr.blacklist_restore()
-    if n_bl:
-        log(f"восстановлено адресов чёрного списка: {n_bl}")
+        log(f"восстановлено решений (адреса, порты, программы по запросам): {n_dec}")
+    rm = mgr.reapply_managed("rubezhd")       # блок решений в действующей версии правил
+    if rm and rm.get("version"):
+        log(f"блок решений: версия правил {rm['version']}")
     from . import apptrust
     trust = apptrust.AppTrust(st, loader.open_pinned, cgroup_on=lambda: bool(loader.attached()["cgroup"]))
+    trust.verdicts = mgr.verdicts            # этап 20: единые решения
     mgr.prompts.auto = trust.on_ask
     mgr.prompts.path_of = trust.path_of
     n_tr = trust.restore()
@@ -426,6 +427,7 @@ def cmd_run(a) -> None:
         log(f"восстановлено решений доверия программам: {n_tr}")
     from . import domains
     dom = domains.DomainFilter(st, loader.open_pinned)
+    dom.verdicts = mgr.verdicts
     mgr.domains = dom
     mgr.prompts.domain_title = dom.title_of
     srv = api.Server(mgr, svc["sock"])
@@ -465,8 +467,10 @@ def cmd_run(a) -> None:
             r = mgr.tick()
             if r:
                 log(f"АВТООТКАТ: версия {r['rolled_back']} не подтверждена → версия {r['version']}")
+            if n % 2 == 0:
+                mgr.prompts.expire()            # этап 20: нет решения за 120 с — действие по истечении
             if n % 10 == 0:
-                mgr.prompts.expire()
+                mgr.verdicts.expire()
             if n % int(panel.SERIES_STEP) == 0:
                 pnl.sample()
                 trust.poll()

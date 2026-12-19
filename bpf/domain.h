@@ -640,7 +640,9 @@ static __always_inline void rz_dom_mark(struct rz_ct_key *ck, __u8 flag)
 		e->flags |= flag;
 }
 
-/* Решение «спросить» по сайту: как rz_ask, ключ — хэш совпавшего имени. */
+/* «По режиму работы» для сайта (подозрительный, исключение «ask»). Этап 20: оператора по сайтам не
+ * спрашивают — в интерактивном и строгом режиме сайт сразу сбрасывается (запись в журнал); в режиме
+ * «Обучение» — пропускается и записывается (не чаще раза в RZ_ASK_EVERY на имя). */
 static __noinline int rz_dom_ask(struct rz_dom_scratch *s, __u32 mode)
 {
 	struct rz_ask_dec *d;
@@ -648,7 +650,7 @@ static __noinline int rz_dom_ask(struct rz_dom_scratch *s, __u32 mode)
 
 	if (!s)
 		return RZ_V_DROP;
-	if (mode & RZ_CFG_STRICT)      /* строгий: запросов нет, решения не учитываются (как rz_ask) */
+	if (!(mode & RZ_CFG_LEARNING))
 		return RZ_V_REJECT;
 	__builtin_memset(&s->ak, 0, sizeof(s->ak));
 	s->ak.kind = 3;

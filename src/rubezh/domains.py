@@ -63,6 +63,7 @@ DATA_DIR = "/var/lib/rubezh/domains"
 PSL_PATH = "/usr/share/publicsuffix/public_suffix_list.dat"
 TOP_PATH = os.path.join(os.path.dirname(__file__), "data", "tranco-top10k.txt")
 UPDATE_EVERY = 24 * 3600
+RETRY_AFTER = 3600              # повтор после попытки обновления, если какой-то источник не скачался
 MAX_DOWNLOAD = 64 << 20
 MAX_SUSP_KERNEL = 50_000
 KEEP_DAYS = 30
@@ -456,6 +457,7 @@ class DomainFilter:
         self.updating = False
         self.last_sync = 0.0
         self.gen = ""                        # поколение настроек (settings domains.gen), см. sync / poll
+        self.verdicts = None                 # verdicts.Verdicts (этап 20)
 
     @property
     def db(self):
@@ -571,28 +573,34 @@ class DomainFilter:
     def exceptions(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM dom_trust ORDER BY name")]
 
+    def _v(self):
+        """Единые решения (этап 20). В службе задаёт Panel (общий экземпляр Manager.verdicts)."""
+        if self.verdicts is None:
+            from .verdicts import Verdicts
+            self.verdicts = Verdicts(self.store, self.open_maps)
+            self.verdicts.domains_of = lambda: self
+        return self.verdicts
+
     def set_exception(self, name: str, action: str, who: str) -> dict:
+        """Решение по сайту (этап 20: строка verdicts). ask — «по режиму работы»: решение снимается."""
         if action not in ACTION_RU:
             raise ValueError("действие: allow, deny или ask")
         n = norm(name)
         if not n:
             raise ValueError("недопустимое имя сайта")
-        with self.store.lock:
-            self.db.execute("INSERT INTO dom_trust (name, action, who, created) VALUES (?,?,?,?) "
-                            "ON CONFLICT(name) DO UPDATE SET action = excluded.action, who = excluded.who, "
-                            "created = excluded.created", (n, action, who, time.time()))
-        self.store.audit(who, "фильтр сайтов: исключение", f"{n}: {ACTION_RU[action]}")
-        self._changed()
-        return {"name": n, "action": action}
+        if action == "ask":
+            v = self._v().find("site", n)
+            if v is not None:
+                self._v().remove(v["id"], who)
+            return {"name": n, "action": action}
+        v = self._v().put("site", n, action, who, origin="manual")
+        return {"name": n, "action": action, "id": v["id"]}
 
     def del_exception(self, eid: int, who: str) -> dict:
-        r = self.db.execute("SELECT name FROM dom_trust WHERE id = ?", (eid,)).fetchone()
-        if r is None:
+        v = self._v().get(eid)
+        if v is None or v["kind"] != "site":
             raise KeyError(f"нет исключения {eid}")
-        with self.store.lock:
-            self.db.execute("DELETE FROM dom_trust WHERE id = ?", (eid,))
-        self.store.audit(who, "фильтр сайтов: исключение удалено", r["name"])
-        self._changed()
+        self._v().remove(eid, who)
         return {"deleted": eid}
 
     def _changed(self) -> None:
@@ -667,7 +675,7 @@ class DomainFilter:
         if cat == CAT_ADMIN:
             verdict = {"allow": "allow", "deny": "block"}.get(ref)
         if verdict is None:
-            verdict = {"learning": "allow+log", "interactive": "ask", "strict": "block"}[mode]
+            verdict = "allow+log" if mode == "learning" else "block"      # этап 20: по сайтам не спрашивают
         text = {"block": "соединение будет сброшено", "allow": "разрешён",
                 "allow+log": "режим «Обучение»: пропускается и записывается в журнал",
                 "ask": "режим «Интерактивный»: оператор получит запрос",
@@ -815,6 +823,10 @@ class DomainFilter:
         return data.decode("utf-8", "replace")
 
     def _fresh(self) -> bool:
+        # после неудачной попытки (источник недоступен) — следующая не раньше чем через RETRY_AFTER, а не на каждом
+        # цикле службы: иначе все списки перекачиваются каждые 2 минуты из-за одного сломанного источника
+        if time.time() - getattr(self, "last_try", 0) < RETRY_AFTER:
+            return True
         r = self.db.execute("SELECT MIN(COALESCE(updated, 0)) FROM dom_sources WHERE enabled = 1 AND url != ''") \
             .fetchone()
         return bool(r and r[0] and time.time() - r[0] < UPDATE_EVERY)
@@ -823,6 +835,7 @@ class DomainFilter:
         """Скачать включённые списки (с адресом); при ошибке остаётся прежняя копия."""
         res = {}
         self.updating = True
+        self.last_try = time.time()
         try:
             for s in self.sources():
                 if not s["enabled"] or not s["url"]:
@@ -1159,13 +1172,13 @@ class DomainFilter:
     def _verdict(cat: int, ex, d, mode: str) -> str:
         if ex:
             return {"allow": "allow", "deny": "block"}.get(ex["action"]) or \
-                {"learning": "allow+log", "interactive": "ask", "strict": "block"}[mode]
+                ("allow+log" if mode == "learning" else "block")
         if cat in (CAT_LISTED, CAT_DOH):
             return "block"
         if cat == CAT_SUSP:
             if d:
                 return "allow" if d["verdict"] == "accept" else "block"
-            return {"learning": "allow+log", "interactive": "ask", "strict": "block"}[mode]
+            return "allow+log" if mode == "learning" else "block"      # этап 20: по сайтам не спрашивают
         return "allow"
 
     def restore(self) -> dict:
